@@ -251,3 +251,82 @@ def test_task_retry_classifies_auth_expired_vs_gateway_400() -> None:
     assert classify_failure("业务登录态已过期（HTTP 401）：/api/query") is FailureKind.AUTH_EXPIRED
     assert classify_failure("网关形态 HTTP 400（text/html）") is FailureKind.GATEWAY_400
     assert "localStorage" not in _build_auth_probe_expr(".ant-menu-horizontal")
+
+
+def test_build_launch_args_bypasses_system_proxy_by_default(tmp_path: Path, monkeypatch) -> None:
+    from spider_gd.core.crawler.shared_browser import _build_launch_args
+
+    monkeypatch.delenv("SPIDER_BROWSER_USE_SYSTEM_PROXY", raising=False)
+    args = _build_launch_args("chrome.exe", tmp_path, headless=False, cdp_port=59812)
+    assert "--no-proxy-server" in args
+
+    monkeypatch.setenv("SPIDER_BROWSER_USE_SYSTEM_PROXY", "1")
+    args_proxy = _build_launch_args("chrome.exe", tmp_path, headless=False, cdp_port=59812)
+    assert "--no-proxy-server" not in args_proxy
+
+
+def test_emit_recovers_running_state_for_overlay_after_station_error(tmp_path: Path) -> None:
+    sb = SharedBrowser(config_path=tmp_path / "browser.json")
+    sb._run = {
+        "id": "run-1",
+        "name": "builtin_public",
+        "state": "running",
+        "reason": "",
+        "step": 0,
+        "pause_version": 0,
+        "pause_requested": False,
+        "station": "阳江明阳风电",
+        "indicator": "",
+        "step_label": "",
+        "ruishu_fuse": None,
+    }
+    sb.emit({"event": "step_error", "error": "站点1失败"})
+    assert sb._run["state"] == "failed"
+
+    sb.emit({"event": "station_start", "name": "阳西光伏"})
+    assert sb._run["state"] == "running"
+    assert sb._run["station"] == "阳西光伏"
+
+    sb.emit({"event": "ruishu_fuse_tripped", "reason": "HTTP 400"})
+    assert sb._run["state"] == "failed"
+    sb.emit({"event": "station_start", "name": "不应恢复"})
+    assert sb._run["state"] == "failed"
+
+
+def test_waiting_input_does_not_overwrite_error_pause_reason(tmp_path: Path) -> None:
+    sb = SharedBrowser(config_path=tmp_path / "browser.json")
+    sb._run = {
+        "id": "run-2",
+        "name": "builtin_public",
+        "state": "running",
+        "reason": "",
+        "step": 0,
+        "pause_version": 0,
+        "pause_requested": False,
+        "station": "阳西光伏",
+        "indicator": "public_market_daily",
+        "step_label": "",
+        "ruishu_fuse": None,
+    }
+    sb.emit({"event": "error_pause", "error": "HTTP 400 查询参数日期非法"})
+    sb.emit({"event": "waiting_input", "message": "已暂停整个任务，等待人工处理"})
+    assert sb._run["state"] == "paused"
+    assert "HTTP 400" in sb._run["reason"]
+
+
+def test_apply_target_date_resolves_date_placeholder() -> None:
+    from datetime import date
+    from task_runner import apply_target_date_to_workflow
+
+    cfg = {
+        "name": "演练公有数据",
+        "steps": [
+            {"action": "fill", "selector": "#market-date", "value": "{date}"},
+            {"action": "pick_date", "selector": ".el-date-editor input", "value": "{date}"},
+        ],
+    }
+    resolved = apply_target_date_to_workflow(cfg, date(2026, 12, 17))
+    assert resolved["steps"][0]["value"] == "2026-12-17"
+    assert resolved["steps"][1]["value"] == "2026-12-17"
+
+

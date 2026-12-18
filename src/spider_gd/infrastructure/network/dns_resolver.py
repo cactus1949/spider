@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from loguru import logger
@@ -15,6 +17,33 @@ from loguru import logger
 from spider_gd.infrastructure.proc import ensure_text
 
 _IP_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)")
+
+
+def extract_host(raw: str) -> str:
+    """从域名、host:port 或完整 URL 中提取纯主机名或 IPv4 字面量。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        parsed = urlsplit(text)
+        return (parsed.hostname or "").strip()
+    if "/" in text:
+        parsed = urlsplit(f"http://{text}")
+        return (parsed.hostname or "").strip()
+    if ":" in text and text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if port.isdigit():
+            return host.strip()
+    return text
+
+
+def is_ipv4_literal(host: str) -> bool:
+    """判断字符串是否为合法 IPv4 地址字面量。"""
+    try:
+        ipaddress.IPv4Address((host or "").strip())
+        return True
+    except ValueError:
+        return False
 
 
 def _unique_ips(ips: list[str]) -> list[str]:
@@ -83,16 +112,28 @@ class DnsResolver:
         return list(self._cache)
 
     def resolve(self) -> list[str]:
+        host = extract_host(self.domain)
+        if not host:
+            raise RuntimeError("目标域名或 IP 不能为空")
+
+        # 0) 已是 IPv4 字面量（如 101.42.135.46）：直接返回，不走 nslookup PTR 或 ping 方括号解析
+        if is_ipv4_literal(host):
+            ips = [host]
+            logger.info("目标 {} 为 IPv4 字面量，直接复用", host)
+            self._cache = ips
+            self._save_cache(ips)
+            return ips
+
         # ① WiFi 网卡 DNS 解析
         for dns in get_wifi_dns(self.wifi_iface):
             try:
-                ips = resolve_via_dns(self.domain, dns)
+                ips = resolve_via_dns(host, dns)
             except Exception as exc:
                 logger.warning("DNS({}) 解析失败：{}", dns, exc)
                 continue
             if ips:
                 ips = _unique_ips(ips)
-                logger.success("DNS({}) {} -> {}", dns, self.domain, ips)
+                logger.success("DNS({}) {} -> {}", dns, host, ips)
                 self._cache = ips
                 self._save_cache(ips)
                 return ips
@@ -100,11 +141,12 @@ class DnsResolver:
         # ② ping 兜底
         try:
             result = subprocess.run(
-                ["ping", "-n", "1", "-w", "2000", self.domain],
+                ["ping", "-n", "1", "-w", "2000", host],
                 capture_output=True,
                 timeout=5,
             )
-            m = re.search(r"\[(\d+\.\d+\.\d+\.\d+)\]", ensure_text(result.stdout))
+            out = ensure_text(result.stdout)
+            m = re.search(r"\[(\d+\.\d+\.\d+\.\d+)\]", out) or _IP_RE.search(out)
             if m:
                 ip = m.group(1)
                 logger.warning("DNS 解析失败，ping 兜底得到 IP：{}", ip)

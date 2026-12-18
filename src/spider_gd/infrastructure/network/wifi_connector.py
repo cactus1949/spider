@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import html
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -18,6 +20,85 @@ from spider_gd.infrastructure.proc import decode_console_bytes, ensure_text
 
 #: 发出连接请求后，等无线网卡完成切换再读当前 SSID。
 WIFI_SWITCH_CHECK_DELAY_SEC = 3.0
+#: Windows 主动触发 WlanScan 的最小冷却间隔（秒），避免连续轮询过度刷扫无线网卡。
+_WINDOWS_WLAN_SCAN_COOLDOWN_SEC = 5.0
+#: 触发 WlanScan 后等待驱动回填 BSS 扫描缓存的时长（秒）。
+_WINDOWS_WLAN_SCAN_SETTLE_SEC = 2.2
+_last_windows_wlan_scan_ts: float = 0.0
+
+
+def _trigger_windows_wlan_scan() -> bool:
+    """调用 Windows 原生 wlanapi.dll WlanScan 触发一次无干扰主动射频扫描。
+
+    Windows 无线网卡在已连某个热点时，``netsh wlan show networks`` 默认只读过期缓存
+    （往往只返回当前已连的 1 个 SSID），导致切站扫描看不到附近其他热点。
+    主动调用 ``WlanScan`` 不会断开当前连接，约 2s 后 ``netsh`` 即可列出全部附近热点。
+    """
+    global _last_windows_wlan_scan_ts
+    if sys.platform != "win32":
+        return False
+    now = time.monotonic()
+    if now - _last_windows_wlan_scan_ts < _WINDOWS_WLAN_SCAN_COOLDOWN_SEC:
+        return False
+    try:
+        wlanapi = ctypes.WinDLL("wlanapi.dll")
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_uint8 * 8),
+            ]
+
+        class _WLAN_INTERFACE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("InterfaceGuid", _GUID),
+                ("strInterfaceDescription", ctypes.c_wchar * 256),
+                ("isState", ctypes.c_uint32),
+            ]
+
+        wlanapi.WlanOpenHandle.argtypes = [
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        wlanapi.WlanOpenHandle.restype = ctypes.c_uint32
+        wlanapi.WlanEnumInterfaces.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        wlanapi.WlanEnumInterfaces.restype = ctypes.c_uint32
+        wlanapi.WlanScan.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        wlanapi.WlanScan.restype = ctypes.c_uint32
+        wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
+        wlanapi.WlanFreeMemory.restype = None
+        wlanapi.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        wlanapi.WlanCloseHandle.restype = ctypes.c_uint32
+
+        negotiated = ctypes.c_uint32(0)
+        handle = ctypes.c_void_p(0)
+        if wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)) != 0:
+            return False
+        list_ptr = ctypes.c_void_p(0)
+        triggered = False
+        try:
+            if wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(list_ptr)) == 0 and list_ptr.value:
+                count = ctypes.c_uint32.from_address(list_ptr.value).value
+                item_size = ctypes.sizeof(_WLAN_INTERFACE_INFO)
+                base_addr = list_ptr.value + 8
+                for i in range(min(count, 16)):
+                    info = _WLAN_INTERFACE_INFO.from_address(base_addr + i * item_size)
+                    if wlanapi.WlanScan(handle, ctypes.byref(info.InterfaceGuid), None, None, None) == 0:
+                        triggered = True
+        finally:
+            if list_ptr.value:
+                wlanapi.WlanFreeMemory(list_ptr)
+            wlanapi.WlanCloseHandle(handle, None)
+        if triggered:
+            _last_windows_wlan_scan_ts = time.monotonic()
+        return triggered
+    except Exception:
+        return False
 
 
 class CommandRunner(Protocol):
@@ -359,14 +440,16 @@ class WifiConnector:
             return self._current_ssid_linux(interface_name)
         return ""
 
-    def scan_networks(self, interface_name: str = "") -> tuple[list[WifiNetwork], str]:
+    def scan_networks(
+        self, interface_name: str = "", *, active_scan: bool = False,
+    ) -> tuple[list[WifiNetwork], str]:
         """单次扫描可用 WiFi 并返回 ``(networks, current_ssid)``，避免重复触发系统扫描命令。"""
         if self.platform == "unsupported":
             return [], ""
         if self.platform == "macos":
             return self._scan_macos_networks(interface_name)
         if self.platform == "windows":
-            networks = self._list_windows_networks(interface_name)
+            networks = self._list_windows_networks(interface_name, active_scan=active_scan)
         elif self.platform == "linux":
             networks = self._list_linux_networks(interface_name)
         else:
@@ -379,8 +462,8 @@ class WifiConnector:
             item.current = bool(current and item.ssid == current)
         return networks, current
 
-    def list_networks(self, interface_name: str = "") -> list[WifiNetwork]:
-        networks, _ = self.scan_networks(interface_name)
+    def list_networks(self, interface_name: str = "", *, active_scan: bool = False) -> list[WifiNetwork]:
+        networks, _ = self.scan_networks(interface_name, active_scan=active_scan)
         return networks
 
     def _connect(self, options: WifiConnectOptions) -> list[str]:
@@ -735,13 +818,7 @@ class WifiConnector:
             raise RuntimeError(f"nmcli 连接失败: {result.stderr.strip() or result.stdout.strip()}")
         return [f"已请求 Linux 连接 WiFi: {options.ssid.strip()}"]
 
-    def _list_windows_networks(self, interface_name: str = "") -> list[WifiNetwork]:
-        cmd = ["netsh", "wlan", "show", "networks", "mode=bssid"]
-        if interface_name.strip():
-            cmd.append(f"interface={interface_name.strip()}")
-        result = self._run(cmd, timeout=12, decode=_decode_netsh_output)
-        if result.returncode != 0:
-            raise RuntimeError(f"netsh 扫描 WiFi 失败: {result.stderr.strip() or result.stdout.strip()}")
+    def _parse_windows_networks(self, stdout: str) -> list[WifiNetwork]:
         networks: list[WifiNetwork] = []
         current: WifiNetwork | None = None
 
@@ -749,7 +826,7 @@ class WifiConnector:
             if current and current.ssid and not any(item.ssid == current.ssid for item in networks):
                 networks.append(current)
 
-        for line in result.stdout.splitlines():
+        for line in stdout.splitlines():
             text = line.strip()
             if not text or ":" not in text:
                 continue
@@ -766,6 +843,32 @@ class WifiConnector:
             elif key_l in {"signal", "信号"} and not current.signal:
                 current.signal = value
         flush()
+        return networks
+
+    def _list_windows_networks(
+        self, interface_name: str = "", *, active_scan: bool = False,
+    ) -> list[WifiNetwork]:
+        cmd = ["netsh", "wlan", "show", "networks", "mode=bssid"]
+        if interface_name.strip():
+            cmd.append(f"interface={interface_name.strip()}")
+        is_real_windows = sys.platform == "win32" and self.runner is subprocess.run
+        if active_scan and is_real_windows:
+            if _trigger_windows_wlan_scan():
+                self.sleeper(_WINDOWS_WLAN_SCAN_SETTLE_SEC)
+        result = self._run(cmd, timeout=12, decode=_decode_netsh_output)
+        if result.returncode != 0:
+            raise RuntimeError(f"netsh 扫描 WiFi 失败: {result.stderr.strip() or result.stdout.strip()}")
+        networks = self._parse_windows_networks(result.stdout)
+        # Windows 无线网卡处于已连接状态时，netsh 默认只返回 1 条过期缓存（当前热点）；
+        # 若结果 <= 1 条，自动补发一次非侵入式 WlanScan 刷新附近所有可用热点。
+        if not active_scan and is_real_windows and len(networks) <= 1:
+            if _trigger_windows_wlan_scan():
+                self.sleeper(_WINDOWS_WLAN_SCAN_SETTLE_SEC)
+                retry = self._run(cmd, timeout=12, decode=_decode_netsh_output)
+                if retry.returncode == 0:
+                    refreshed = self._parse_windows_networks(retry.stdout)
+                    if len(refreshed) >= len(networks):
+                        networks = refreshed
         return networks
 
     def _scan_macos_networks(self, interface_name: str = "") -> tuple[list[WifiNetwork], str]:

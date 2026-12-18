@@ -507,13 +507,30 @@ def _scan_download_roots(roots: list[Path]) -> list[IndexedFile]:
     return files
 
 
+_GENERIC_INDICATOR_TOKENS = frozenset({
+    "公有", "私有", "公有数据", "私有数据", "场站", "平台", "平台公有数据",
+    "数据", "报表", "文件", "演练", "public", "private", "station",
+    "d-1", "d-2", "d-3", "d+1", "pdf", "xlsx", "xls", "csv",
+})
+
+
 def _indicator_keywords(indicator_name: str, extra_aliases: list[str] | None = None) -> list[str]:
-    """把指标名拆成用于匹配本地文件名的关键词（支持运维自定义别名）。"""
-    cleaned = re.sub(r"^(场站|平台公有数据|现货交易|结算管理)[-/_\s]*", "", indicator_name.strip())
+    """把指标名拆成用于匹配本地文件名的关键词（支持运维自定义别名）。
+
+    去除「公有/私有/场站/D-2」等通用范围词与格式后缀，避免同日不同指标因共享通用前缀而误匹配。
+    """
+    cleaned = re.sub(
+        r"^(场站|平台公有数据|公有数据|私有数据|公有|私有|现货交易|结算管理)[-/_\s]*",
+        "",
+        indicator_name.strip(),
+    )
     cleaned = re.sub(r"(查询导出|发电侧导出|数据导出|导出|下载|查询)$", "", cleaned).strip()
-    tokens = [t for t in re.split(r"[-/_\s（）()·]+", cleaned) if len(t) >= 2]
-    if cleaned and cleaned not in tokens:
+    raw_tokens = [t for t in re.split(r"[-/_\s（）()·]+", cleaned) if len(t) >= 2]
+    tokens = [t for t in raw_tokens if t.lower() not in _GENERIC_INDICATOR_TOKENS]
+    if cleaned and cleaned.lower() not in _GENERIC_INDICATOR_TOKENS and cleaned not in tokens:
         tokens.insert(0, cleaned)
+    if not tokens and cleaned:
+        tokens.append(cleaned)
     for alias in extra_aliases or []:
         al = str(alias or "").strip()
         if al and al not in tokens:

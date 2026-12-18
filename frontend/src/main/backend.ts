@@ -134,7 +134,7 @@ async function readOwnRuntime(port: number): Promise<RuntimeRead> {
   let parsing = false
   const diagnostic = () => `${endpoint}${status === undefined ? '' : `（HTTP ${status}）`}`
   try {
-    const spec = await net.fetch(`http://127.0.0.1:${port}${endpoint}`, { signal: AbortSignal.timeout(1500) })
+    const spec = await net.fetch(`http://127.0.0.1:${port}${endpoint}`, { signal: AbortSignal.timeout(3000) })
     status = spec.status
     if (!spec.ok) return { health: null, healthDiagnostic: `${diagnostic()}：请求失败` }
     parsing = true
@@ -145,7 +145,7 @@ async function readOwnRuntime(port: number): Promise<RuntimeRead> {
       return { health: { runtime: 'foreign' }, healthDiagnostic: `${diagnostic()}：异主标题 ${description}` }
     }
     endpoint = '/api/runtime'; status = undefined; parsing = false
-    const response = await net.fetch(`http://127.0.0.1:${port}${endpoint}`, { signal: AbortSignal.timeout(1500) })
+    const response = await net.fetch(`http://127.0.0.1:${port}${endpoint}`, { signal: AbortSignal.timeout(3000) })
     status = response.status
     // Keep the legacy startup replacement policy; only connection revalidation retries missing evidence.
     if (status === 404) return { health: { runtime: 'missing' }, healthDiagnostic: `${diagnostic()}：运行身份接口暂时缺失` }
@@ -393,15 +393,23 @@ async function spawnedOwner(run: Run, listener: Listener): Promise<boolean> {
   return parent.pid === run.proc.pid && normalizePath(parent.executable) === normalizePath(run.launcherExe ?? run.expected.expectedExe)
 }
 async function waitForReady(run: Run, win: BrowserWindow | null): Promise<void> {
-  // 现场机器装完包后杀软扫描/系统繁忙时，PowerShell 查监听可能要数秒；
-  // 15s 会把"查询慢"当成"启动失败"直接杀掉后端。给查询和整体就绪都留足余量。
-  const deadline = Date.now() + 30000
+  // Windows 冷启动（杀软扫描 .venv/冻结包、首次导入依赖与冷启动 PowerShell CIM）实测可能超过 30s；
+  // 进程提前崩溃会由 exit 事件立刻中止，此处放宽到 60s 避免误杀仍在正常启动的后端。
+  const deadline = Date.now() + 60000
+  let lastCandidate: Inspection | null = null
+  let lastDecision: ReturnType<typeof backendDecision> | null = null
+  let lastOwned: boolean | null = null
   while (isCurrent(run) && Date.now() < deadline) {
     const port = run.port
     const candidate = await inspect(port, run.expected)
     if (!isCurrent(run)) return
     if (port !== run.port) continue
-    if (backendDecision(candidate).action === 'attach' && candidate.listener && await spawnedOwner(run, candidate.listener).catch(() => false)) {
+    lastCandidate = candidate
+    lastDecision = backendDecision(candidate)
+    lastOwned = lastDecision.action === 'attach' && candidate.listener
+      ? await spawnedOwner(run, candidate.listener).catch(() => false)
+      : null
+    if (lastDecision.action === 'attach' && candidate.listener && lastOwned) {
       // Recheck after HTTP and parent inspection, so stale runtime/PID evidence cannot publish.
       const listener = await queryListener(port).catch(() => null)
       if (!isCurrent(run)) return
@@ -414,7 +422,19 @@ async function waitForReady(run: Run, win: BrowserWindow | null): Promise<void> 
     }
     await new Promise((done) => setTimeout(done, 800))
   }
-  if (isCurrent(run)) await failRun(run, win, '后端启动超时，未能核实监听归属')
+  if (isCurrent(run)) {
+    console.warn('[backend] 启动握手超时诊断', {
+      port: run.port,
+      procPid: run.proc.pid,
+      listener: lastCandidate?.listener ?? null,
+      listenerError: lastCandidate?.listenerError,
+      health: lastCandidate?.health ?? null,
+      healthDiagnostic: lastCandidate?.healthDiagnostic,
+      decision: lastDecision,
+      spawnedOwner: lastOwned
+    })
+    await failRun(run, win, '后端启动超时，未能核实监听归属')
+  }
 }
 export async function startBackend(win: BrowserWindow | null): Promise<void> {
   if (stopping || starting || active || connection) return

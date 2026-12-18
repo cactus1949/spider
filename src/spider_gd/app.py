@@ -336,9 +336,12 @@ def refresh_dual_nic_routes_only(
 
     cache_dir = Path(ctx.settings.storage.data_dir) / "network" / "dns_cache"
     public_iface = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    site_url = (_read_state_setting(ctx, "siteUrl") or "").strip()
     closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
     if public_iface:
         closure_kwargs["public_iface"] = public_iface
+    if site_url:
+        closure_kwargs["site_url"] = site_url
     report = DualNicClosure(**closure_kwargs).apply_rules(enabled)
     return report.status in {"ok", "degraded"}, report.message, report.details
 
@@ -373,9 +376,12 @@ def _ensure_real_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
 
     cache_dir = Path(ctx.settings.storage.data_dir) / "network" / "dns_cache"
     public_iface = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    site_url = (_read_state_setting(ctx, "siteUrl") or "").strip()
     closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
     if public_iface:
         closure_kwargs["public_iface"] = public_iface
+    if site_url:
+        closure_kwargs["site_url"] = site_url
     report = DualNicClosure(**closure_kwargs).apply_rules(enabled)
     details = [*all_wifi_details, *report.details]
     message = f"{wifi_message}；{report.message}" if all_wifi_details else report.message
@@ -3513,8 +3519,14 @@ def _task_runner_job(ctx: AppContext, task_id: str):
         workbench_client = build_workbench_client(ctx)
         task_cfg["_scope_station_dir"] = bool(saved_profiles) and station_mode != "any_one"
         if saved_profiles or selected_ids:
-            if hw_provider.is_virtual:
-                ukey_plan = hw_provider.plan_stations(
+            from spider_gd.infrastructure.hardware_provider import (
+                VirtualHardwareProvider,
+                should_skip_physical_ukey_check,
+            )
+
+            if hw_provider.is_virtual or should_skip_physical_ukey_check(ctx):
+                planner = hw_provider if hw_provider.is_virtual else VirtualHardwareProvider(ctx)
+                ukey_plan = planner.plan_stations(
                     saved_profiles,
                     selected_ids=selected_ids,
                     mode="scheduled",

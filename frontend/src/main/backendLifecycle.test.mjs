@@ -333,8 +333,9 @@ test('stop informs renderer and cannot publish an in-flight runtime response aft
 
 test('readiness timeout rejects waiters without publishing a candidate port', async () => {
   const f = fixture(); await f.backend.startBackend(f.win)
-  for (let i = 0; i < 45; i++) await f.tick()
+  for (let i = 0; i < 85; i++) await f.tick()
   await assert.rejects(f.backend.whenBackendPort(), /超时/)
+  assert.ok(f.logs.flat().join(' ').includes('启动握手超时诊断'))
   assert.deepEqual(f.writes, [])
   assert.equal(f.statuses.at(-1).status, 'error')
   assert.ok(!f.statuses.some((s) => s.base))
@@ -344,6 +345,18 @@ test('readiness timeout rejects waiters without publishing a candidate port', as
   f.spawned[0].proc.emit('exit', 0, null)
   f.listen(8801, f.owned(101)); await f.tick()
   assert.equal(f.backend.currentBackendBase(), 'http://127.0.0.1:8801')
+  await f.backend.stopBackend()
+})
+
+test('slow 40s Windows cold start still completes handshake without premature timeout', async () => {
+  const f = fixture({ platform: 'win32', packaged: false, image: 'C:\\Python311\\python.exe' })
+  await f.backend.startBackend(f.win)
+  for (let i = 0; i < 50; i++) await f.tick()
+  assert.deepEqual(f.kills, [])
+  f.listen(8801, f.owned(101, { executable: 'C:\\Python311\\python.exe', build_id: 'source' }), 100)
+  await f.tick()
+  assert.equal(f.backend.currentBackendBase(), 'http://127.0.0.1:8801')
+  assert.equal(f.statuses.at(-1).status, 'ready')
   await f.backend.stopBackend()
 })
 
@@ -482,7 +495,7 @@ test('a parent exit during its OS query does not permanently block a cleaned-up 
     callback(new Error('parent already exited'), '')
     return true
   }
-  for (let i = 0; i < 45; i++) await f.tick()
+  for (let i = 0; i < 85; i++) await f.tick()
   assert.deepEqual(f.kills, [101])
   await f.backend.startBackend(f.win)
   assert.equal(f.spawned.length, 2)
@@ -507,7 +520,7 @@ test('timeout cleanup can retry after its owned child and spawned parent both ex
       f.processes.delete(pid)
       f.listeners.delete(8801)
     }
-    for (let i = 0; i < 45; i++) await f.tick()
+    for (let i = 0; i < 85; i++) await f.tick()
     await assert.rejects(f.backend.whenBackendPort(), /超时/)
     assert.deepEqual(f.kills, [101])
     await f.backend.startBackend(f.win)
@@ -545,7 +558,7 @@ test('timeout cleanup cannot retry while a POSIX process ignores SIGTERM', async
     const f = fixture({ platform })
     f.hooks.onSignal = () => {}
     await f.backend.startBackend(f.win)
-    for (let i = 0; i < 70; i++) await f.tick()
+    for (let i = 0; i < 110; i++) await f.tick()
     assert.deepEqual(f.kills, [100])
     assert.equal(f.processes.has(100), true)
     await f.backend.startBackend(f.win)
@@ -564,7 +577,7 @@ test('timeout cleanup does not allow a retry when child ownership could not be v
     callback(new Error('parent identity unavailable'), '')
     return true
   }
-  for (let i = 0; i < 45; i++) await f.tick()
+  for (let i = 0; i < 85; i++) await f.tick()
   await assert.rejects(f.backend.whenBackendPort(), /超时/)
   assert.deepEqual(f.kills, [100])
   await f.backend.startBackend(f.win)

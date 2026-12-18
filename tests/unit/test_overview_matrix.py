@@ -294,3 +294,36 @@ async def test_hardware_lease_queue_prioritizes_manual_over_auto() -> None:
 
     assert "auto" in waited
     assert order == ["manual", "auto"]
+
+
+def test_indicator_keywords_do_not_cross_match_generic_scope_prefix() -> None:
+    """删除指标 A 后，总览不得因共享「公有/D-2」等通用前缀误把同日指标 B 的文件当成指标 A。"""
+    from spider_gd.core.overview_matrix import IndexedFile, _indicator_keywords, _match_file
+
+    assert "公有" not in _indicator_keywords("公有-日前出清数据")
+    assert "d-2" not in _indicator_keywords("公有-市场披露数据(D-2)")
+
+    other_file = IndexedFile(
+        path=Path("/tmp/公有数据/2026-12/公有-市场披露数据(D-2)_2026-11-28.xlsx"),
+        rel_norm="公有数据/2026-12/公有-市场披露数据(d-2)_2026-11-28.xlsx",
+        name_norm="公有-市场披露数据(d-2)_2026-11-28.xlsx",
+        date_str="2026-11-28",
+        month_str="2026-11",
+        size=4096,
+        mtime=1.0,
+    )
+    assert _match_file(
+        [other_file],
+        indicator="公有-日前出清数据",
+        target_date="2026-11-28",
+        date_kind="day",
+        station_tokens=[],
+    ) is None
+    assert _match_file(
+        [other_file],
+        indicator="公有-市场披露数据(D-2)",
+        target_date="2026-11-28",
+        date_kind="day",
+        station_tokens=[],
+    ) is other_file
+

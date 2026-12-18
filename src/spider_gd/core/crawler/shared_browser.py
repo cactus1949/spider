@@ -30,6 +30,8 @@ _IL_MEDIUM = 0x2000
 # 门户工作台与现货子系统使用不同组件；用户栏来自 10291600 现场 DOM。
 GD_WORKBENCH_USER = '[class*="userInfoContainer"] [class*="userName"]'
 GD_LOGIN_SUCCESS_SELECTOR = f".ant-menu-horizontal, .el-menu, {GD_WORKBENCH_USER}"
+# 多场站单位核对默认选择器：同时兼容广东电力生产门户与统一演练门户顶部单位栏。
+GD_IDENTITY_SELECTOR = f"{GD_WORKBENCH_USER}, #portal-user-greeting"
 
 
 def _migrate_login_selector(config: dict[str, Any]) -> None:
@@ -38,6 +40,8 @@ def _migrate_login_selector(config: dict[str, Any]) -> None:
     legacy_defaults = ([".el-menu"], [".ant-menu-horizontal", ".el-menu"])
     if config.get("target_origin") == "https://pm.gd.csg.cn" and parts in legacy_defaults:
         config["success_selector"] = GD_LOGIN_SUCCESS_SELECTOR
+    if not str(config.get("identity_selector") or "").strip():
+        config["identity_selector"] = GD_IDENTITY_SELECTOR
 
 
 def _windows_uac_disabled() -> bool:
@@ -137,6 +141,12 @@ def _allocate_cdp_port() -> int:
         return sock.getsockname()[1]
 
 
+def _use_system_proxy() -> bool:
+    import os
+
+    return os.environ.get("SPIDER_BROWSER_USE_SYSTEM_PROXY", "").lower() in ("1", "true", "yes")
+
+
 def _build_launch_args(
     chrome_path: str, profile: Path, *, headless: bool, cdp_port: int
 ) -> list[str]:
@@ -162,6 +172,10 @@ def _build_launch_args(
         # 本机地址，这里关闭的是这一项特性，不关闭其他安全特性。
         "--disable-features=CalculateNativeWinOcclusion,LocalNetworkAccessChecks",
     ]
+    # 专用交易浏览器必须直连双网卡 /32 专网路由与本机 127.0.0.1:10443 证书控件，
+    # 绕过 Clash/企业代理等系统代理（否则请求被本机代理截走导致 HTTP 502 或走错网卡）。
+    if not _use_system_proxy():
+        args.append("--no-proxy-server")
     if headless:
         args.append("--headless=new" if sys.platform != "win32" else "--headless")
     return args
@@ -441,6 +455,7 @@ class SharedBrowser:
         self._context: Any = None
         self._pages: list[Any] = []
         self._chrome_proc: subprocess.Popen | None = None
+        self._owns_deelevated: bool = False
         self._playwright: Any = None
         self._current_page_idx = 0
         self._profile_dir: Path | None = None
@@ -464,8 +479,9 @@ class SharedBrowser:
             "mode": "managed", "endpoint": "http://127.0.0.1:9222",
             "profile_dir": str(default_profile_dir()), "auth_policy": "reuse_only",
             "target_origin": "https://pm.gd.csg.cn",
+            "entry_url": "",
             "success_selector": GD_LOGIN_SUCCESS_SELECTOR,
-            "identity_selector": "", "expected_identity": "",
+            "identity_selector": GD_IDENTITY_SELECTOR, "expected_identity": "",
         }
         self._run: dict[str, Any] | None = None
         self._resume_event = asyncio.Event()
@@ -622,7 +638,7 @@ class SharedBrowser:
             "running": self.is_running, "page_count": len(page_ids) or len(pages),
             "current_url": current_url, "current_page_idx": idx,
             "selected_page_id": page_ids.get(pages[idx]) if pages else None,
-            "owns_process": chrome_proc is not None and chrome_proc.poll() is None,
+            "owns_process": (chrome_proc is not None and chrome_proc.poll() is None) or (self.is_running and getattr(self, "_owns_deelevated", False)),
             "pid": chrome_proc.pid if chrome_proc else None,
             "download_dir": str(managed_dir) if self.is_running and managed_dir else "",
             "busy": bool(exec_lock.locked()) if exec_lock is not None else False,
@@ -1282,6 +1298,9 @@ class SharedBrowser:
                                     raise RuntimeError(f"已有专用 Chrome 正在运行，但接入失败：{exc}") from exc
                     except (httpx.HTTPError, ValueError):
                         await asyncio.to_thread(self._cleanup_orphan_chrome_for_profile, profile)
+            elif (profile / "lockfile").exists():
+                # 上次未写下端点文件但遗留了同 Profile 进程时，先清理残留避免新进程退化为交接退出。
+                await asyncio.to_thread(self._cleanup_orphan_chrome_for_profile, profile)
             port = _allocate_cdp_port()
             endpoint = f"http://127.0.0.1:{port}"
             self._chrome_log = profile / "chrome.log"
@@ -1292,17 +1311,35 @@ class SharedBrowser:
             )
             try:
                 import httpx
+                import time as _time
+
+                # Windows 管理员进程拉起 Chrome 时，Chrome 会自动降权派生 --do-not-de-elevate
+                # 子进程监听同一调试端口，父进程随即以 exit code 0 正常退出。
+                # 因此仅对非 0 退出码立刻报错；exit code 0 须继续等待最多 8s 确认降权子进程是否已就绪。
+                zero_exit_deadline: float | None = None
                 async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
                     for _ in range(60):
-                        code = self._chrome_proc.poll()
-                        if code is not None:
-                            raise RuntimeError(self._describe_exit("Chrome 启动失败（请检查 Profile 是否已被占用）", code, self._chrome_log_tail()))
                         try:
                             response = await client.get(endpoint + "/json/version")
                             response.raise_for_status()
+                            if self._chrome_proc is not None and self._chrome_proc.poll() is not None:
+                                self._chrome_proc = None
+                                self._owns_deelevated = True
+                                self._close_chrome_log()
                             break
                         except httpx.HTTPError:
-                            await asyncio.sleep(0.25)
+                            pass
+                        code = self._chrome_proc.poll() if self._chrome_proc is not None else None
+                        if code is not None:
+                            if code != 0:
+                                raise RuntimeError(self._describe_exit("Chrome 启动失败（请检查 Profile 是否已被占用）", code, self._chrome_log_tail()))
+                            now_mono = _time.monotonic()
+                            if zero_exit_deadline is None:
+                                zero_exit_deadline = now_mono + 8.0
+                                logger.info("Chrome 启动进程已正常移交（code=0，可能为 Windows 管理员自动降权），继续等待 CDP 端口 {} 就绪...", port)
+                            elif now_mono >= zero_exit_deadline:
+                                raise RuntimeError(self._describe_exit("Chrome 启动失败（请检查 Profile 是否已被占用）", code, self._chrome_log_tail()))
+                        await asyncio.sleep(0.25)
                     else:
                         raise RuntimeError("Chrome 调试端口启动超时")
                 await self._connect(endpoint)
@@ -1441,6 +1478,11 @@ class SharedBrowser:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     await asyncio.to_thread(proc.wait, timeout=5)
+        if getattr(self, "_owns_deelevated", False):
+            self._owns_deelevated = False
+            profile = getattr(self, "_profile_dir", None)
+            if profile is not None:
+                await asyncio.to_thread(self._cleanup_orphan_chrome_for_profile, profile)
         self._close_chrome_log()
 
     async def close(self) -> None:
@@ -1754,13 +1796,22 @@ class SharedBrowser:
         if self._run:
             kind = event.get("event")
             if kind in ("error_pause", "waiting_input"):
-                if self._run["state"] != "paused":
+                already_paused = self._run["state"] == "paused"
+                if not already_paused:
                     self._resume_event.clear()
                     self._run["pause_version"] += 1
+                incoming_reason = str(event.get("error") or event.get("message") or "").strip()
+                existing_reason = str(self._run.get("reason") or "").strip()
+                generic_pause = incoming_reason in ("", "等待人工操作", "已暂停整个任务，等待人工处理")
+                # 紧随 error_pause 之后的 waiting_input 不得用笼统文案覆盖已经记录的具体故障原因
+                if kind == "waiting_input" and already_paused and existing_reason and generic_pause:
+                    final_reason = existing_reason
+                else:
+                    final_reason = incoming_reason or existing_reason or "等待人工操作"
                 self._run.update(
                     state="paused",
                     pause_requested=False,
-                    reason=event.get("error") or event.get("message") or "等待人工操作",
+                    reason=final_reason,
                 )
             elif kind == "ruishu_fuse_tripped":
                 self._run.update(
@@ -1781,6 +1832,13 @@ class SharedBrowser:
                     pause_requested=False,
                     reason=event.get("error") or event.get("message") or "执行失败",
                 )
+            elif kind == "station_start":
+                st = str(event.get("name") or "").strip()
+                if st:
+                    self._run["station"] = st
+                self._run["step_label"] = f"切换场站：{st}" if st else "切换场站"
+                if self._run.get("state") == "failed" and not self._run.get("ruishu_fuse"):
+                    self._run.update(state="running", reason="")
             elif kind == "station_wifi":
                 st = str(event.get("name") or "").strip()
                 if st:
@@ -1788,6 +1846,8 @@ class SharedBrowser:
                 msg = str(event.get("message") or "").strip()
                 if msg:
                     self._run["step_label"] = msg[:80]
+                if self._run.get("state") == "failed" and not self._run.get("ruishu_fuse"):
+                    self._run.update(state="running", reason="")
             elif kind == "indicator_status":
                 ind = str(event.get("indicator") or "").strip()
                 if ind:
@@ -1795,6 +1855,8 @@ class SharedBrowser:
                 msg = str(event.get("message") or "").strip()
                 if msg:
                     self._run["step_label"] = msg[:80]
+                if self._run.get("state") == "failed" and not self._run.get("ruishu_fuse"):
+                    self._run.update(state="running", reason="")
             elif kind == "task_step":
                 phase = str(event.get("phase") or "")
                 nm = str(event.get("name") or "").strip()
@@ -1802,11 +1864,26 @@ class SharedBrowser:
                     self._run["indicator"] = nm
                 elif phase == "login":
                     self._run["step_label"] = "场站登录认证"
+                status = str(event.get("status") or "").lower()
+                if (
+                    status not in ("failed", "error", "aborted")
+                    and self._run.get("state") == "failed"
+                    and not self._run.get("ruishu_fuse")
+                ):
+                    self._run.update(state="running", reason="")
             elif kind == "step_start":
                 self._run["step"] = event.get("step", 0)
                 lbl = str(event.get("summary") or event.get("action") or "").strip()
                 if lbl:
                     self._run["step_label"] = lbl[:80]
+                if self._run.get("state") == "failed" and not self._run.get("ruishu_fuse"):
+                    self._run.update(state="running", reason="")
+            elif kind == "task_done" and event.get("ok") is False and not self._run.get("ruishu_fuse"):
+                self._run.update(
+                    state="failed",
+                    pause_requested=False,
+                    reason=event.get("error") or event.get("message") or self._run.get("reason") or "任务执行未全部成功",
+                )
             event = {**event, "run_id": self._run["id"], "pause_version": self._run["pause_version"]}
             self._save()
         sink = getattr(self, "_event_sink", None)

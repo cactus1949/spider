@@ -2743,7 +2743,7 @@ class WorkflowRunner:
         if self._manual_query_recovery and self._wait_continue:
             self._arm_manual_query_navigation(context)
         self._emit("error_pause", error=message, message=message)
-        self._emit("waiting_input", message="已暂停整个任务，等待人工处理")
+        self._emit("waiting_input", error=message, message=f"{message}（已暂停整个任务，等待人工处理）")
         if not self._wait_continue:
             self._manual_query_recovery = None
             self._mark_failed(message)
@@ -4459,7 +4459,7 @@ class WorkflowRunner:
         if value in ("previous_month_start", "previous_month_end"):
             first, last = self._settlement_month_bounds()
             return first if value.endswith("start") else last
-        if value in ("{target}", "target", "today"):
+        if value in ("{date}", "{target}", "target", "today"):
             return base
         if value == "yesterday":
             return base - timedelta(days=1)
@@ -6053,7 +6053,10 @@ class WorkflowRunner:
         if not selector:
             logger.warning("  fill 缺少 selector")
             return
-        if isinstance(value, str) and "{target_ym}" in value:
+        if isinstance(value, str) and "{date}" in value:
+            target = self.target_date or date.today()
+            value = value.replace("{date}", target.isoformat())
+        elif isinstance(value, str) and "{target_ym}" in value:
             target = self.target_date or date.today()
             value = value.replace("{target_ym}", f"{target.year}年{target.month}月")
         elif query := self._report_query_fill(str(value)):
@@ -6460,7 +6463,7 @@ class WorkflowRunner:
             self._paused = True
             self._emit("error_pause", error=detail, message=reason + "；请人工修复后重新检查",
                        screenshot=screenshot, diagnostics=diagnostics, auth_traffic=traffic)
-            self._emit("waiting_input", message="已暂停整个任务，等待人工处理")
+            self._emit("waiting_input", error=detail, message=f"{reason}（已暂停整个任务，等待人工处理）")
             continued = False
             if self._wait_continue:
                 try:

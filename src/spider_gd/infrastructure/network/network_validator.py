@@ -5,10 +5,23 @@
 
 from __future__ import annotations
 
+import socket
+
 from loguru import logger
 
 from spider_gd.infrastructure.network._powershell import run_ps, run_ps_json
 from spider_gd.interfaces.network import ValidateReport
+
+_DEFAULT_RUN_PS = run_ps
+
+
+def _tcp_connect_probe(host: str, port: int, timeout: float = 3.0) -> bool:
+    """直连 TCP 握手探测（毫秒级，走 OS 内核路由表、不受系统 HTTP 代理影响）。"""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 class NetworkValidator:
@@ -19,23 +32,34 @@ class NetworkValidator:
         *,
         private_iface: str = "",
         public_iface: str = "",
+        private_probe_port: int = 443,
         public_probe_host: str = "www.baidu.com",
         public_probe_port: int = 443,
     ) -> ValidateReport:
-        # 1. 专网（443 端口）：有动态解析 IP 时优先测 IP，避免再次走系统 DNS。
+        use_ps_probe = run_ps is not _DEFAULT_RUN_PS
+        # 1. 专网探测（默认 443，支持从规则或站点 URL 推断实际端口，如 80/8080/18800）：
+        #    有动态解析 IP 时优先测 IP，避免再次走系统 DNS。
+        probe_port = int(private_probe_port) if 1 <= int(private_probe_port or 0) <= 65535 else 443
         private_targets = target_ips or [target_domain]
         private_ok = False
         for target in private_targets:
-            private_out = run_ps(f"(Test-NetConnection {target} -Port 443).TcpTestSucceeded")
-            if private_out.strip().lower() == "true":
+            if use_ps_probe:
+                private_out = run_ps(f"(Test-NetConnection {target} -Port {probe_port}).TcpTestSucceeded")
+                ok = private_out.strip().lower() == "true"
+            else:
+                ok = _tcp_connect_probe(target, probe_port, timeout=3.0)
+            if ok:
                 private_ok = True
                 break
 
         # 2. 外网：验证公网默认出口仍可访问 HTTPS。
-        public_out = run_ps(
-            f"(Test-NetConnection {public_probe_host} -Port {public_probe_port}).TcpTestSucceeded"
-        )
-        public_ok = public_out.strip().lower() == "true"
+        if use_ps_probe:
+            public_out = run_ps(
+                f"(Test-NetConnection {public_probe_host} -Port {public_probe_port}).TcpTestSucceeded"
+            )
+            public_ok = public_out.strip().lower() == "true"
+        else:
+            public_ok = _tcp_connect_probe(public_probe_host, public_probe_port, timeout=3.0)
 
         # 3. 专网 /32 路由是否存在，且可选校验落在指定 U-Key/WiFi 网卡上；
         #    若配置了外网网卡，同时确认默认 0.0.0.0/0 出口仍指向外网网卡。

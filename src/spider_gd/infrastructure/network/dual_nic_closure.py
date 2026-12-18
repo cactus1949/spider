@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from loguru import logger
 
-from spider_gd.infrastructure.network.dns_resolver import DnsResolver
+from spider_gd.infrastructure.network.dns_resolver import DnsResolver, extract_host
 from spider_gd.infrastructure.network.network_validator import NetworkValidator
 from spider_gd.infrastructure.network.route_writer import RouteWriter
 from spider_gd.infrastructure.network.wifi_connector import decode_ssid_name
@@ -95,6 +97,30 @@ def get_connected_ssid(interface_name: str) -> str:
     return ""
 
 
+def _infer_probe_port(domain: str, site_url: str = "", default_port: int = 443) -> int:
+    """按规则自身 host:port/URL 或匹配到的 siteUrl 推断专网 TCP 探测端口（默认 443）。"""
+    raw = (domain or "").strip()
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.port:
+            return int(parsed.port)
+        return 80 if parsed.scheme.lower() == "http" else 443
+    if ":" in raw and raw.count(":") == 1:
+        _, port_str = raw.rsplit(":", 1)
+        if port_str.isdigit() and 1 <= int(port_str) <= 65535:
+            return int(port_str)
+    site_raw = (site_url or "").strip()
+    if site_raw:
+        parsed_site = urlsplit(site_raw if "://" in site_raw else f"https://{site_raw}")
+        rule_host = extract_host(raw).lower()
+        site_host = (parsed_site.hostname or "").strip().lower()
+        if rule_host and site_host and (rule_host == site_host or rule_host.endswith(f".{site_host}") or site_host.endswith(f".{rule_host}")):
+            if parsed_site.port:
+                return int(parsed_site.port)
+            return 80 if parsed_site.scheme.lower() == "http" else 443
+    return default_port
+
+
 class DualNicClosure:
     """运行一次完整双网卡闭环。
 
@@ -110,6 +136,8 @@ class DualNicClosure:
         route_writer_factory: type[RouteWriter] | None = None,
         validator: _Validator | None = None,
         public_iface: str = "",
+        site_url: str = "",
+        private_probe_port: int = 443,
         public_probe_host: str = "www.baidu.com",
         public_probe_port: int = 443,
     ) -> None:
@@ -118,6 +146,8 @@ class DualNicClosure:
         self.route_writer_factory = route_writer_factory or RouteWriter
         self.validator = validator or NetworkValidator()
         self.public_iface = str(public_iface or "").strip()
+        self.site_url = str(site_url or "").strip()
+        self.private_probe_port = int(private_probe_port or 443)
         self.public_probe_host = public_probe_host
         self.public_probe_port = public_probe_port
 
@@ -215,6 +245,17 @@ class DualNicClosure:
             }
             if self.public_iface:
                 validate_kwargs["public_iface"] = self.public_iface
+            probe_port = _infer_probe_port(domain, self.site_url, self.private_probe_port)
+            try:
+                sig = inspect.signature(self.validator.validate)
+                accepts_port = (
+                    "private_probe_port" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                accepts_port = False
+            if accepts_port and probe_port != 443:
+                validate_kwargs["private_probe_port"] = probe_port
             report = self.validator.validate(domain, ips, **validate_kwargs)
             for extra_detail in getattr(report, "details", None) or []:
                 result.details.append(str(extra_detail))

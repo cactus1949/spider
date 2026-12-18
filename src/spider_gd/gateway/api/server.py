@@ -513,7 +513,29 @@ def create_app(
         directory = str(saved.get("downloadDir", "")).strip() or str(service._ctx.settings.storage.data_dir)
         get_shared_browser().set_download_dir(directory)
 
+    def _sync_browser_target_origin() -> None:
+        from urllib.parse import urlsplit
+        from spider_gd.core.crawler.shared_browser import get_shared_browser
+
+        site_url = str(service._ctx.state_store.get_setting("siteUrl") or "").strip()
+        if not site_url or "://" not in site_url:
+            return
+        parsed = urlsplit(site_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return
+        target_origin = f"{parsed.scheme}://{parsed.netloc}"
+        entry_url = site_url if (parsed.path and parsed.path != "/") or parsed.query or parsed.fragment else ""
+        mgr = get_shared_browser()
+        cfg = getattr(mgr, "_config", {}) or {}
+        if str(cfg.get("target_origin") or "").strip() == target_origin and str(cfg.get("entry_url") or "").strip() == entry_url:
+            return
+        try:
+            mgr.configure(target_origin=target_origin, entry_url=entry_url)
+        except Exception as exc:
+            logger.debug("同步浏览器目标站点 origin 跳过（可能正忙）: {}", exc)
+
     _sync_browser_download_dir()
+    _sync_browser_target_origin()
 
     # 本地桌面应用场景：Electron 前端 dev 模式 origin 为 http://localhost:5173，
     # 生产打包后通过 file:// 加载，均需放行 CORS 预检请求。
@@ -2524,8 +2546,14 @@ def create_app(
         wifi_iface = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
         cfg["_scope_station_dir"] = bool(saved_profiles) and station_mode != "any_one"
         if saved_profiles or selected_ids:
-            if hw_provider.is_virtual:
-                ukey_plan = hw_provider.plan_stations(
+            from spider_gd.infrastructure.hardware_provider import (
+                VirtualHardwareProvider,
+                should_skip_physical_ukey_check,
+            )
+
+            if hw_provider.is_virtual or should_skip_physical_ukey_check(service._ctx):
+                planner = hw_provider if hw_provider.is_virtual else VirtualHardwareProvider(service._ctx)
+                ukey_plan = planner.plan_stations(
                     saved_profiles,
                     selected_ids=selected_ids,
                     mode="manual",
@@ -2553,8 +2581,10 @@ def create_app(
                 with contextlib.suppress(Exception):
                     service._ctx.state_store.append_execution_log_detail(exec_id, report)
             if ukey_plan.cancelled:
+                _fail_early_log("已取消选择场站")
                 raise HTTPException(status_code=409, detail="已取消选择场站")
             if not ukey_plan.started:
+                _fail_early_log(report or "没有可执行的场站")
                 raise HTTPException(status_code=409, detail=report or "没有可执行的场站")
             station_queue = await run_hardware_blocking(
                 order_station_queue_for_mode,
@@ -3190,6 +3220,8 @@ def create_app(
         stored = service._ctx.state_store.get_all_settings()
         if "downloadDir" in kv:
             _sync_browser_download_dir()
+        if "siteUrl" in kv:
+            _sync_browser_target_origin()
         try:
             from spider_gd.app import build_alert_gateway
 
@@ -3205,6 +3237,8 @@ def create_app(
             readback["deliveryEmailPassword"] = "******"
         if readback.get("deliveryDingtalkSecret"):
             readback["deliveryDingtalkSecret"] = "******"
+        if readback.get("stationProfiles"):
+            readback["stationProfiles"] = mask_station_profiles(readback["stationProfiles"])
         return {"status": "ok", "settings": readback}
 
     @app.get("/api/stations/usb-devices")
@@ -5218,13 +5252,16 @@ def create_app(
                 }
             cache_dir = Path(service._ctx.settings.storage.data_dir) / "network" / "dns_cache"
             public_iface = str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
+            site_url = str(service._ctx.state_store.get_setting("siteUrl") or "").strip()
             closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
             if public_iface:
                 closure_kwargs["public_iface"] = public_iface
+            if site_url:
+                closure_kwargs["site_url"] = site_url
             closure = DualNicClosure(**closure_kwargs)
             report = closure.apply_rules(rules)
             details = [*combined_wifi_details, *report.details]
-            message = f"{wifi_message}；{report.message}" if combined_wifi_details else report.message
+            message = f"{wifi_message}；{report.message}" if wifi_details else report.message
             return {
                 "status": report.status,
                 "applied": report.applied,

@@ -745,12 +745,12 @@ def _is_relative_date_value(value: object) -> bool:
     if value is None:
         return True
     text = str(value)
-    return text in {"today", "yesterday"} or bool(_re.fullmatch(r"-\d+d", text))
+    return text in {"today", "yesterday", "{date}", "{target}"} or bool(_re.fullmatch(r"-\d+d", text))
 
 
 def _resolve_relative_date_value(value: object, target: date) -> str:
     text = str(value or "today")
-    if text == "today":
+    if text in {"today", "{date}", "{target}"}:
         return target.isoformat()
     if text == "yesterday":
         return (target - timedelta(days=1)).isoformat()
@@ -785,6 +785,8 @@ def apply_target_date_to_workflow(cfg: dict, target: date | None) -> dict:
         action = step.get("action")
         if action == "pick_date" and _is_relative_date_value(step.get("value")):
             step["value"] = target.isoformat()
+        elif action == "fill" and isinstance(step.get("value"), str) and "{date}" in step.get("value"):
+            step["value"] = step["value"].replace("{date}", target.isoformat())
         elif action == "fill" and _report_fill(copied, step.get("value"), target):
             step["value"] = _report_fill(copied, step.get("value"), target)
         elif action == "fill" and step.get("value") == "{target}":
@@ -1970,7 +1972,14 @@ class TaskRunner:
 
         def scan_visible() -> list[str]:
             try:
-                networks = connector.list_networks(iface) if iface else connector.list_networks()
+                try:
+                    networks = (
+                        connector.list_networks(iface, active_scan=True)
+                        if iface
+                        else connector.list_networks(active_scan=True)
+                    )
+                except TypeError:
+                    networks = connector.list_networks(iface) if iface else connector.list_networks()
                 return [item.ssid for item in networks]
             except Exception:
                 return []

@@ -34,6 +34,39 @@ def is_local_mock_url(url: str) -> bool:
         return False
 
 
+def is_mock_portal_url(url: str) -> bool:
+    """判断是否为模拟交易站点地址（本机或部署在测试服务器上的 /mock/... 入口）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    if is_local_mock_url(raw):
+        return True
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        path = (parsed.path or "").strip().lower()
+        return path.startswith("/mock/") or path == "/mock"
+    except Exception:
+        return False
+
+
+def should_skip_physical_ukey_check(ctx_or_store: Any) -> bool:
+    """判定当前站点/登录方式是否无需强制校验本机物理飞天 UKey 智能卡。
+
+    规则（安全默认收紧）：
+    - 纯软件虚拟模式（virtual）→ 跳过
+    - 账号密码登录（loginMode/authMode == 'password'）→ 跳过（无证书智能卡）
+    - 模拟演练站点（/mock/...，允许搭配真实双网卡与随身 WiFi 切换，用模拟 PIN 区分场站）→ 跳过
+    - 生产交易平台证书登录（如 pm.gd.csg.cn + cert）→ 严格校验物理 UKey，绝不放行
+    """
+    if resolve_hardware_mode(ctx_or_store).mode == "virtual":
+        return True
+    login_mode = (_read_setting(ctx_or_store, "loginMode") or _read_setting(ctx_or_store, "authMode") or "cert").strip().lower()
+    if login_mode == "password":
+        return True
+    site_url = _read_setting(ctx_or_store, "siteUrl").strip()
+    return is_mock_portal_url(site_url)
+
+
 def _read_setting(ctx_or_store: Any, key: str) -> str:
     store = getattr(ctx_or_store, "state_store", ctx_or_store)
     getter = getattr(store, "get_setting", None)
@@ -504,10 +537,12 @@ def run_hardware_self_test(ctx: Any) -> HardwareSelfTestReport:
         ]
         ukey_cnt = len(ukey_list) or len(bound_matched)
         thumbs = provider.silent_cert_thumbprints()
-        login_mode = _read_setting(ctx, "loginMode").strip().lower() or "cert"
-        ukey_ok = ukey_cnt > 0 or bool(thumbs) or provider.is_virtual or login_mode != "cert"
+        skip_ukey = should_skip_physical_ukey_check(ctx)
+        ukey_ok = ukey_cnt > 0 or bool(thumbs) or skip_ukey
         if provider.is_virtual and ukey_cnt == 0:
             ukey_summary = "纯软件模式（免实体 UKey）"
+        elif skip_ukey and ukey_cnt == 0 and not thumbs:
+            ukey_summary = "当前登录模式/模拟站免实体 UKey（按场站配置 PIN/WiFi 执行）"
         elif not ukey_list and bound_matched:
             names = "、".join(str(d.get("name") or d.get("id") or "USB") for d in bound_matched[:3])
             ukey_summary = f"检测到 {len(bound_matched)} 个已绑定测试 USB/UKey（{names}）"

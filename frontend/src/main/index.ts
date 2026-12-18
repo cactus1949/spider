@@ -30,6 +30,18 @@ function createWindow(): BrowserWindow {
 
   win.on('ready-to-show', () => win.show())
   win.on('page-title-updated', (event) => event.preventDefault())
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error('[renderer:did-fail-load]', { code, desc, url })
+  })
+  win.webContents.on('preload-error', (_e, preloadPath, err) => {
+    console.error('[renderer:preload-error]', preloadPath, err)
+  })
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[renderer:gone]', details)
+  })
+  win.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    if (level >= 2) console.error('[renderer:console]', { level, message, sourceId, line })
+  })
 
   // 关闭按钮 → 隐藏到托盘，不退出
   win.on('close', (e) => {
