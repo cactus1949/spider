@@ -18,6 +18,7 @@ class NetworkValidator:
         target_ips: list[str],
         *,
         private_iface: str = "",
+        public_iface: str = "",
         public_probe_host: str = "www.baidu.com",
         public_probe_port: int = 443,
     ) -> ValidateReport:
@@ -36,7 +37,8 @@ class NetworkValidator:
         )
         public_ok = public_out.strip().lower() == "true"
 
-        # 3. 专网 /32 路由是否存在，且可选校验落在指定 U-Key/WiFi 网卡上。
+        # 3. 专网 /32 路由是否存在，且可选校验落在指定 U-Key/WiFi 网卡上；
+        #    若配置了外网网卡，同时确认默认 0.0.0.0/0 出口仍指向外网网卡。
         routes = run_ps_json(
             "Get-NetRoute | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,ifIndex"
         )
@@ -51,11 +53,29 @@ class NetworkValidator:
                     routes_ok = False
                     break
 
+        public_route_note = ""
+        if public_iface:
+            default_routes = [
+                r for r in routes if r.get("DestinationPrefix") == "0.0.0.0/0"
+            ]
+            pub_defaults = [
+                r for r in default_routes if r.get("InterfaceAlias") == public_iface
+            ]
+            if not pub_defaults:
+                public_route_note = (
+                    f"外网网卡 {public_iface} 当前无默认路由 0.0.0.0/0，请检查网线或办公 WiFi 连接"
+                )
+                logger.warning(public_route_note)
+
         report = ValidateReport(
             public_ok=public_ok,
             private_ok=private_ok,
             routes_ok=routes_ok,
         )
+        if public_route_note:
+            report.details.append(f"WARN {public_route_note}")
+        elif public_iface:
+            report.details.append(f"OK 外网默认出口: {public_iface}")
         logger.info(
             "验证结果 public={} private={} routes={} passed={}",
             public_ok,

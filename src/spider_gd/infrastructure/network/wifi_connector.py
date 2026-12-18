@@ -197,6 +197,73 @@ def detect_platform(system_name: str | None = None) -> str:
     return "unsupported"
 
 
+def wait_for_interface_ip_ready(
+    interface_name: str,
+    *,
+    timeout_sec: float = 8.0,
+    poll_interval_sec: float = 0.8,
+    runner: CommandRunner | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> tuple[bool, str]:
+    """切换 WiFi 后等待 DHCP 分配有效 IPv4 与网关，防止立刻写路由时拿不到网关（支持 Windows 与 macOS）。"""
+    iface = (interface_name or "").strip()
+    plat = detect_platform()
+    if plat not in {"windows", "macos"} and runner is None:
+        return True, ""
+    if not iface:
+        return True, ""
+    exec_fn = runner or subprocess.run
+    sleep_fn = sleeper or time.sleep
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+
+    if plat == "macos" and runner is None:
+        last_ip = ""
+        while True:
+            try:
+                ip_res = exec_fn(["ipconfig", "getifaddr", iface], capture_output=True, timeout=5)
+                ip_clean = ensure_text(ip_res.stdout).strip().split()[0] if ensure_text(ip_res.stdout).strip() else ""
+                last_ip = ip_clean
+                if ip_clean and not ip_clean.startswith("169.254.") and ip_clean != "0.0.0.0":
+                    gw_clean = ""
+                    try:
+                        gw_res = exec_fn(["ipconfig", "getoption", iface, "router"], capture_output=True, timeout=5)
+                        gw_clean = ensure_text(gw_res.stdout).strip().split()[0] if ensure_text(gw_res.stdout).strip() else ""
+                    except Exception:
+                        gw_clean = ""
+                    return True, f"IP={ip_clean}" + (f" 网关={gw_clean}" if gw_clean else "")
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            sleep_fn(poll_interval_sec)
+        return False, f"网卡 {iface} 切换后未在 {timeout_sec:.0f}s 内获得有效 DHCP IP（当前 {last_ip or '无'}）"
+
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        f'$cfg = Get-NetIPConfiguration -InterfaceAlias "{iface}" -ErrorAction SilentlyContinue; '
+        'if ($cfg) { "$($cfg.IPv4Address.IPAddress)|$($cfg.IPv4DefaultGateway.NextHop)" }',
+    ]
+    last_ip = ""
+    while True:
+        try:
+            res = exec_fn(cmd, capture_output=True, timeout=5)
+            text = ensure_text(res.stdout).strip()
+            ip_part, _, gw_part = text.partition("|")
+            ip_clean = ip_part.strip().split()[0] if ip_part.strip() else ""
+            gw_clean = gw_part.strip().split()[0] if gw_part.strip() else ""
+            last_ip = ip_clean
+            if ip_clean and not ip_clean.startswith("169.254.") and ip_clean != "0.0.0.0":
+                return True, f"IP={ip_clean}" + (f" 网关={gw_clean}" if gw_clean else "")
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        sleep_fn(poll_interval_sec)
+    return False, f"网卡 {iface} 切换后未在 {timeout_sec:.0f}s 内获得有效 DHCP IP（当前 {last_ip or '无'}）"
+
+
 class WifiConnector:
     """Best-effort WiFi connector for Windows/macOS/Linux."""
 
@@ -255,9 +322,27 @@ class WifiConnector:
         result.details.append(f"等待 {int(WIFI_SWITCH_CHECK_DELAY_SEC)} 秒后核对当前 WiFi")
         self.sleeper(WIFI_SWITCH_CHECK_DELAY_SEC)
         result.current_ssid = self.current_ssid(interface_name)
+        if result.current_ssid != target_ssid:
+            extra_budget = max(0.0, float(options.timeout_sec or 0) - WIFI_SWITCH_CHECK_DELAY_SEC)
+            if extra_budget > 0:
+                waited = 0.0
+                while waited < extra_budget:
+                    step = min(self.poll_interval_sec, extra_budget - waited)
+                    self.sleeper(step)
+                    waited += step
+                    result.current_ssid = self.current_ssid(interface_name)
+                    if result.current_ssid == target_ssid:
+                        break
         if result.current_ssid == target_ssid:
             result.ok = True
             result.message = f"已切换到目标 WiFi: {target_ssid}"
+            result.details.append(result.message)
+        elif self.platform == "macos" and not result.current_ssid and self._macos_wifi_link_active(interface_name):
+            # macOS 14+/15+/26 在未授予定位服务权限时会把 SSID 回读脱敏为 <redacted>，
+            # 若 networksetup 连接命令成功且无线网卡已建立链路/拿到 DHCP 地址，视为切换成功并如实提示。
+            result.ok = True
+            result.current_ssid = target_ssid
+            result.message = f"已切换到目标 WiFi: {target_ssid}（macOS 隐私限制隐藏了 SSID 回读，链路已就绪）"
             result.details.append(result.message)
         else:
             actual = result.current_ssid or "<未连接>"
@@ -274,20 +359,28 @@ class WifiConnector:
             return self._current_ssid_linux(interface_name)
         return ""
 
-    def list_networks(self, interface_name: str = "") -> list[WifiNetwork]:
+    def scan_networks(self, interface_name: str = "") -> tuple[list[WifiNetwork], str]:
+        """单次扫描可用 WiFi 并返回 ``(networks, current_ssid)``，避免重复触发系统扫描命令。"""
         if self.platform == "unsupported":
-            return []
+            return [], ""
+        if self.platform == "macos":
+            return self._scan_macos_networks(interface_name)
         if self.platform == "windows":
             networks = self._list_windows_networks(interface_name)
-        elif self.platform == "macos":
-            networks = self._list_macos_networks(interface_name)
         elif self.platform == "linux":
             networks = self._list_linux_networks(interface_name)
         else:
             networks = []
-        current = self.current_ssid(interface_name)
+        try:
+            current = self.current_ssid(interface_name)
+        except Exception:
+            current = ""
         for item in networks:
             item.current = bool(current and item.ssid == current)
+        return networks, current
+
+    def list_networks(self, interface_name: str = "") -> list[WifiNetwork]:
+        networks, _ = self.scan_networks(interface_name)
         return networks
 
     def _connect(self, options: WifiConnectOptions) -> list[str]:
@@ -335,15 +428,116 @@ class WifiConnector:
                 return decode_ssid_name(value)
         return ""
 
+    @staticmethod
+    def _is_macos_redacted(value: str) -> bool:
+        norm = (value or "").strip().lower()
+        return not norm or norm in {"<redacted>", "redacted", "(null)", "none"}
+
+    @staticmethod
+    def _macos_cmd(name: str) -> str:
+        """优先返回 PATH 中的命令名，若打包环境 PATH 精简则回退 /usr/sbin 绝对路径。"""
+        import shutil
+
+        if shutil.which(name):
+            return name
+        abs_path = Path("/usr/sbin") / name
+        if abs_path.exists():
+            return str(abs_path)
+        return name
+
+    def _probe_macos_current_fast(self, device: str) -> tuple[str, bool]:
+        """快速读取当前 SSID 与隐私脱敏状态（< 0.1s，不调用慢速 system_profiler）。"""
+        if not device:
+            return "", False
+        redacted = False
+        # 1) 传统 networksetup -getairportnetwork（旧版 macOS 或已授权时直接返回真实 SSID）
+        try:
+            result = self._run([self._macos_cmd("networksetup"), "-getairportnetwork", device], timeout=6)
+            text = result.stdout.strip()
+            if result.returncode == 0 and ":" in text and "not associated" not in text.lower():
+                cand = text.split(":", 1)[1].strip()
+                if not self._is_macos_redacted(cand):
+                    return cand, False
+                redacted = True
+        except Exception:
+            pass
+        # 2) macOS 14+/15+/26：ipconfig getsummary <device>
+        try:
+            summary = self._run([self._macos_cmd("ipconfig"), "getsummary", device], timeout=5)
+            if summary.returncode == 0 and summary.stdout:
+                for line in summary.stdout.splitlines():
+                    key, sep, val = line.partition(":")
+                    if sep and key.strip() == "SSID":
+                        cand = val.strip()
+                        if not self._is_macos_redacted(cand):
+                            return cand, False
+                        redacted = True
+        except Exception:
+            pass
+        return "", redacted
+
     def _current_ssid_macos(self, interface_name: str = "") -> str:
         device = interface_name.strip() or self._default_macos_wifi_device()
         if not device:
             return ""
-        result = self._run(["networksetup", "-getairportnetwork", device], timeout=8)
-        text = result.stdout.strip()
-        if ":" not in text:
+        ssid, redacted = self._probe_macos_current_fast(device)
+        if ssid:
+            return ssid
+        # 若 ipconfig 已确认系统正在隐私脱敏（<redacted>），system_profiler 同样脱敏，跳过 4.5s 无效等待
+        if redacted:
             return ""
-        return text.split(":", 1)[1].strip()
+        # 3) 兜底尝试 system_profiler SPAirPortDataType 解析 Current Network Information
+        try:
+            sp = self._run([self._macos_cmd("system_profiler"), "SPAirPortDataType"], timeout=10)
+            if sp.returncode == 0 and sp.stdout:
+                cur_ssid, _ = self._parse_macos_system_profiler(sp.stdout)
+                if cur_ssid:
+                    return cur_ssid
+        except Exception:
+            pass
+        return ""
+
+    def _macos_wifi_link_active(self, interface_name: str = "") -> bool:
+        return bool(self.macos_wifi_status(interface_name).get("connected"))
+
+    def macos_wifi_status(self, interface_name: str = "") -> dict[str, Any]:
+        """返回 macOS 无线网卡的真实连接状态、IP 与隐私脱敏标记（即使 SSID 被系统隐藏也能确认是否已连网）。"""
+        if self.platform != "macos":
+            return {"connected": False, "interface": "", "ip": "", "privacy_redacted": False}
+        device = interface_name.strip() or self._default_macos_wifi_device()
+        if not device:
+            return {"connected": False, "interface": "", "ip": "", "privacy_redacted": False}
+        ip_val = ""
+        connected = False
+        redacted = False
+        try:
+            ip_res = self._run(["ipconfig", "getifaddr", device], timeout=5)
+            cand = ip_res.stdout.strip().split()[0] if ip_res.stdout.strip() else ""
+            if cand and not cand.startswith("169.254.") and cand != "0.0.0.0":
+                ip_val = cand
+                connected = True
+        except Exception:
+            pass
+        try:
+            summary = self._run(["ipconfig", "getsummary", device], timeout=5)
+            for line in summary.stdout.splitlines():
+                key, sep, val = line.partition(":")
+                if not sep:
+                    continue
+                k = key.strip()
+                v = val.strip()
+                if k == "LinkStatusActive" and v.upper() == "TRUE":
+                    connected = True
+                elif k == "SSID" and self._is_macos_redacted(v):
+                    redacted = True
+        except Exception:
+            pass
+        return {
+            "connected": connected,
+            "interface": device,
+            "ip": ip_val,
+            "privacy_redacted": connected and redacted,
+        }
 
     def _current_ssid_linux(self, interface_name: str = "") -> str:
         cmd = ["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"]
@@ -369,6 +563,15 @@ class WifiConnector:
         if interface_name:
             cmd.append(f"interface={interface_name}")
         result = self._run(cmd, timeout=15)
+        if result.returncode != 0 and not options.password and ssid != profile_name:
+            # 未填密码时，用户可能已在 Windows 系统里保存过该 WiFi（配置名通常就是 SSID）
+            fallback_cmd = ["netsh", "wlan", "connect", f"name={ssid}"]
+            if interface_name:
+                fallback_cmd.append(f"interface={interface_name}")
+            fallback_res = self._run(fallback_cmd, timeout=15)
+            if fallback_res.returncode == 0:
+                details.append(f"复用 Windows 已保存配置连接 WiFi: {ssid}")
+                return details
         if result.returncode != 0:
             output = result.stderr.strip() or result.stdout.strip()
             raise RuntimeError(f"netsh connect 失败: {output}")
@@ -512,9 +715,14 @@ class WifiConnector:
         if options.password:
             cmd.append(options.password)
         result = self._run(cmd, timeout=20)
-        if result.returncode != 0:
-            raise RuntimeError(f"networksetup 连接失败: {result.stderr.strip() or result.stdout.strip()}")
-        return [f"已请求 macOS 连接 WiFi: {options.ssid.strip()}"]
+        combined = f"{result.stderr}\n{result.stdout}".strip()
+        lowered = combined.lower()
+        if result.returncode != 0 or any(
+            tok in lowered
+            for tok in ("could not find network", "failed to join", "is not a wi-fi interface", "error:")
+        ):
+            raise RuntimeError(f"networksetup 连接失败: {combined or f'exit {result.returncode}'}")
+        return [f"已请求 macOS ({device}) 连接 WiFi: {options.ssid.strip()}"]
 
     def _connect_linux(self, options: WifiConnectOptions) -> list[str]:
         cmd = ["nmcli", "device", "wifi", "connect", options.ssid.strip()]
@@ -560,14 +768,166 @@ class WifiConnector:
         flush()
         return networks
 
-    def _list_macos_networks(self, interface_name: str = "") -> list[WifiNetwork]:
+    def _scan_macos_networks(self, interface_name: str = "") -> tuple[list[WifiNetwork], str]:
+        """单次高速扫描 macOS WiFi 列表（< 0.1s 隐私脱敏快速路径），避免重复调用 system_profiler。"""
+        default_dev = self._default_macos_wifi_device()
+        probe_dev = interface_name.strip() or default_dev
+        current, redacted = self._probe_macos_current_fast(probe_dev)
+        if not current and not redacted and default_dev and default_dev != probe_dev:
+            current, redacted = self._probe_macos_current_fast(default_dev)
+
+        scanned: list[WifiNetwork] = []
+        # 1) 旧版 macOS (< 14.4) 若仍存在 airport 工具，优先实时扫描
         airport = self._airport_path()
-        if not airport:
-            raise RuntimeError("未找到 macOS WiFi 扫描工具")
-        result = self._run([airport, "-s"], timeout=12)
-        if result.returncode != 0:
-            raise RuntimeError(f"airport 扫描 WiFi 失败: {result.stderr.strip() or result.stdout.strip()}")
-        return self._parse_macos_airport_scan(result.stdout)
+        if airport:
+            try:
+                result = self._run([airport, "-s"], timeout=10)
+                if result.returncode == 0:
+                    scanned = self._parse_macos_airport_scan(result.stdout)
+            except Exception:
+                scanned = []
+
+        # 2) 未触发系统定位脱敏时，再尝试一次 system_profiler SPAirPortDataType 扫描附近网络
+        if not scanned and not redacted:
+            try:
+                sp = self._run([self._macos_cmd("system_profiler"), "SPAirPortDataType"], timeout=12)
+                if sp.returncode == 0 and sp.stdout:
+                    sp_cur, scanned = self._parse_macos_system_profiler(sp.stdout)
+                    if sp_cur and not current:
+                        current = sp_cur
+            except Exception:
+                pass
+
+        # 3) 读取本机已保存的常用 Wi-Fi 列表（0.04s，macOS 14+/15+/26 脱敏时立即可用）
+        saved: list[WifiNetwork] = []
+        candidates: list[str] = []
+        if interface_name.strip():
+            candidates.append(interface_name.strip())
+        if default_dev and default_dev not in candidates:
+            candidates.append(default_dev)
+        for device in candidates:
+            try:
+                pref = self._run(
+                    [self._macos_cmd("networksetup"), "-listpreferredwirelessnetworks", device],
+                    timeout=6,
+                )
+                if pref.returncode == 0 and pref.stdout:
+                    saved = self._parse_macos_preferred_networks(pref.stdout)
+                    if saved:
+                        break
+            except Exception:
+                continue
+
+        # 合并去重：当前连接/实时扫描在前，已保存网络补足在后
+        merged: list[WifiNetwork] = []
+        seen: set[str] = set()
+        if current:
+            seen.add(current)
+            matched_cur = next((item for item in scanned if item.ssid == current), None)
+            merged.append(
+                WifiNetwork(
+                    ssid=current,
+                    signal=matched_cur.signal if matched_cur else "",
+                    security=matched_cur.security if matched_cur else "",
+                    current=True,
+                )
+            )
+        for item in (*scanned, *saved):
+            if not item.ssid or item.ssid in seen:
+                continue
+            seen.add(item.ssid)
+            item.current = bool(current and item.ssid == current)
+            merged.append(item)
+        return merged, current
+
+    def _list_macos_networks(self, interface_name: str = "") -> list[WifiNetwork]:
+        networks, _ = self._scan_macos_networks(interface_name)
+        return networks
+
+    def _parse_macos_system_profiler(self, stdout: str) -> tuple[str, list[WifiNetwork]]:
+        """解析 `system_profiler SPAirPortDataType` 输出，过滤 `<redacted>` 脱敏项。"""
+        current_ssid = ""
+        networks: list[WifiNetwork] = []
+        seen: set[str] = set()
+        section = ""
+        section_indent = -1
+        entry_indent = -1
+        active_net: WifiNetwork | None = None
+
+        def flush() -> None:
+            nonlocal active_net
+            if active_net and active_net.ssid and active_net.ssid not in seen:
+                seen.add(active_net.ssid)
+                networks.append(active_net)
+            active_net = None
+
+        for raw_line in (stdout or "").splitlines():
+            if not raw_line.strip():
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            stripped = raw_line.strip()
+
+            if stripped == "Current Network Information:":
+                flush()
+                section = "current"
+                section_indent = indent
+                entry_indent = -1
+                continue
+            if stripped == "Other Local Wi-Fi Networks:":
+                flush()
+                section = "other"
+                section_indent = indent
+                entry_indent = -1
+                continue
+            if section and indent <= section_indent:
+                flush()
+                section = ""
+                section_indent = -1
+                entry_indent = -1
+                continue
+            if not section:
+                continue
+
+            if stripped.endswith(":") and ":" not in stripped[:-1]:
+                if entry_indent < 0 or indent <= entry_indent:
+                    flush()
+                    entry_indent = indent
+                    name = stripped[:-1].strip()
+                    if not self._is_macos_redacted(name):
+                        if section == "current" and not current_ssid:
+                            current_ssid = name
+                        active_net = WifiNetwork(ssid=name, current=(section == "current"))
+                    else:
+                        active_net = None
+                continue
+
+            if active_net is not None and ":" in stripped:
+                k, v = [p.strip() for p in stripped.split(":", 1)]
+                kl = k.lower()
+                if kl == "security" and not active_net.security:
+                    active_net.security = v
+                elif kl == "signal / noise" and not active_net.signal:
+                    rssi_part = v.split("/", 1)[0].strip()
+                    active_net.signal = rssi_part
+
+        flush()
+        return current_ssid, networks
+
+    def _parse_macos_preferred_networks(self, stdout: str) -> list[WifiNetwork]:
+        """解析 `networksetup -listpreferredwirelessnetworks <dev>` 输出。"""
+        networks: list[WifiNetwork] = []
+        seen: set[str] = set()
+        for idx, line in enumerate((stdout or "").splitlines()):
+            text = line.strip()
+            if not text:
+                continue
+            if idx == 0 and text.lower().startswith("preferred networks on "):
+                continue
+            if self._is_macos_redacted(text) or text in seen:
+                continue
+            seen.add(text)
+            networks.append(WifiNetwork(ssid=text, signal="", security="macOS 已保存网络"))
+        return networks
 
     def _list_linux_networks(self, interface_name: str = "") -> list[WifiNetwork]:
         cmd = ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi"]
@@ -604,7 +964,7 @@ class WifiConnector:
         return current
 
     def _default_macos_wifi_device(self) -> str:
-        result = self._run(["networksetup", "-listallhardwareports"], timeout=8)
+        result = self._run([self._macos_cmd("networksetup"), "-listallhardwareports"], timeout=8)
         current_port = ""
         for line in result.stdout.splitlines():
             text = line.strip()
@@ -679,7 +1039,7 @@ class WifiConnector:
     </SSID>
   </SSIDConfig>
   <connectionType>ESS</connectionType>
-  <connectionMode>auto</connectionMode>
+  <connectionMode>manual</connectionMode>
   <MSM>
     <security>
       <authEncryption>

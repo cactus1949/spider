@@ -812,6 +812,8 @@ class WorkflowRunner:
         output_dirs: dict[str, str] | None = None,
         output_repeat_dates: dict[str, list] | None = None,
         custom_filenames: dict[str, str] | None = None,
+        date_order: str = "asc",
+        budget_guard=None,
     ):
         self.config = config
         self.name = config.get("name", "unnamed")
@@ -832,22 +834,27 @@ class WorkflowRunner:
         self._overwrite_current = False
         self.headless = headless
         self.minimized = minimized
+        order_raw = str(date_order or config.get("date_order") or "asc").strip().lower()
+        self.date_order = "desc" if order_raw == "desc" else "asc"
+        reverse_dates = self.date_order == "desc"
+        self._budget_guard = budget_guard
+        self._budget_stopped_reason = ""
         self.target_date = self._coerce_target_date(target_date or config.get("target_date"))
         raw_repeat = repeat_dates if repeat_dates is not None else config.get("repeat_dates")
         if raw_repeat is None:
             self.repeat_dates = None
         else:
             from spider_gd.core.dates import normalize_target_dates
-            self.repeat_dates = normalize_target_dates(raw_repeat)
+            self.repeat_dates = normalize_target_dates(raw_repeat, reverse=reverse_dates)
         raw_output_dates = (
             output_repeat_dates if output_repeat_dates is not None else config.get("output_repeat_dates")
         )
         from spider_gd.core.dates import normalize_output_dates
-        self.output_repeat_dates = normalize_output_dates(raw_output_dates)
+        self.output_repeat_dates = normalize_output_dates(raw_output_dates, reverse=reverse_dates)
         raw_month = query_month if query_month is not None else config.get("query_month")
         if raw_month:
             from spider_gd.core.dates import normalize_target_months
-            self.query_month = normalize_target_months([raw_month])[0]
+            self.query_month = normalize_target_months([raw_month], reverse=reverse_dates)[0]
         else:
             self.query_month = None
 
@@ -925,6 +932,8 @@ class WorkflowRunner:
         self._retired_pages: set = set()
         self._tab_checkpoints: dict = {}
         self._executing_step_index: int | None = None
+        self._expecting_new_tab_origin: str = ""
+        self._auto_relogin_on_expiry: bool = False
         self._websocket_handlers: list = []
         self._last_network_activity = 0.0
         self._trace_browser_actions = str(config.get("trace_browser_actions", False)).lower() in ("true", "1", "yes")
@@ -1212,6 +1221,10 @@ class WorkflowRunner:
             while i < len(self.steps):
                 step = self.steps[i]
                 self._active_output_dir = self.output_dirs.get(f"s{i}", "")
+                if self._shared_session and hasattr(self._shared_session, "wait_if_pause_requested"):
+                    keep_going = await self._shared_session.wait_if_pause_requested()
+                    if not keep_going:
+                        self._stopped = True
                 if self._stopped:
                     self._mark_failed("用户中止")
                     self._emit("aborted", message="用户中止")
@@ -1331,12 +1344,40 @@ class WorkflowRunner:
             and (self.config.get("type") == "login" or step.get("_login_step"))
         )
 
+    def _sync_session_page(self, page=None) -> None:
+        """把当前聚焦标签实时同步回 SharedBrowser，避免顶栏与实际操作页错位。"""
+        target = page if page is not None else self.page
+        session = getattr(self, "_shared_session", None)
+        sync = getattr(session, "sync_bound_page", None)
+        if target is not None and callable(sync):
+            with contextlib.suppress(Exception):
+                sync(target)
+
     async def _is_logged_in_dashboard(self) -> bool:
-        """判断当前页是否已进入工作台，避免已登录时继续点击登录按钮。"""
+        """无感判断当前页是否已进入工作台，避免创建 ElementHandle 触发瑞数风控。"""
         if not self.page:
             return False
         if is_public_portal_url(self._page_url(self.page)):
             return False
+        session = getattr(self, "_shared_session", None)
+        iso_eval = getattr(session, "isolated_evaluate", None)
+        if callable(iso_eval):
+            try:
+                from spider_gd.core.crawler.shared_browser import _build_auth_probe_expr
+
+                selectors = ",".join((
+                    GD_WORKBENCH_USER,
+                    ".ant-menu-horizontal",
+                    ".el-menu",
+                    ".el-submenu",
+                    "text=现货交易",
+                    "text=工作台",
+                ))
+                ok, probe = await iso_eval(self.page, _build_auth_probe_expr(selectors))
+                if ok and isinstance(probe, dict):
+                    return bool(probe.get("successVisible"))
+            except Exception:
+                pass
         for selector in (
             GD_WORKBENCH_USER,
             ".ant-menu-horizontal",
@@ -1346,8 +1387,7 @@ class WorkflowRunner:
             "text=工作台",
         ):
             try:
-                success = self.page.locator(selector).first
-                if await success.is_visible():
+                if await self._dom_visible(selector, timeout=150):
                     return True
             except Exception:
                 continue
@@ -1391,7 +1431,19 @@ class WorkflowRunner:
         if self._shared_session is not None or recovery:
             opener = await new_page.opener()
             if opener not in self.pages:
-                return
+                expected_origin = self._expecting_new_tab_origin if not recovery else ""
+                if not (opener is None and expected_origin):
+                    return
+                from urllib.parse import urlsplit
+
+                new_url = self._page_url(new_page)
+                new_origin = urlsplit(new_url)
+                same_origin = bool(
+                    new_url in ("", "about:blank")
+                    or (new_origin.scheme and f"{new_origin.scheme}://{new_origin.netloc}" == expected_origin)
+                )
+                if not same_origin:
+                    return
             if recovery:
                 if recovery is not self._manual_query_recovery or not self._paused:
                     return
@@ -1421,6 +1473,7 @@ class WorkflowRunner:
         self.pages.append(new_page)
         self._current_page_idx = len(self.pages) - 1
         self._observe_page(new_page)
+        self._sync_session_page(new_page)
         # 新标签若没被选中，标签栏会空着，后台页的签名也容易被拒。
         await self._bring_page_to_front(new_page)
 
@@ -2807,7 +2860,20 @@ class WorkflowRunner:
                 return False
             gateway = [item for item in errors if self._is_gateway_form(item)]
             other = [item for item in errors if item not in gateway]
+            shared = getattr(self, "_shared_session", None)
+            if gateway and shared is not None and hasattr(shared, "mark_page_poisoned"):
+                for item in gateway:
+                    if item.get("_page") is not None:
+                        shared.mark_page_poisoned(item["_page"])
             if other:
+                only_401 = all(int(item.get("status") or 0) == 401 for item in other)
+                if only_401:
+                    described_401 = "；".join(self._describe_page_errors(other))[:300]
+                    if shared is not None and hasattr(shared, "mark_session_invalidated"):
+                        shared.mark_session_invalidated(f"业务接口 HTTP 401：{described_401}")
+                    if self._auto_relogin_on_expiry:
+                        self._acknowledge_page_errors(other)
+                        raise WorkflowExecutionError(f"业务登录态已过期（HTTP 401）：{described_401}")
                 self._emit_http_rejection(index, other, gateway=False)
                 described = "；".join(self._describe_page_errors(other))[:500]
                 await pause(
@@ -2886,10 +2952,23 @@ class WorkflowRunner:
                 await self._pause_and_wait(message)
                 return False
 
-        try:
-            entry_visible = await binding.locator(step["selector"]).first.is_visible()
-        except Exception:
-            entry_visible = False
+        entry_visible = False
+        session = getattr(self, "_shared_session", None)
+        iso_eval = getattr(session, "isolated_evaluate", None)
+        if callable(iso_eval):
+            try:
+                from spider_gd.core.crawler.shared_browser import _build_auth_probe_expr
+
+                ok, probe = await iso_eval(binding, _build_auth_probe_expr(str(step["selector"])))
+                if ok and isinstance(probe, dict):
+                    entry_visible = bool(probe.get("successVisible"))
+            except Exception:
+                entry_visible = False
+        if not entry_visible:
+            try:
+                entry_visible = await binding.locator(step["selector"]).first.is_visible()
+            except Exception:
+                entry_visible = False
         if not entry_visible:
             await self._pause_and_wait("绑定门户已无法确认原业务入口，不关闭业务标签。" + hint)
             return False
@@ -2916,6 +2995,7 @@ class WorkflowRunner:
                 retained.append(page)
         self.pages = retained
         self._current_page_idx = 0
+        self._sync_session_page(binding)
         with contextlib.suppress(Exception):
             await binding.bring_to_front()
         self._recovery_attempts += 1
@@ -3222,7 +3302,7 @@ class WorkflowRunner:
         if self.repeat_dates is None:
             # 直接执行：导出步骤上写的 start/end 是它自己的默认范围；任务传日期时已在排计划时算过
             own_dates = {**step_output_dates(nested, prefix, date.today()), **own_dates}
-        rounds = plan_repeat_rounds(nested, prefix, dates, own_dates)
+        rounds = plan_repeat_rounds(nested, prefix, dates, own_dates, reverse=(self.date_order == "desc"))
         if not rounds:
             logger.info("  日期循环没有可执行的日期")
             return
@@ -3232,6 +3312,18 @@ class WorkflowRunner:
             for index, (current, indexes) in enumerate(rounds, start=1):
                 if self._stopped:
                     break
+                if callable(self._budget_guard):
+                    guard_reason = str(self._budget_guard() or "").strip()
+                    if guard_reason:
+                        self._budget_stopped_reason = guard_reason
+                        logger.info("  安全点软刹车（结束剩余日期，留待下轮续传）: {}", guard_reason)
+                        self._emit(
+                            "budget_stop",
+                            reason=guard_reason,
+                            date=current.isoformat(),
+                            indicator=self._indicator_id(),
+                        )
+                        break
                 self.target_date = current
                 logger.info("  日期循环 {}/{}：{}", index, len(rounds), current.isoformat())
                 self._emit(
@@ -3293,10 +3385,17 @@ class WorkflowRunner:
         """只验证现有页面并等待手工登录；不导航、不清存储、不提交表单。"""
         session = self._shared_session
         guard = getattr(self, "_protect_auth_pause_pages", None)
+        settle_s = min(max(float(step.get("settle_ms", 1500) or 0) / 1000.0, 0.0), 5.0)
+        settle_deadline = (
+            time.monotonic() + settle_s
+            if (self._explicit_login_run() and len(self.steps) > 1 and settle_s > 0)
+            else 0.0
+        )
         with (guard(session) if callable(guard) and session is not None
               and getattr(session, "_station_org_name", "") else contextlib.nullcontext()):
             while True:
                 reason = ""
+                hard_error = False
                 expected_origin = step.get("origin", "")
                 if expected_origin and not self._same_origin(self._page_url(self.page), expected_origin):
                     reason = "请在绑定的浏览器页面手工打开业务门户并登录"
@@ -3312,10 +3411,15 @@ class WorkflowRunner:
                             reason = "尚未出现门户业务入口，请在当前页面手工完成登录"
                         elif login_error := await self._read_login_error(step):
                             reason = f"页面仍有登录错误提示：{login_error}，请人工处理"
+                            hard_error = True
                     except Exception:
                         reason = "无法确认绑定页面的登录状态，请检查页面是否仍打开"
                 if not reason:
                     return
+                if not hard_error and settle_deadline and time.monotonic() < settle_deadline:
+                    await asyncio.sleep(0.1)
+                    continue
+                settle_deadline = 0.0
                 await self._pause_and_wait(reason + "；完成后点击继续。不要刷新失败页面。")
 
     async def _do_login(self, step: dict) -> None:
@@ -3402,6 +3506,7 @@ class WorkflowRunner:
             self.pages.append(new_page)
             self._current_page_idx = len(self.pages) - 1
             self._observe_page(new_page)
+            self._sync_session_page(new_page)
             await new_page.goto(url, wait_until="domcontentloaded", timeout=15000)
             await asyncio.sleep(2)
             await self._bring_page_to_front(new_page)
@@ -3536,6 +3641,7 @@ class WorkflowRunner:
             self.pages.append(page)
         self._current_page_idx = self.pages.index(page)
         self._observe_page(page)
+        self._sync_session_page(page)
 
     async def _reuse_open_document(self, url: str) -> bool:
         """当前文档不是目标地址时，改绑到已经打开的同一份地址。
@@ -4182,6 +4288,14 @@ class WorkflowRunner:
             self._login_error_baseline = len(self._page_errors)
             self._arm_login_response_listener(self.page)
         cert_watch = self._start_certificate_watch() if watch_login else None
+        opener_origin = ""
+        if expect == "new_tab":
+            from urllib.parse import urlsplit
+
+            parts = urlsplit(self._page_url(self.page))
+            if parts.scheme and parts.netloc:
+                opener_origin = f"{parts.scheme}://{parts.netloc}"
+                self._expecting_new_tab_origin = opener_origin
         try:
             await self._trace_browser_action("click.before")
             try:
@@ -4230,14 +4344,32 @@ class WorkflowRunner:
             await self._trace_browser_action("click.after")
 
             if expect == "new_tab":
-                # 等待新标签页出现
+                # 等待新标签页出现（兼容带 opener 与同源 rel="noopener" 新标签）
+                from urllib.parse import urlsplit
+
                 for _ in range(20):
                     await asyncio.sleep(0.5)
-                    candidates = [p for p in self.pages if p not in tabs_before
-                                  and await p.opener() is opener]
-                    if len(candidates) == 1:
-                        popup = candidates[0]
+                    candidates = []
+                    noopener_candidates = []
+                    for p in self.pages:
+                        if p in tabs_before or not self._page_is_open(p):
+                            continue
+                        p_opener = await p.opener()
+                        if p_opener is opener:
+                            candidates.append(p)
+                        elif p_opener is None and opener_origin:
+                            p_url = self._page_url(p)
+                            p_parts = urlsplit(p_url)
+                            if (
+                                p_url in ("", "about:blank")
+                                or (p_parts.scheme and f"{p_parts.scheme}://{p_parts.netloc}" == opener_origin)
+                            ):
+                                noopener_candidates.append(p)
+                    picked_list = candidates if candidates else noopener_candidates
+                    if len(picked_list) == 1:
+                        popup = picked_list[0]
                         self._current_page_idx = self.pages.index(popup)
+                        self._sync_session_page(popup)
                         if self._executing_step_index is not None:
                             self._tab_checkpoints[popup] = (self._executing_step_index, opener)
                         logger.info("  切换到新标签页 #{}", self._current_page_idx)
@@ -4259,6 +4391,8 @@ class WorkflowRunner:
                 await self._wait_network_quiet(idle_ms=step.get("settle_idle_ms", 500),
                                                timeout=step.get("settle_timeout", 8000))
         finally:
+            if expect == "new_tab":
+                self._expecting_new_tab_origin = ""
             if cert_watch is not None:
                 cert_watch.stop()
                 from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
@@ -5790,6 +5924,7 @@ class WorkflowRunner:
             index = len(self.pages) + index
         if 0 <= index < len(self.pages):
             self._current_page_idx = index
+            self._sync_session_page(self.pages[index])
             await self._bring_page_to_front(self.pages[index])
             logger.info("  切换到标签页 #{}", index)
         else:
@@ -5825,6 +5960,7 @@ class WorkflowRunner:
             self._current_page_idx = self.pages.index(survivor)
         elif self._current_page_idx >= len(self.pages):
             self._current_page_idx = len(self.pages) - 1
+        self._sync_session_page(self.page)
         await self._bring_page_to_front(self.page)
         logger.info("  已关闭标签页 #{}，剩余 {} 个", index, len(self.pages))
 
@@ -5851,6 +5987,7 @@ class WorkflowRunner:
         kept_page = self.pages[keep_idx]
         self.pages = [kept_page] + [p for p in self.pages if p != kept_page and p in self._protected_pages]
         self._current_page_idx = 0
+        self._sync_session_page(kept_page)
         await self._bring_page_to_front(kept_page)
         logger.info("  已关闭 {} 个其他标签页，保留 #{}", closed, keep_idx)
 
@@ -6326,7 +6463,14 @@ class WorkflowRunner:
             self._emit("waiting_input", message="已暂停整个任务，等待人工处理")
             continued = False
             if self._wait_continue:
-                continued = await self._wait_continue()
+                try:
+                    continued = await self._wait_continue()
+                except Exception as exc:
+                    # 即使等待人工处理超时，也必须保留原始登录/PIN 失败原因，
+                    # 绝不能被超时文案覆盖而绕过 U-Key 防锁卡熔断！
+                    timeout_detail = f"{detail}（{exc}）"
+                    self._mark_failed(timeout_detail)
+                    raise WorkflowPaused(timeout_detail) from exc
             if not continued:
                 self._mark_failed(detail)
                 if self._wait_continue:

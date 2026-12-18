@@ -147,7 +147,6 @@ export default function DateProfileModal({ open, yamlText, onCancel, onOk }: Dat
                       {output.in_loop ? (
                         <>
                           <Segmented
-                            size="small"
                             value={value ? 'own' : 'follow'}
                             options={[{ label: '跟随', value: 'follow' }, { label: '指定', value: 'own' }]}
                             onChange={(mode) => setOwn((prev) => {

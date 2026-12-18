@@ -261,6 +261,111 @@ def is_public_portal_url(url: str) -> bool:
             and route in ("", "/home", "/login", "/user/login"))
 
 
+def classify_page_kind(url: str, target_origin: str = "") -> str:
+    """把页面分类成 workbench / business / error / blank / other，供顶栏与页签调度使用。"""
+    from urllib.parse import urlsplit
+
+    raw = str(url or "").strip()
+    if not raw or raw == "about:blank":
+        return "blank"
+    if is_browser_error_page(raw):
+        return "error"
+    parts = urlsplit(raw)
+    if target_origin:
+        origin_host = urlsplit(target_origin).netloc
+        if origin_host and parts.netloc != origin_host:
+            return "other"
+    path = parts.path.rstrip("/")
+    route = parts.fragment.split("?", 1)[0].rstrip("/")
+    if path == "/portal":
+        if route in ("", "/home", "/login", "/user/login"):
+            return "other"
+        return "workbench"
+    if parts.scheme in ("http", "https"):
+        return "business" if target_origin else "other"
+    return "other"
+
+
+def _build_auth_probe_expr(success_selector: str, identity_selector: str = "") -> str:
+    """构造在 CDP 隔离世界运行的只读 DOM 探针表达式。
+
+    绝不注入页面主世界、不创建 ElementHandle、不读 localStorage/sessionStorage、
+    不伪造任何 fetch/XHR 请求，避免触发瑞数动态风控。
+    """
+    import json
+
+    sel_json = json.dumps(str(success_selector or ""), ensure_ascii=False)
+    id_json = json.dumps(str(identity_selector or ""), ensure_ascii=False)
+    return f"""(() => {{
+  const isVis = (el) => {{
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1;
+  }};
+  const queryAllSafe = (raw) => {{
+    const s = String(raw || '').trim();
+    if (!s) return [];
+    const parts = s.split(',').map(p => p.trim()).filter(Boolean);
+    const out = [];
+    for (const part of parts) {{
+      if (part.startsWith('text=')) {{
+        const needle = part.slice(5).trim().replace(/^['"]|['"]$/g, '');
+        if (!needle) continue;
+        const nodes = document.querySelectorAll('a,button,span,div,li,p,h1,h2,h3,h4,label');
+        for (const n of nodes) {{
+          if ((n.innerText || n.textContent || '').trim().includes(needle)) out.push(n);
+        }}
+      }} else {{
+        try {{
+          document.querySelectorAll(part).forEach(n => out.push(n));
+        }} catch (_e) {{}}
+      }}
+    }}
+    return out;
+  }};
+  const successNodes = queryAllSafe({sel_json});
+  let successVisible = false;
+  for (const n of successNodes) {{
+    if (isVis(n)) {{ successVisible = true; break; }}
+  }}
+  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVis);
+  const loginBtns = Array.from(document.querySelectorAll('button,a,input[type="submit"]')).filter((el) => {{
+    if (!isVis(el)) return false;
+    const txt = (el.innerText || el.textContent || el.value || '').replace(/\\s+/g, '');
+    return txt === '登录' || txt === '立即登录' || txt === '证书登录';
+  }});
+  const userBar = Array.from(document.querySelectorAll('.head-user, .user-name, [class*="logout"]')).filter(isVis);
+  const loginFormVisible = (pwInputs.length > 0 && loginBtns.length > 0 && userBar.length === 0);
+
+  let errorModal = '';
+  const modalSelectors = '.ant-modal-confirm, .el-message-box, .ant-modal-wrap:not([style*="display: none"]) .ant-modal-body';
+  for (const m of queryAllSafe(modalSelectors)) {{
+    if (!isVis(m)) continue;
+    const txt = (m.innerText || m.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (txt) {{ errorModal = txt.slice(0, 140); break; }}
+  }}
+
+  const idNodes = queryAllSafe({id_json});
+  let identityCount = idNodes.length;
+  let identityVisible = false;
+  let identityText = '';
+  if (idNodes.length > 0) {{
+    identityVisible = isVis(idNodes[0]);
+    identityText = (idNodes[0].innerText || idNodes[0].textContent || '').trim();
+  }}
+  return {{
+    successVisible,
+    loginFormVisible,
+    errorModal,
+    identityCount,
+    identityVisible,
+    identityText
+  }};
+}})()"""
+
+
 def startup_url(target_origin: str, entry_url: str = "") -> str:
     """业务站点只保留 origin，再拼入口。
 
@@ -346,6 +451,10 @@ class SharedBrowser:
         self._chrome_log_file: Any = None
         self._page_ids: dict[Any, str] = {}
         self._visibility_probes: dict[Any, tuple[Any, int]] = {}
+        self._passive_observers: dict[Any, Any] = {}
+        self._poisoned_pages: set[Any] = set()
+        self._session_invalidated_reason: str = ""
+        self._active_session: dict[str, Any] = {}
         self._lifecycle_lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
         self._config_path = config_path
@@ -362,6 +471,8 @@ class SharedBrowser:
         self._resume_event = asyncio.Event()
         self._station_skip = False
         self._cancel_requested = False
+        self._manual_pause_requested = False
+        self._manual_pause_reason = ""
         self._active_runner: Any = None
         if config_path and config_path.exists():
             import json
@@ -372,21 +483,29 @@ class SharedBrowser:
                 # 只迁移原默认值，保留用户自行设置的成功标志。
                 _migrate_login_selector(self._config)
                 self._run = saved.get("run")
+                if isinstance(saved.get("active_session"), dict):
+                    self._active_session = dict(saved["active_session"])
                 if self._run and self._run.get("state") in ("running", "paused"):
                     self._run.update(state="interrupted", reason="软件已重启，请重新连接并检查现场后重新执行")
             except (OSError, ValueError):
                 logger.warning("浏览器配置读取失败，使用默认配置")
 
     def _save(self) -> None:
-        if self._config_path is None:
+        config_path = getattr(self, "_config_path", None)
+        if config_path is None:
             return
         import json
-        temporary = self._config_path.with_suffix(".tmp")
-        validate_write_path(self._config_path, "浏览器状态")
+        temporary = config_path.with_suffix(".tmp")
+        validate_write_path(config_path, "浏览器状态")
         validate_write_path(temporary, "浏览器临时状态")
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(json.dumps({"config": self._config, "run": self._run}, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(self._config_path)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "config": getattr(self, "_config", {}),
+            "run": getattr(self, "_run", None),
+            "active_session": getattr(self, "_active_session", {}),
+        }
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(config_path)
 
     def configure(self, **values: Any) -> None:
         self._require_idle()
@@ -488,20 +607,215 @@ class SharedBrowser:
             raise RuntimeError("浏览器正被任务占用，请先结束当前任务")
 
     def status(self) -> dict[str, Any]:
+        pages = getattr(self, "_pages", [])
+        idx = getattr(self, "_current_page_idx", 0)
+        page_ids = getattr(self, "_page_ids", {})
         current_url = ""
-        if self._pages and self._current_page_idx < len(self._pages):
+        if pages and idx < len(pages):
             with contextlib.suppress(Exception):
-                current_url = self._pages[self._current_page_idx].url
+                current_url = pages[idx].url
+        chrome_proc = getattr(self, "_chrome_proc", None)
+        managed_dir = getattr(self, "_managed_download_dir", None)
+        exec_lock = getattr(self, "_execution_lock", None)
+        active_session = getattr(self, "_active_session", None)
         return {
-            "running": self.is_running, "page_count": len(self._page_ids) or len(self._pages),
-            "current_url": current_url, "current_page_idx": self._current_page_idx,
-            "selected_page_id": self._page_ids.get(self._pages[self._current_page_idx]) if self._pages else None,
-            "owns_process": self._chrome_proc is not None and self._chrome_proc.poll() is None,
-            "pid": self._chrome_proc.pid if self._chrome_proc else None,
-            "download_dir": str(self._managed_download_dir) if self.is_running and self._managed_download_dir else "",
-            "busy": self._execution_lock.locked(), "run": self._run,
-            "config": dict(self._config),
+            "running": self.is_running, "page_count": len(page_ids) or len(pages),
+            "current_url": current_url, "current_page_idx": idx,
+            "selected_page_id": page_ids.get(pages[idx]) if pages else None,
+            "owns_process": chrome_proc is not None and chrome_proc.poll() is None,
+            "pid": chrome_proc.pid if chrome_proc else None,
+            "download_dir": str(managed_dir) if self.is_running and managed_dir else "",
+            "busy": bool(exec_lock.locked()) if exec_lock is not None else False,
+            "run": getattr(self, "_run", None),
+            "config": dict(getattr(self, "_config", {})),
+            "active_session": dict(active_session) if active_session else None,
+            "session_invalidated_reason": getattr(self, "_session_invalidated_reason", ""),
         }
+
+    def record_active_session(
+        self,
+        *,
+        station_name: str = "",
+        ukey_serial: str = "",
+        wifi_ssid: str = "",
+        login_identity: str = "",
+    ) -> None:
+        """记录当前专用浏览器中已登录生效的场站/U-Key/WiFi 身份，供跨任务复用与切换判定。"""
+        from datetime import datetime
+
+        self._active_session = {
+            "station_name": str(station_name or "").strip(),
+            "ukey_serial": str(ukey_serial or "").strip(),
+            "wifi_ssid": str(wifi_ssid or "").strip(),
+            "login_identity": str(login_identity or "").strip(),
+            "logged_in_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._session_invalidated_reason = ""
+        self._save()
+
+    def clear_active_session(self) -> None:
+        """清除已记录的活跃场站登录态（切站或退出登录后调用）。"""
+        self._active_session = {}
+        self._session_invalidated_reason = ""
+        self._save()
+
+    def active_session_matches(
+        self,
+        *,
+        station_name: str = "",
+        ukey_serial: str = "",
+        wifi_ssid: str = "",
+    ) -> bool:
+        """判断当前专用浏览器记录的已登录场站是否与目标场站一致。"""
+        active = getattr(self, "_active_session", None)
+        if not active:
+            return False
+        cur_serial = str(active.get("ukey_serial") or "").strip().lower()
+        cur_ssid = str(active.get("wifi_ssid") or "").strip()
+        cur_name = str(active.get("station_name") or "").strip()
+        want_serial = str(ukey_serial or "").strip().lower()
+        want_ssid = str(wifi_ssid or "").strip()
+        want_name = str(station_name or "").strip()
+        compared = 0
+        if want_serial and cur_serial:
+            compared += 1
+            if want_serial != cur_serial:
+                return False
+        if want_ssid and cur_ssid:
+            compared += 1
+            if want_ssid != cur_ssid:
+                return False
+        if want_name and cur_name:
+            compared += 1
+            if want_name != cur_name:
+                return False
+        return compared > 0
+
+    def mark_session_invalidated(self, reason: str) -> None:
+        """被动观测到非公开页 HTTP 401 等会话失效信号时置位，提示下次检查走重登。"""
+        text = str(reason or "").strip()
+        if text:
+            self._session_invalidated_reason = text[:200]
+
+    def clear_session_invalidation(self) -> None:
+        """重新登录或复核通过后清除会话失效标记。"""
+        self._session_invalidated_reason = ""
+
+    def mark_page_poisoned(self, page: Any) -> None:
+        """标记触发过瑞数空 HTML 400 的失效文档页。"""
+        if page is not None:
+            poisoned = getattr(self, "_poisoned_pages", None)
+            if poisoned is None:
+                poisoned = set()
+                self._poisoned_pages = poisoned
+            poisoned.add(page)
+
+    def is_page_poisoned(self, page: Any) -> bool:
+        return page in getattr(self, "_poisoned_pages", ())
+
+    def sync_bound_page(self, page: Any) -> None:
+        """实时同步工作流当前聚焦标签页到共享会话，避免顶栏与实际操作页错位。"""
+        if page is None:
+            return
+        try:
+            if page.is_closed():
+                return
+        except Exception:
+            return
+        import uuid
+
+        page_ids = getattr(self, "_page_ids", None)
+        if page_ids is None:
+            page_ids = {}
+            self._page_ids = page_ids
+        page_ids.setdefault(page, uuid.uuid4().hex)
+        self._bind_page(page)
+        if getattr(self, "_busy", False):
+            self._attach_passive_observer(page)
+
+    def _attach_passive_observer(self, page: Any) -> None:
+        """只读被动挂载响应监听器：不改请求/响应体，仅感知业务 401 与网关 400。"""
+        observers = getattr(self, "_passive_observers", None)
+        if observers is None:
+            observers = {}
+            self._passive_observers = observers
+        if page is None or page in observers:
+            return
+        on_fn = getattr(page, "on", None)
+        if not callable(on_fn):
+            return
+
+        def _on_response(response: Any) -> None:
+            try:
+                from urllib.parse import urlsplit
+
+                status = int(getattr(response, "status", 0) or 0)
+                if status not in (400, 401):
+                    return
+                resp_url = str(getattr(response, "url", "") or "")
+                cfg = getattr(self, "_config", {})
+                target_host = urlsplit(cfg.get("target_origin", "")).netloc
+                if target_host and urlsplit(resp_url).netloc != target_host:
+                    return
+                page_url = str(getattr(page, "url", "") or "")
+                if status == 401 and not is_public_portal_url(page_url):
+                    path = urlsplit(resp_url).path or resp_url[:80]
+                    self.mark_session_invalidated(f"业务接口返回 HTTP 401（{path}）")
+                elif status == 400:
+                    headers = getattr(response, "headers", None) or {}
+                    ct = str(headers.get("content-type", "") if isinstance(headers, dict) else "").lower()
+                    if "text/html" in ct:
+                        self.mark_page_poisoned(page)
+            except Exception:
+                return
+
+        try:
+            on_fn("response", _on_response)
+            observers[page] = _on_response
+        except Exception:
+            return
+
+    def _detach_passive_observers(self, pages: Any = None) -> None:
+        """卸载被动响应监听器，避免执行结束或断开连接后残留页面 listener。"""
+        observers = getattr(self, "_passive_observers", None)
+        if not observers:
+            return
+        targets = list(observers.keys()) if pages is None else [p for p in pages if p in observers]
+        for page in targets:
+            cb = observers.pop(page, None)
+            if cb is None:
+                continue
+            rem = getattr(page, "remove_listener", None) or getattr(page, "off", None)
+            if callable(rem):
+                with contextlib.suppress(Exception):
+                    rem("response", cb)
+
+    async def clear_origin_session(self, origin: str = "") -> None:
+        """切换场站时清理目标源的 Cookie 与前端存储，避免不同 U-Key 会话串台。"""
+        cfg = getattr(self, "_config", {})
+        target = (origin or cfg.get("target_origin") or "").strip()
+        pages = getattr(self, "_pages", [])
+        idx = getattr(self, "_current_page_idx", 0)
+        page = pages[idx] if pages and idx < len(pages) else getattr(self, "page", None)
+        if page is not None and not getattr(page, "is_closed", lambda: False)():
+            with contextlib.suppress(Exception):
+                new_cdp = getattr(getattr(page, "context", None), "new_cdp_session", None)
+                if callable(new_cdp):
+                    cdp = await new_cdp(page)
+                    try:
+                        if target:
+                            await cdp.send("Storage.clearDataForOrigin", {
+                                "origin": target,
+                                "storageTypes": "cookies,local_storage,session_storage,indexeddb,cache_storage",
+                            })
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await cdp.detach()
+        context = getattr(self, "_context", None) or (getattr(page, "context", None) if page is not None else None)
+        if context is not None and hasattr(context, "clear_cookies"):
+            with contextlib.suppress(Exception):
+                await context.clear_cookies()
+        self.clear_active_session()
 
     async def list_pages(self) -> list[dict[str, Any]]:
         if not self.is_running:
@@ -509,11 +823,13 @@ class SharedBrowser:
         import uuid
         result = []
         live = set()
+        target_origin = str(self._config.get("target_origin") or "")
         for context_index, context in enumerate(self._browser.contexts):
             for page in context.pages:
                 if page.is_closed():
                     continue
                 live.add(page)
+                self._attach_passive_observer(page)
                 page_id = self._page_ids.setdefault(page, uuid.uuid4().hex)
                 title = ""
                 with contextlib.suppress(Exception):
@@ -525,8 +841,14 @@ class SharedBrowser:
                     "title": title,
                     "url": url,
                     "load_error": is_browser_error_page(url),
+                    "kind": classify_page_kind(url, target_origin),
+                    "poisoned": page in self._poisoned_pages,
                 })
         self._page_ids = {p: key for p, key in self._page_ids.items() if p in live}
+        self._poisoned_pages = {p for p in getattr(self, "_poisoned_pages", set()) if p in live}
+        stale_obs = [p for p in getattr(self, "_passive_observers", {}) if p not in live]
+        if stale_obs:
+            self._detach_passive_observers(stale_obs)
         for page in [page for page in self._visibility_probes if page not in self._page_ids]:
             await self._discard_visibility_probe(page)
         return result
@@ -632,6 +954,8 @@ class SharedBrowser:
                 cleared_by = "context"
 
             await page.reload(wait_until="domcontentloaded", timeout=30000)
+            self._poisoned_pages.discard(page)
+            self.clear_active_session()
             logger.info("已清 cookie 并刷新: {}（{}）", origin, cleared_by)
             return {"origin": origin, "url": page.url, "cleared_by": cleared_by}
 
@@ -747,6 +1071,59 @@ class SharedBrowser:
         with contextlib.suppress(Exception):
             await probe[0].detach()
 
+    async def isolated_evaluate(
+        self, page: Any, expression: str, *, timeout: float = 2.0
+    ) -> tuple[bool, Any]:
+        """在 CDP 隔离世界执行只读 JS，绝不污染页面主世界或注入 Playwright InjectedScript。
+
+        Returns:
+            tuple[bool, Any]: ``(True, value)`` 表示成功；``(False, None)`` 表示页面不支持 CDP 隔离世界。
+        """
+        ctx = getattr(page, "context", None)
+        new_cdp = getattr(ctx, "new_cdp_session", None)
+        if not callable(new_cdp):
+            return False, None
+        probes = getattr(self, "_visibility_probes", None)
+        if probes is None:
+            probes = {}
+            self._visibility_probes = probes
+        for attempt in range(2):
+            try:
+                probe = probes.get(page)
+                if probe is None:
+                    cdp = await asyncio.wait_for(new_cdp(page), timeout)
+                    tree = await asyncio.wait_for(cdp.send("Page.getFrameTree"), timeout)
+                    world = await asyncio.wait_for(
+                        cdp.send("Page.createIsolatedWorld", {
+                            "frameId": tree["frameTree"]["frame"]["id"],
+                            "worldName": "spider-gd-tab-visibility",
+                        }),
+                        timeout,
+                    )
+                    context_id = world["executionContextId"]
+                    probes[page] = (cdp, context_id)
+                else:
+                    cdp, context_id = probe
+                result = await asyncio.wait_for(
+                    cdp.send("Runtime.evaluate", {
+                        "expression": expression,
+                        "contextId": context_id,
+                        "returnByValue": True,
+                    }),
+                    timeout,
+                )
+                if result.get("exceptionDetails"):
+                    if attempt == 0:
+                        await self._discard_visibility_probe(page)
+                        continue
+                    return False, None
+                return True, (result.get("result") or {}).get("value")
+            except Exception:
+                await self._discard_visibility_probe(page)
+                if attempt == 1:
+                    return False, None
+        return False, None
+
     @staticmethod
     def _page_label(page: Any) -> str:
         from urllib.parse import urlsplit, urlunsplit
@@ -810,11 +1187,20 @@ class SharedBrowser:
             if not self._browser.contexts:
                 raise RuntimeError("浏览器没有可复用的 Context；不会自动创建隔离 Context")
             await self.list_pages()
-            # 接管后等待用户选择；只有一个业务页面时可安全绑定它。
+            # 接管后优先绑定唯一业务页；同域多页时优先选活跃工作台页，避免顶栏指向错页签。
             from urllib.parse import urlsplit
-            matches = [p for p in self._page_ids if urlsplit(p.url).netloc == urlsplit(self._config["target_origin"]).netloc]
+            target_origin = str(self._config["target_origin"])
+            matches = [p for p in self._page_ids if urlsplit(p.url).netloc == urlsplit(target_origin).netloc]
             if len(matches) == 1:
                 self._bind_page(matches[0])
+            elif len(matches) > 1:
+                workbenches = [
+                    p for p in matches
+                    if classify_page_kind(str(getattr(p, "url", "") or ""), target_origin) == "workbench"
+                    and p not in self._poisoned_pages
+                ]
+                if len(workbenches) == 1:
+                    self._bind_page(workbenches[0])
             elif not self._pages:
                 self._bind_failed_page_if_alone()
         except BaseException:
@@ -895,7 +1281,7 @@ class SharedBrowser:
                                 if probe.status_code == 200 and probe.json().get("webSocketDebuggerUrl") == saved_endpoint:
                                     raise RuntimeError(f"已有专用 Chrome 正在运行，但接入失败：{exc}") from exc
                     except (httpx.HTTPError, ValueError):
-                        pass
+                        await asyncio.to_thread(self._cleanup_orphan_chrome_for_profile, profile)
             port = _allocate_cdp_port()
             endpoint = f"http://127.0.0.1:{port}"
             self._chrome_log = profile / "chrome.log"
@@ -1004,6 +1390,8 @@ class SharedBrowser:
         self._playwright = self._browser = self._context = None
         self._pages = []
         self._page_ids = {}
+        self._detach_passive_observers()
+        self._poisoned_pages.clear()
         self._current_page_idx = 0
         self._managed_download_dir = None
 
@@ -1011,6 +1399,37 @@ class SharedBrowser:
         async with self._lifecycle_lock:
             self._require_idle()
             await self._detach()
+
+    @staticmethod
+    def _cleanup_orphan_chrome_for_profile(profile: Path) -> int:
+        """清理占着同一 --user-data-dir 但 CDP 已失联的僵尸 Chrome 进程，避免永久 profile 冲突。"""
+        marker = str(profile.resolve())
+        killed = 0
+        try:
+            if sys.platform == "win32":
+                from spider_gd.infrastructure.proc import run_capture
+
+                escaped = marker.replace("'", "''")
+                ps = (
+                    f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                    f"Where-Object {{ $_.CommandLine -like '*{escaped}*' }} | "
+                    f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }}"
+                )
+                res = run_capture(["powershell", "-NoProfile", "-Command", ps], timeout=10)
+                killed = len([ln for ln in (res.stdout or "").splitlines() if ln.strip().isdigit()])
+            else:
+                res = subprocess.run(["pgrep", "-f", f"--user-data-dir={marker}"], capture_output=True, text=True, timeout=5)
+                for ln in (res.stdout or "").splitlines():
+                    if ln.strip().isdigit():
+                        with contextlib.suppress(OSError):
+                            import os, signal
+                            os.kill(int(ln.strip()), signal.SIGTERM)
+                            killed += 1
+            if killed:
+                logger.warning("已清理 {} 个占用同一 Profile 且 CDP 失联的僵尸 Chrome 进程 ({})", killed, marker)
+        except Exception as exc:
+            logger.debug("清理僵尸 Chrome 跳过: {}", exc)
+        return killed
 
     async def _terminate_owned(self) -> None:
         if self._chrome_proc is not None:
@@ -1069,28 +1488,24 @@ class SharedBrowser:
         runner._protected_pages = set(page.context.pages)
 
     def sync_from(self, runner: Any) -> None:
-        # 保留用户选择的根页面，不把工作流中途的新标签设成全局绑定页。
-        pass
+        """同步工作流结束时正在聚焦的存活页面到共享会话，避免顶栏与实际标签错位。"""
+        page = getattr(runner, "page", None)
+        if page is None:
+            return
+        try:
+            if page.is_closed():
+                return
+        except Exception:
+            return
+        self.sync_bound_page(page)
 
     async def check_auth(
         self, page: Any = None, *, require_storage_keys: list[str] | None = None,
     ) -> dict[str, Any]:
-        """判断当前页是否已经登录业务站。
+        """无感判断当前页是否已经登录业务站。
 
-        浏览器错误页记成未登录，并带上证书客户端说明。浏览器没连上、绑定页已关闭
-        仍记成未知，避免被当成可以自动登录。
-
-        Args:
-            page: 要检查的页面。空则用当前绑定页。
-            require_storage_keys: 兼容旧调用，不再读取 localStorage。
-
-        Returns:
-            dict[str, Any]: ``state`` 为 authenticated、unauthenticated、challenge、
-            wrong_account 或 unknown。``reason`` 是给界面的说明。
-
-        Examples:
-            >>> SharedBrowser.check_auth.__name__
-            'check_auth'
+        优先通过 CDP 隔离世界执行只读 DOM 探针（零主世界注入、零 localStorage 读取、
+        零伪造接口请求，杜绝瑞数反爬误伤）；在无 CDP 能力的测试桩中安全回落到 locator。
         """
         from urllib.parse import urlsplit
         try:
@@ -1105,6 +1520,11 @@ class SharedBrowser:
                 return {"state": "unauthenticated", "reason": PAGE_LOAD_FAILED_MESSAGE}
             if urlsplit(page.url).netloc != urlsplit(self._config["target_origin"]).netloc:
                 return {"state": "unauthenticated", "reason": "当前页面不是配置的业务站点"}
+            if getattr(self, "_session_invalidated_reason", ""):
+                return {
+                    "state": "unauthenticated",
+                    "reason": f"会话已失效，需重新登录（{self._session_invalidated_reason}）",
+                }
             from spider_gd.core.crawler.workbench_popup import read_workbench_popup
 
             popup = await read_workbench_popup(page)
@@ -1115,28 +1535,55 @@ class SharedBrowser:
             if is_public_portal_url(page.url):
                 return {"state": "unauthenticated", "reason":
                         f"当前是门户公开首页或登录页，尚未进入工作台（检查页：{self._page_label(page)}）"}
+
             selector = self._config["success_selector"]
-            matches = page.locator(selector) if selector else None
-            visible = False
-            if matches is not None:
-                for index in range(await matches.count()):
-                    if await matches.nth(index).is_visible():
-                        visible = True
-                        break
-            if not visible:
-                return {"state": "unauthenticated", "reason":
-                        f"尚未出现配置的登录成功标志（检查页：{self._page_label(page)}；选择器：{selector}）"}
-            identity = ""
             station_org = getattr(self, "_station_org_name", "")
-            if self._config["expected_identity"] or station_org:
-                identity_selector = self._config.get("identity_selector", "")
-                if station_org and not identity_selector:
-                    return {"state": "unknown", "reason": "核对场站单位需要配置当前业务身份选择器"}
-                identities = page.locator(identity_selector)
-                if station_org and (await identities.count() != 1
-                                    or not await identities.first.is_visible()):
-                    return {"state": "unknown", "reason": "当前业务单位不可读或身份选择器不唯一"}
-                identity = (await identities.first.inner_text(timeout=3000)).strip()
+            need_identity = bool(self._config["expected_identity"] or station_org)
+            identity_selector = self._config.get("identity_selector", "") if need_identity else ""
+            if station_org and not identity_selector:
+                return {"state": "unknown", "reason": "核对场站单位需要配置当前业务身份选择器"}
+
+            used_isolated, probe = await self.isolated_evaluate(
+                page, _build_auth_probe_expr(selector, identity_selector),
+            )
+            visible = False
+            identity = ""
+            if used_isolated and isinstance(probe, dict):
+                if probe.get("errorModal"):
+                    return {"state": "challenge", "reason": f"业务页面存在待处理弹窗：{probe['errorModal']}"}
+                visible = bool(probe.get("successVisible"))
+                if probe.get("loginFormVisible") and not visible:
+                    return {
+                        "state": "unauthenticated",
+                        "reason": f"当前页显示登录表单，尚未进入工作台（检查页：{self._page_label(page)}）",
+                    }
+                if not visible:
+                    return {"state": "unauthenticated", "reason":
+                            f"尚未出现配置的登录成功标志（检查页：{self._page_label(page)}；选择器：{selector}）"}
+                if need_identity:
+                    id_count = int(probe.get("identityCount") or 0)
+                    id_vis = bool(probe.get("identityVisible"))
+                    if station_org and (id_count != 1 or not id_vis):
+                        return {"state": "unknown", "reason": "当前业务单位不可读或身份选择器不唯一"}
+                    identity = str(probe.get("identityText") or "").strip()
+            else:
+                matches = page.locator(selector) if selector else None
+                if matches is not None:
+                    for index in range(await matches.count()):
+                        if await matches.nth(index).is_visible():
+                            visible = True
+                            break
+                if not visible:
+                    return {"state": "unauthenticated", "reason":
+                            f"尚未出现配置的登录成功标志（检查页：{self._page_label(page)}；选择器：{selector}）"}
+                if need_identity:
+                    identities = page.locator(identity_selector)
+                    if station_org and (await identities.count() != 1
+                                        or not await identities.first.is_visible()):
+                        return {"state": "unknown", "reason": "当前业务单位不可读或身份选择器不唯一"}
+                    identity = (await identities.first.inner_text(timeout=3000)).strip()
+
+            if need_identity:
                 if (self._config["expected_identity"]
                         and identity != self._config["expected_identity"]):
                     return {"state": "wrong_account", "reason": "当前业务身份与配置不一致"}
@@ -1195,7 +1642,14 @@ class SharedBrowser:
                 auth = await self.check_auth(page, require_storage_keys=require_storage_keys)
 
     @contextlib.asynccontextmanager
-    async def execution(self, name: str, on_event=None, *, hardware_lease=None):
+    async def execution(
+        self,
+        name: str,
+        on_event=None,
+        *,
+        hardware_lease=None,
+        allow_error_page: bool = False,
+    ):
         import uuid
         from spider_gd.infrastructure.hardware_lease import hardware_operation
 
@@ -1210,15 +1664,35 @@ class SharedBrowser:
                     raise RuntimeError("浏览器连接已断开，请重新连接")
                 await self._execution_lock.acquire()
             self._cancel_requested = False
+            self._manual_pause_requested = False
+            self._manual_pause_reason = ""
             self._resume_event.clear()
-            self._run = {"id": uuid.uuid4().hex, "name": name, "state": "running", "reason": "", "step": 0, "pause_version": 0}
+            self._run = {
+                "id": uuid.uuid4().hex,
+                "name": name,
+                "state": "running",
+                "reason": "",
+                "step": 0,
+                "pause_version": 0,
+                "pause_requested": False,
+                "station": "",
+                "indicator": "",
+                "step_label": "",
+                "ruishu_fuse": None,
+            }
             self._event_sink = on_event
             try:
                 self._save()
                 await self.list_pages()
-                # 必须已经选择。错误页在这里抛出加载失败说明，禁止新建隔离 Context 兜底。
-                _bound = self.page
-                del _bound
+                # 必须已经选择；若将先连 WiFi（allow_error_page=True），允许从 chrome-error 起步后续重载。
+                if not allow_error_page:
+                    _bound = self.page
+                    del _bound
+                elif not self._pages:
+                    self._bind_failed_page_if_alone()
+                    if not self._pages:
+                        _bound = self.page
+                        del _bound
                 self.emit({"event": "run_started", "run_id": self._run["id"]})
                 self._warn_stale_tabs()
                 yield self.emit
@@ -1233,6 +1707,7 @@ class SharedBrowser:
             finally:
                 if self._cancel_requested:
                     self._run.update(state="cancelled", reason="用户取消")
+                self._detach_passive_observers()
                 self._active_runner = None
                 self._event_sink = None
                 try:
@@ -1282,16 +1757,85 @@ class SharedBrowser:
                 if self._run["state"] != "paused":
                     self._resume_event.clear()
                     self._run["pause_version"] += 1
-                self._run.update(state="paused", reason=event.get("error") or event.get("message") or "等待人工操作")
+                self._run.update(
+                    state="paused",
+                    pause_requested=False,
+                    reason=event.get("error") or event.get("message") or "等待人工操作",
+                )
+            elif kind == "ruishu_fuse_tripped":
+                self._run.update(
+                    state="failed",
+                    pause_requested=False,
+                    reason=event.get("message") or event.get("reason") or "触发瑞数反爬 HTTP 400 熔断",
+                    ruishu_fuse={
+                        "reason": event.get("reason") or "",
+                        "diag_path": event.get("diag_path") or "",
+                        "diag_filename": event.get("diag_filename") or "",
+                        "station": event.get("station") or self._run.get("station") or "",
+                        "indicator": event.get("indicator") or self._run.get("indicator") or "",
+                    },
+                )
             elif kind in ("step_error", "workflow_error", "task_error", "aborted"):
-                self._run.update(state="failed", reason=event.get("error") or event.get("message") or "执行失败")
+                self._run.update(
+                    state="failed",
+                    pause_requested=False,
+                    reason=event.get("error") or event.get("message") or "执行失败",
+                )
+            elif kind == "station_wifi":
+                st = str(event.get("name") or "").strip()
+                if st:
+                    self._run["station"] = st
+                msg = str(event.get("message") or "").strip()
+                if msg:
+                    self._run["step_label"] = msg[:80]
+            elif kind == "indicator_status":
+                ind = str(event.get("indicator") or "").strip()
+                if ind:
+                    self._run["indicator"] = ind
+                msg = str(event.get("message") or "").strip()
+                if msg:
+                    self._run["step_label"] = msg[:80]
+            elif kind == "task_step":
+                phase = str(event.get("phase") or "")
+                nm = str(event.get("name") or "").strip()
+                if phase == "indicator" and nm:
+                    self._run["indicator"] = nm
+                elif phase == "login":
+                    self._run["step_label"] = "场站登录认证"
             elif kind == "step_start":
                 self._run["step"] = event.get("step", 0)
+                lbl = str(event.get("summary") or event.get("action") or "").strip()
+                if lbl:
+                    self._run["step_label"] = lbl[:80]
             event = {**event, "run_id": self._run["id"], "pause_version": self._run["pause_version"]}
             self._save()
         sink = getattr(self, "_event_sink", None)
         if sink:
             sink(event)
+
+    def request_pause(self, run_id: str, reason: str = "") -> None:
+        """用户点击「暂停」后，在下一个安全步骤边界进入暂停等待人工接管。"""
+        if not self._execution_lock.locked() or not self._run or self._run["id"] != run_id:
+            raise ValueError("运行实例已结束或发生变化")
+        if self._run["state"] == "paused":
+            return
+        self._manual_pause_requested = True
+        self._manual_pause_reason = (reason or "用户手动暂停，等待人工接管").strip()
+        self._run["pause_requested"] = True
+        self._save()
+        self.emit({"event": "pause_requested", "message": self._manual_pause_reason})
+
+    async def wait_if_pause_requested(self) -> bool:
+        """若用户请求了手动暂停，在此安全点挂起并等待继续或取消。返回 False 表示已取消。"""
+        if getattr(self, "_cancel_requested", False):
+            return False
+        if not getattr(self, "_manual_pause_requested", False):
+            return True
+        reason = getattr(self, "_manual_pause_reason", "") or "用户手动暂停，等待人工接管"
+        self._manual_pause_requested = False
+        self._manual_pause_reason = ""
+        self.emit({"event": "waiting_input", "message": reason, "kind": "manual_pause"})
+        return await self.wait_continue()
 
     async def wait_continue(self) -> bool:
         if self._cancel_requested:
@@ -1336,6 +1880,10 @@ class SharedBrowser:
         if not self._execution_lock.locked() or not self._run or self._run["id"] != run_id:
             raise ValueError("运行实例已结束或发生变化")
         self._cancel_requested = True
+        self._manual_pause_requested = False
+        self._manual_pause_reason = ""
+        self._run["pause_requested"] = False
+        self._save()
         if self._active_runner is not None:
             self._active_runner._stopped = True
         self._resume_event.set()

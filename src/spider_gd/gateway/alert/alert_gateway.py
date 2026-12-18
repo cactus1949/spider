@@ -15,6 +15,7 @@ from typing import Any
 
 from loguru import logger
 
+from spider_gd.gateway.alert.email_sender import SmtpEmailConfig, send_email_detailed
 from spider_gd.gateway.alert.webhook_sender import (
     send_dingtalk,
     send_pushplus,
@@ -65,19 +66,30 @@ class AlertGateway:
         return result
 
     async def send_alert(
-        self, level: AlertLevel, message: str, event_type: str = "info"
+        self,
+        level: AlertLevel,
+        message: str,
+        event_type: str = "info",
+        *,
+        channel_filter: str = "",
+        recipient_override: str = "",
     ) -> AlertResult:
         if self.is_in_silence_window():
             logger.info("告警在静默时段被抑制：{}", message)
             return AlertResult(sent=False, suppressed=True)
 
         targets = self._channels_for(event_type)
+        want_type = (channel_filter or "").strip().lower().replace("-", "_")
+        if want_type:
+            targets = [ch for ch in targets if str(ch.get("type") or "").strip().lower() == want_type]
         if not targets:
-            return AlertResult(sent=False, error_msg="无匹配通道")
+            return AlertResult(sent=False, error_msg="无匹配通道" if not want_type else f"通道 {want_type} 未开启或配置不完整")
 
         await self._drain_outbox()
-        sent_any, last_err = await self._dispatch(targets, level, message)
-        if not sent_any:
+        sent_any, last_err = await self._dispatch(
+            targets, level, message, recipient_override=(recipient_override or "").strip()
+        )
+        if not sent_any and event_type != "test":
             self._enqueue(level, message, event_type, last_err or "发送失败")
         return AlertResult(sent=sent_any, error_msg=None if sent_any else last_err)
 
@@ -89,7 +101,12 @@ class AlertGateway:
         return await self._drain_outbox()
 
     async def _dispatch(
-        self, targets: list[dict[str, Any]], level: AlertLevel, message: str
+        self,
+        targets: list[dict[str, Any]],
+        level: AlertLevel,
+        message: str,
+        *,
+        recipient_override: str = "",
     ) -> tuple[bool, str | None]:
         text = f"**[{level.value.upper()}]** {message}"
         sent_any = False
@@ -115,6 +132,24 @@ class AlertGateway:
                         title=f"spider-gd [{level.value.upper()}]",
                         channel=ch.get("channel", ""),
                     )
+                elif ch_type == "smtp_email":
+                    cfg = SmtpEmailConfig(
+                        smtp_host=str(ch.get("smtp_host") or "").strip(),
+                        smtp_port=int(ch.get("smtp_port") or 465),
+                        smtp_security=str(ch.get("smtp_security") or "auto").strip(),
+                        username=str(ch.get("username") or "").strip(),
+                        password=str(ch.get("password") or ""),
+                        from_addr=str(ch.get("from_addr") or "").strip(),
+                        to_addrs=recipient_override or ch.get("to_addrs") or "",
+                    )
+                    plain_text = f"[{level.value.upper()}] {message}"
+                    ok, email_err = await send_email_detailed(
+                        cfg,
+                        plain_text,
+                        title=f"广东电力数据采集 [{level.value.upper()}]",
+                    )
+                    if not ok and email_err:
+                        channel_err = email_err
                 elif ch_type == "desktop_wechat":
                     ok = await self._send_desktop_wechat(ch, text)
                 elif ch_type == "wechat_template":

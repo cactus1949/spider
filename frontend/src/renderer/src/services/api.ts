@@ -62,6 +62,29 @@ export async function backendUrl(path: string): Promise<string> {
   return `${backendBase()}${suffix}`
 }
 
+export interface RuishuFuseState {
+  tripped: boolean
+  tripped_at?: string
+  task_name?: string
+  station?: string
+  indicator?: string
+  url?: string
+  reason?: string
+  diag_zip_path?: string
+  diag_filename?: string
+}
+
+export interface PinGuardEntry {
+  station_key: string
+  tripped_at?: string
+  reason?: string
+}
+
+export interface SecurityGuardsResult {
+  ruishu_fuse: RuishuFuseState | null
+  pin_guards: PinGuardEntry[]
+}
+
 /** Stop controls are fire-and-forget; consume connection failures at the UI boundary. */
 export function cancelBrowserRun(runId: string, reportError: (error: unknown) => void): void {
   void backendUrl('/api/browser/cancel').then((url) => fetch(url, {
@@ -189,6 +212,7 @@ export interface UploadProfile {
   id: string
   name: string
   url: string
+  remark?: string
   fileFieldName: string
   headers: UploadHeader[]
   params: UploadParam[]
@@ -213,8 +237,20 @@ export interface OverviewInspectItem {
   detail: string
 }
 
+export interface OverviewCellCooldown {
+  scope_id: string
+  indicator_id: string
+  period: string
+  kind: string
+  attempts: number
+  confirmed: boolean
+  cooldown_until: string
+  active: boolean
+  reason: string
+}
+
 export interface OverviewCell {
-  status: 'ok' | 'partial' | 'empty' | 'miss' | 'future'
+  status: 'ok' | 'partial' | 'empty' | 'miss' | 'future' | 'no_data'
   size?: number
   mtime?: string
   hash?: string
@@ -224,6 +260,86 @@ export interface OverviewCell {
   file_path?: string
   summary?: string
   inspect?: OverviewInspectItem[]
+  cooldown?: OverviewCellCooldown
+}
+
+export interface RuntimeOpsConfig {
+  gapHotDays: number
+  gapMaxHistoricalDays: number
+  gapMaxRunMinutes: number
+  gapDateOrder: 'desc' | 'asc'
+  autoUploadSkipHistorical: boolean
+  autoUploadRecentDays: number
+  maintenanceWindowEnabled: boolean
+  maintenanceWindowStart: string
+  maintenanceWindowEnd: string
+  maintenanceLeadMinutes: number
+  gapNoDataRecentCooldownHours: number
+  gapNoDataConfirmAgeDays: number
+  gapNoDataConfirmAttempts: number
+  gapEmptyFileConfirmAttempts: number
+  hardwareMode: 'auto' | 'real' | 'virtual'
+  browserAuthPolicy: 'reuse_only' | 'manual' | 'auto_login'
+  scheduledLeaseTimeoutMinutes: number
+  auth401MaxRelogin: number
+  indicatorFileAliases: string
+}
+
+export interface MaintenanceWindowStatus {
+  enabled: boolean
+  in_window: boolean
+  near_window: boolean
+  blocked: boolean
+  window: string
+  minutes_until_start: number | null
+  reason: string
+}
+
+export interface OpsConfigResponse {
+  config: RuntimeOpsConfig
+  defaults: RuntimeOpsConfig
+  maintenance_status: MaintenanceWindowStatus
+  cache_count: number
+  cooldown_count: number
+  confirmed_no_data_count: number
+  hot_reload: boolean
+}
+
+export interface GapCooldownItem {
+  scope_id: string
+  indicator_id: string
+  period: string
+  kind: string
+  attempts: number
+  last_seen_at: string
+  cooldown_until: string
+  confirmed: boolean
+  reason: string
+}
+
+export interface StockScanResult {
+  download_dir: string
+  scan_days: number
+  total_files: number
+  matched_ok_count: number
+  matched_bad_count: number
+  unmatched_count: number
+  matched_bad_sample: Array<{
+    scope: string
+    indicator: string
+    period: string
+    status: string
+    summary: string
+    file_name: string
+    file_path: string
+  }>
+  unmatched_sample: Array<{
+    file_name: string
+    rel_path: string
+    date: string
+    size: number
+    reason: string
+  }>
 }
 
 export interface OverviewRow {
@@ -361,6 +477,11 @@ export interface WifiNetworksResult {
 
 export interface CurrentWifiResult {
   ssid: string
+  public_ssid?: string
+  connected?: boolean
+  privacy_redacted?: boolean
+  ip?: string
+  interface?: string
   error?: string
 }
 
@@ -639,6 +760,24 @@ export const api = {
 
   // ---- 任务配置（SQLite 存储，替代 localStorage） ----
   listTaskConfigs: () => req<Record<string, unknown>[]>('/api/task-configs'),
+  getBuiltinTaskStatus: () =>
+    req<{
+      items: Record<string, {
+        task_id: string
+        role: string
+        retention_days: number
+        start_date: string
+        end_date: string
+        total_cells: number
+        ok_cells: number
+        missing_cells: number
+        incomplete_cells: number
+        total_gaps: number
+        fill_rate_pct: number
+        indicators_with_gaps: string[]
+        needed_station_ids: string[]
+      }>
+    }>('/api/task-configs/builtin-status'),
   saveTaskConfig: (id: string, body: Record<string, unknown>) =>
     req<{ status: string }>(`/api/task-configs/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -687,7 +826,15 @@ export const api = {
     }),
 
   // ---- 告警 ----
-  testAlert: () => req<{ sent: boolean; error?: string }>('/api/alert/test', { method: 'POST' }),
+  testAlert: (channel?: string, recipient?: string) => {
+    const payload: Record<string, string> = {}
+    if (channel) payload.channel = channel
+    if (recipient) payload.recipient = recipient
+    return req<{ sent: boolean; error?: string }>('/api/alert/test', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    })
+  },
 
   // ---- 日志 ----
   recentLogs: (lines = 100) => req<{ lines: string[]; total: number; error?: string }>(`/api/logs/recent?lines=${lines}`),
@@ -792,8 +939,30 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body) }
     ),
 
-  // ---- 网络路由 ----
+  // ---- 网络路由与硬件适配 ----
+  getHardwareMode: () =>
+    req<{ mode: 'real' | 'virtual'; reason: string; configured_mode: 'auto' | 'real' | 'virtual'; site_url: string }>(
+      '/api/hardware/mode'
+    ),
+  hardwareSelfTest: () =>
+    req<{ mode: 'real' | 'virtual'; ok: boolean; checks: Array<{ component: string; ok: boolean; summary: string; detail?: string }> }>(
+      '/api/hardware/self-test',
+      { method: 'POST' }
+    ),
   listInterfaces: () => req<{ interfaces: { name: string; desc: string; status: string; index: number }[]; error?: string }>('/api/network/interfaces'),
+  checkPreflight: (taskId = '') => {
+    const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''
+    return req<{
+      ok: boolean
+      standalone_mode: boolean
+      hardware_mode?: 'real' | 'virtual'
+      hardware_mode_reason?: string
+      current_wifi: string
+      ukey_count: number
+      available_cert_count: number
+      issues: Array<{ kind: 'wifi' | 'ukey'; level: string; title: string; detail: string }>
+    }>(`/api/preflight/check${qs}`)
+  },
   listRouteRules: () => req<{ rules: RouteRule[] }>('/api/network/route-rules'),
   saveRouteRules: (rules: RouteRule[]) =>
     req<{ status: string }>('/api/network/route-rules', {
@@ -802,6 +971,28 @@ export const api = {
     }),
   testWifiConnection: () =>
     req<WifiTestResult>('/api/network/wifi/test', { method: 'POST' }),
+  testWifiSwitch: (stationIds?: string[]) =>
+    req<{
+      ok: boolean
+      mode: string
+      passed: number
+      total: number
+      message: string
+      results: Array<{
+        id: string
+        name: string
+        ssid: string
+        ok: boolean
+        woke_by_workbench: boolean
+        ip_info: string
+        elapsed_ms: number
+        message: string
+      }>
+      public_wifi?: { ok: boolean; message: string }
+    }>('/api/network/wifi/switch-test', {
+      method: 'POST',
+      body: JSON.stringify(stationIds?.length ? { station_ids: stationIds } : {})
+    }),
   listUsbDevices: () =>
     req<{ devices: UsbDeviceOption[]; error?: string }>('/api/stations/usb-devices'),
   ukeyReport: () => req<UkeyReport>('/api/stations/ukey-report'),
@@ -815,6 +1006,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ download_dir: downloadDir, app_version: appVersion })
     }),
+  getSecurityGuards: () => req<SecurityGuardsResult>('/api/security/guards'),
+  clearRuishuGuard: (resetCookies = false) =>
+    req<{ status: string; reset?: Record<string, unknown> | null }>('/api/security/ruishu-guard/clear', {
+      method: 'POST',
+      body: JSON.stringify({ reset_cookies: resetCookies })
+    }),
+  clearPinGuard: (stationKey = '') =>
+    req<{ status: string; station_key: string }>('/api/security/pin-guard/clear', {
+      method: 'POST',
+      body: JSON.stringify({ station_key: stationKey })
+    }),
   pickStation: (body: {
     choice?: string
     forceWindow?: boolean
@@ -826,10 +1028,13 @@ export const api = {
       body: JSON.stringify(body)
     }),
   currentWifi: () => req<CurrentWifiResult>('/api/network/wifi/current'),
-  listWifiNetworks: (interfaceName = '') =>
-    req<WifiNetworksResult>(
-      `/api/network/wifi/networks${interfaceName ? `?interface_name=${encodeURIComponent(interfaceName)}` : ''}`
-    ),
+  listWifiNetworks: (interfaceName = '', options?: { realOnly?: boolean }) => {
+    const params = new URLSearchParams()
+    if (interfaceName.trim()) params.set('interface_name', interfaceName.trim())
+    if (options?.realOnly) params.set('real_only', 'true')
+    const qs = params.toString()
+    return req<WifiNetworksResult>(`/api/network/wifi/networks${qs ? `?${qs}` : ''}`)
+  },
   applyRouteRules: () =>
     req<RouteApplyResult>('/api/network/route-rules/apply', { method: 'POST' }),
 
@@ -882,6 +1087,59 @@ export const api = {
     req<{ ok: boolean; count: number; missing: string[]; output: string; error?: string }>('/api/overview/pack', {
       method: 'POST',
       body: JSON.stringify(body)
+    }),
+  uploadOverviewSelected: (body: { paths: string[]; profile_id?: string }) =>
+    req<{ ok: boolean; message: string; profile_name: string; uploaded_count: number }>('/api/overview/upload-selected', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  runOverviewStockScan: (days = 90) =>
+    req<StockScanResult>('/api/overview/stock-scan', {
+      method: 'POST',
+      body: JSON.stringify({ days })
+    }),
+  listOverviewCooldowns: () =>
+    req<{ items: GapCooldownItem[]; total: number }>('/api/overview/cooldowns'),
+  clearOverviewCooldowns: (item?: { scope_id: string; indicator_id: string; period: string }) => {
+    const params = new URLSearchParams()
+    if (item) {
+      params.set('scope_id', item.scope_id)
+      params.set('indicator_id', item.indicator_id)
+      params.set('period', item.period)
+    }
+    const qs = params.toString()
+    return req<{ status: string; removed: number }>(`/api/overview/cooldowns${qs ? `?${qs}` : ''}`, {
+      method: 'DELETE'
+    })
+  },
+  clearOverviewCache: () =>
+    req<{ status: string; removed: number }>('/api/overview/cache/clear', { method: 'POST' }),
+
+  // ---- 高级与运维热配置 ----
+  getOpsConfig: () => req<OpsConfigResponse>('/api/ops/config'),
+  updateOpsConfig: (config: Partial<RuntimeOpsConfig>) =>
+    req<{
+      status: string
+      config: RuntimeOpsConfig
+      maintenance_status: MaintenanceWindowStatus
+      restart_required: boolean
+      updated_keys: string[]
+    }>('/api/ops/config', {
+      method: 'PUT',
+      body: JSON.stringify({ config })
+    }).then((res) => {
+      settingsStore.reset()
+      return res
+    }),
+  resetOpsConfig: () =>
+    req<{
+      status: string
+      config: RuntimeOpsConfig
+      maintenance_status: MaintenanceWindowStatus
+      restart_required: boolean
+    }>('/api/ops/config/reset', { method: 'POST' }).then((res) => {
+      settingsStore.reset()
+      return res
     }),
 
   // ---- 数据管理 ----

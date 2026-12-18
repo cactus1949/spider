@@ -17,7 +17,10 @@ _prepare_workflow = mock_workflows._prepare_workflow
 @pytest.fixture
 async def data_page(tmp_path):
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        try:
+            browser = await pw.chromium.launch(headless=True)
+        except Exception:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
         try:
             page = await browser.new_page()
             session = await page.context.new_cdp_session(page)
@@ -134,7 +137,10 @@ async def test_actual_login_yaml_from_logged_out_page(workflow_mock_server, tmp_
         if step["action"] == "dismiss_modal":
             step["timeout"] = 100
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        try:
+            browser = await pw.chromium.launch(headless=True)
+        except Exception:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
         try:
             context = await browser.new_context()
             page = await context.new_page()

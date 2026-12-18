@@ -106,7 +106,7 @@ export default function ExecutionResultModal(): JSX.Element {
     >
       {current && (
         <div>
-          <div style={{ fontSize: 16, fontWeight: 600, color: '#1A1D21', lineHeight: 1.5 }}>{current.name}</div>
+          <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--app-text, #1A1D21)', lineHeight: 1.5 }}>{current.name}</div>
           {current.message && (
             <div style={{ marginTop: 8, color: '#5A6068', lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>{current.message}</div>
           )}

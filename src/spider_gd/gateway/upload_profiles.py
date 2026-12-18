@@ -112,6 +112,7 @@ class UploadProfile:
     id: str
     name: str
     url: str
+    remark: str = ""
     file_field_name: str = DEFAULT_FILE_FIELD
     headers: list[UploadHeader] = field(default_factory=list)
     params: list[UploadParam] = field(default_factory=list)
@@ -336,6 +337,7 @@ def parse_profile(item: dict[str, Any]) -> UploadProfile:
         id=_text(item, "id") or new_profile_id(),
         name=_text(item, "name"),
         url=_text(item, "url"),
+        remark=_text(item, "remark", "note", "description"),
         file_field_name=_file_field_name(item),
         headers=_parse_headers(item.get("headers", [])),
         params=_parse_params(item.get("params", [])),
@@ -760,6 +762,7 @@ def _stored_row(profile: UploadProfile, box: SecretBox) -> dict[str, Any]:
         "id": profile.id,
         "name": profile.name.strip(),
         "url": profile.url.strip(),
+        "remark": profile.remark.strip(),
         "fileFieldName": profile.file_field_name.strip() or DEFAULT_FILE_FIELD,
         "headers": [_stored_entry(item, box) for item in profile.headers],
         "params": [_stored_entry(item, box) for item in profile.params],
@@ -812,6 +815,7 @@ def _public_row(profile: UploadProfile) -> dict[str, Any]:
         "id": profile.id,
         "name": profile.name,
         "url": profile.url,
+        "remark": profile.remark,
         "fileFieldName": profile.file_field_name.strip() or DEFAULT_FILE_FIELD,
         "headers": [_public_entry(item) for item in profile.headers],
         "params": [_public_entry(item) for item in profile.params],

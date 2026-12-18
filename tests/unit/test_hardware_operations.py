@@ -314,6 +314,9 @@ async def test_public_task_busy_skips_network_cert_picker_browser_and_output(
     monkeypatch.setattr(usb, "list_usb_devices", native)
     monkeypatch.setattr(usb, "_list_certificates", native)
     monkeypatch.setattr(picker, "pick_stations", native)
+    import spider_gd.app as app_module
+
+    monkeypatch.setattr(app_module, "_SCHEDULED_LEASE_WAIT_TIMEOUT_S", 0.05)
     with hardware_operation():
         if scheduled:
             await _task_runner_job(ctx, "lease-task")({})

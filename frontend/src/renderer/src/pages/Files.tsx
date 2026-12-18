@@ -228,8 +228,8 @@ function FileTree({
 
               {/* Operations */}
               <Dropdown menu={{ items: rowMenu(e), onClick: ({ key }) => onMenuClick(e, key) }} trigger={['click']}>
-                <Button size="small" type="text"
-                  style={{ color: '#B0B0B0', flexShrink: 0, marginLeft: 4, minWidth: 28, height: 22, borderRadius: 5 }}
+                <Button type="text"
+                  style={{ color: 'var(--app-text-secondary, #8A8F95)', flexShrink: 0, marginLeft: 4 }}
                   onClick={(ev) => ev.stopPropagation()}
                 >···</Button>
               </Dropdown>
@@ -510,10 +510,10 @@ export default function Files(): JSX.Element {
             ) : (
               <div style={{ maxHeight: 260, overflow: 'auto', marginTop: 6 }}>
                 {info.versions.map((v) => (
-                  <div key={v.path} style={{ padding: '8px 0', borderTop: '1px solid #F0F0F0' }}>
+                  <div key={v.path} style={{ padding: '8px 0', borderTop: '1px solid var(--app-border-subtle, #F0F0F0)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{v.name}</span>
-                      <Button size="small" onClick={() => window.api.openFile(v.path)}>打开</Button>
+                      <Button onClick={() => window.api.openFile(v.path)}>打开</Button>
                     </div>
                     <div style={{ color: '#6B7280' }}>{v.archivedAt || fmtDate(v.mtime)} · {fmtSize(v.size, false)}</div>
                     <code style={{ wordBreak: 'break-all', color: '#6B7280' }}>{v.sha256}</code>
@@ -652,7 +652,7 @@ export default function Files(): JSX.Element {
       title: '', width: 48,
       render: (_, r) => (
         <Dropdown menu={{ items: rowMenu(r), onClick: ({ key }) => onMenuClick(r, key) }} trigger={['click']}>
-          <Button size="small" type="text" style={{ color: '#9CA3AF', borderRadius: 5 }}>···</Button>
+          <Button type="text" style={{ color: '#9CA3AF', borderRadius: 5 }}>···</Button>
         </Dropdown>
       )
     }
@@ -665,7 +665,7 @@ export default function Files(): JSX.Element {
         <FolderOpenOutlined style={{ fontSize: 56, color: '#D1D5DB' }} />
         <div style={{ fontSize: 16, color: '#6B7280' }}>尚未设置下载目录</div>
         <div style={{ fontSize: 13, color: '#9CA3AF' }}>请选择数据采集文件所在的文件夹</div>
-        <Button type="primary" size="large" icon={<FolderOpenOutlined />} onClick={pickRoot}>
+        <Button type="primary" icon={<FolderOpenOutlined />} onClick={pickRoot}>
           选择下载目录
         </Button>
       </div>
@@ -681,8 +681,8 @@ export default function Files(): JSX.Element {
       <div
         style={{
           display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
-          padding: '10px 14px', background: '#fff',
-          border: '1px solid #E5E7EB', borderRadius: 10,
+          padding: '10px 14px', background: 'var(--app-surface, #fff)',
+          border: '1px solid var(--app-border, #E5E7EB)', borderRadius: 10,
           boxShadow: '0 1px 2px rgba(0,0,0,.04)'
         }}
       >
@@ -693,7 +693,7 @@ export default function Files(): JSX.Element {
           <Tooltip title="在系统中打开当前文件夹"><Button icon={<ExportOutlined />} onClick={() => window.api.openDir(cwd)} /></Tooltip>
         </Space.Compact>
 
-        <div style={{ width: 1, height: 24, background: '#E5E7EB', margin: '0 4px' }} />
+        <div style={{ width: 1, height: 24, background: 'var(--app-border, #E5E7EB)', margin: '0 4px' }} />
 
         <Tooltip title="刷新"><Button icon={<ReloadOutlined />} onClick={load} loading={loading} /></Tooltip>
 
@@ -718,7 +718,7 @@ export default function Files(): JSX.Element {
         <Input
           prefix={<SearchOutlined style={{ color: '#9CA3AF' }} />}
           placeholder="搜索..."
-          allowClear size="middle"
+          allowClear
           style={{ width: 200, borderRadius: 6 }}
           onChange={(e) => setKeyword(e.target.value)}
         />
@@ -726,7 +726,6 @@ export default function Files(): JSX.Element {
         {/* View switch */}
         <Segmented
           value={view}
-          size="small"
           onChange={(v) => {
             setView(v as 'list' | 'grid' | 'tree')
             setSelected([]); setGridSelected(new Set()); setTreeSelected(new Set())
@@ -736,7 +735,7 @@ export default function Files(): JSX.Element {
             { value: 'grid', icon: <AppstoreOutlined /> },
             { value: 'tree', icon: <PartitionOutlined /> }
           ]}
-          style={{ background: '#F3F4F6' }}
+          style={{ background: 'var(--app-surface-muted, #F3F4F6)' }}
         />
 
         {/* Item count */}
@@ -748,23 +747,20 @@ export default function Files(): JSX.Element {
       {/* ── Breadcrumb ── */}
       <div
         style={{
-          padding: '8px 14px', background: '#F9FAFB',
-          border: '1px solid #E5E7EB', borderRadius: 8,
+          padding: '8px 14px', background: 'var(--app-surface-subtle, #F9FAFB)',
+          border: '1px solid var(--app-border, #E5E7EB)', borderRadius: 8,
           display: 'flex', alignItems: 'center', gap: 6
         }}
       >
         {/* Finder-style back button */}
         <Tooltip title={isRoot ? '已是根目录' : '返回上一级'}>
           <Button
-            size="small"
             type="text"
             icon={<ArrowLeftOutlined />}
             disabled={isRoot}
             onClick={goUp}
             style={{
-              minWidth: 28, height: 28, borderRadius: 6,
-              color: isRoot ? '#D1D5DB' : '#4B5563',
-              fontSize: 14
+              color: isRoot ? 'var(--app-border, #D1D5DB)' : 'var(--app-text-secondary, #4B5563)'
             }}
           />
         </Tooltip>
@@ -775,7 +771,7 @@ export default function Files(): JSX.Element {
       <div style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
         {view === 'list' ? (
           <Table
-            rowKey="path" size="middle" columns={columns} dataSource={filtered} loading={loading}
+            rowKey="path" columns={columns} dataSource={filtered} loading={loading}
             rowSelection={{
               selectedRowKeys: selected, onChange: setSelected
             }}
@@ -785,12 +781,12 @@ export default function Files(): JSX.Element {
             })}
             pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage: true }}
             locale={{ emptyText: <Empty description="该目录为空" /> }}
-            style={{ background: '#fff', borderRadius: 8, border: '1px solid #E5E7EB' }}
+            style={{ background: 'var(--app-surface, #fff)', borderRadius: 8, border: '1px solid var(--app-border, #E5E7EB)' }}
           />
         ) : view === 'tree' ? (
           filtered.length ? (
             <div style={{
-              background: '#fff', borderRadius: 10, border: '1px solid #E5E7EB',
+              background: 'var(--app-surface, #fff)', borderRadius: 10, border: '1px solid var(--app-border, #E5E7EB)',
               overflow: 'auto', padding: '6px 0'
             }}>
               <FileTree
@@ -855,10 +851,12 @@ export default function Files(): JSX.Element {
                     }}
                     style={{
                       background: sel
-                        ? 'linear-gradient(135deg, rgba(50, 120, 246, 0.08), rgba(50, 120, 246, 0.03))'
-                        : 'rgba(255,255,255,.7)',
+                        ? 'var(--app-primary-soft, rgba(50, 120, 246, 0.08))'
+                        : 'var(--app-surface, rgba(255,255,255,.7))',
                       backdropFilter: 'blur(8px)',
-                      border: sel ? '1.5px solid rgba(50, 120, 246, 0.35)' : '1px solid rgba(0,0,0,.06)',
+                      border: sel
+                        ? '1.5px solid var(--app-primary-border, rgba(50, 120, 246, 0.35))'
+                        : '1px solid var(--app-border-subtle, rgba(0,0,0,.06))',
                       borderRadius: 14,
                       padding: '18px 12px 14px',
                       textAlign: 'center',
@@ -866,21 +864,21 @@ export default function Files(): JSX.Element {
                       transition: 'all .18s cubic-bezier(.4,0,.2,1)',
                       position: 'relative',
                       boxShadow: sel
-                        ? '0 2px 12px rgba(50, 120, 246, 0.10), 0 0 0 4px rgba(50, 120, 246, 0.06)'
-                        : '0 1px 3px rgba(0,0,0,.03)'
+                        ? '0 2px 12px rgba(50, 120, 246, 0.14)'
+                        : '0 1px 3px rgba(0,0,0,.05)'
                     }}
                     onMouseEnter={(ev) => {
                       if (!sel) {
-                        ev.currentTarget.style.background = 'rgba(0,0,0,.02)'
-                        ev.currentTarget.style.borderColor = 'rgba(0,0,0,.10)'
-                        ev.currentTarget.style.boxShadow = '0 3px 10px rgba(0,0,0,.05)'
+                        ev.currentTarget.style.background = 'var(--app-surface-subtle, rgba(0,0,0,.02))'
+                        ev.currentTarget.style.borderColor = 'var(--app-border, rgba(0,0,0,.10))'
+                        ev.currentTarget.style.boxShadow = '0 3px 10px rgba(0,0,0,.08)'
                       }
                     }}
                     onMouseLeave={(ev) => {
                       if (!sel) {
-                        ev.currentTarget.style.background = 'rgba(255,255,255,.7)'
-                        ev.currentTarget.style.borderColor = 'rgba(0,0,0,.06)'
-                        ev.currentTarget.style.boxShadow = '0 1px 3px rgba(0,0,0,.03)'
+                        ev.currentTarget.style.background = 'var(--app-surface, rgba(255,255,255,.7))'
+                        ev.currentTarget.style.borderColor = 'var(--app-border-subtle, rgba(0,0,0,.06))'
+                        ev.currentTarget.style.boxShadow = '0 1px 3px rgba(0,0,0,.05)'
                       }
                     }}
                   >

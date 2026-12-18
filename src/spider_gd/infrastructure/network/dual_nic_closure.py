@@ -109,6 +109,7 @@ class DualNicClosure:
         resolver_factory: type[DnsResolver] | None = None,
         route_writer_factory: type[RouteWriter] | None = None,
         validator: _Validator | None = None,
+        public_iface: str = "",
         public_probe_host: str = "www.baidu.com",
         public_probe_port: int = 443,
     ) -> None:
@@ -116,6 +117,7 @@ class DualNicClosure:
         self.resolver_factory = resolver_factory or DnsResolver
         self.route_writer_factory = route_writer_factory or RouteWriter
         self.validator = validator or NetworkValidator()
+        self.public_iface = str(public_iface or "").strip()
         self.public_probe_host = public_probe_host
         self.public_probe_port = public_probe_port
 
@@ -206,13 +208,16 @@ class DualNicClosure:
             gw_text = f" 网关 {result.gateway}" if result.gateway else ""
             result.details.append(f"OK 写入 /32 路由 via {interface_name}{gw_text}")
 
-            report = self.validator.validate(
-                domain,
-                ips,
-                private_iface=interface_name,
-                public_probe_host=self.public_probe_host,
-                public_probe_port=self.public_probe_port,
-            )
+            validate_kwargs: dict[str, object] = {
+                "private_iface": interface_name,
+                "public_probe_host": self.public_probe_host,
+                "public_probe_port": self.public_probe_port,
+            }
+            if self.public_iface:
+                validate_kwargs["public_iface"] = self.public_iface
+            report = self.validator.validate(domain, ips, **validate_kwargs)
+            for extra_detail in getattr(report, "details", None) or []:
+                result.details.append(str(extra_detail))
             result.private_ok = report.private_ok
             result.public_ok = report.public_ok
             result.routes_ok = report.routes_ok

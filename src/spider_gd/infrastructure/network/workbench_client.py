@@ -20,6 +20,27 @@ from loguru import logger
 SERIAL_PREFIX = "@@WIFIRACK@@"
 
 
+class WorkbenchBusinessError(RuntimeError):
+    """工作台已收到请求并明确拒绝（409/429/503/401 等业务状态），严禁静默回退重发。"""
+
+    def __init__(self, status_code: int, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+_HTTP_ERROR_HINTS: dict[str, str] = {
+    "busy": "工作台正在执行另一项任务，请稍候重试",
+    "servo_busy": "工作台舵机正在动作中，请稍候重试",
+    "cooldown": "工作台同一槽位处于 30s 冷却保护中",
+    "rate_limited": "工作台本小时按压次数已达上限",
+    "queue_full": "工作台任务队列已满，请稍后重试",
+    "empty_slot": "工作台目标槽位未检测到设备",
+    "pca9685_missing": "工作台未检测到 PCA9685 舵机驱动板",
+    "guard_blocked": "工作台防误关机守卫已拦截自动长按，请人工核对热点归属",
+}
+
+
 @dataclass(frozen=True)
 class WorkbenchConfig:
     """工作台连接配置。
@@ -31,7 +52,7 @@ class WorkbenchConfig:
         api_token: HTTP Bearer Token。
         serial_port: USB 串口名（如 ``COM5`` 或 ``/dev/cu.usbserial-*``）；``auto`` 表示自动扫描。
         baudrate: 串口波特率，默认 ``115200``。
-        wake_timeout_sec: 等待单台随身 WiFi 唤醒上线的默认超时秒数。
+        wake_timeout_sec: 等待单台随身 WiFi 唤醒上线的默认超时秒数（覆盖 v11 扫码+脉冲认槽+冷启）。
         request_timeout_sec: 单次 HTTP/串口指令超时秒数。
     """
 
@@ -41,7 +62,7 @@ class WorkbenchConfig:
     api_token: str = "wifirack-1234"
     serial_port: str = ""
     baudrate: int = 115200
-    wake_timeout_sec: float = 45.0
+    wake_timeout_sec: float = 105.0
     request_timeout_sec: float = 8.0
 
 
@@ -100,7 +121,7 @@ def workbench_config_from_store(state_store: Any) -> WorkbenchConfig:
         base_url=_get("workbenchUrl", "http://wifirack.local").strip().rstrip("/") or "http://wifirack.local",
         api_token=_get("workbenchToken", "wifirack-1234").strip(),
         serial_port=_get("workbenchSerialPort", "").strip(),
-        wake_timeout_sec=_parse_float(_get("workbenchWakeTimeoutSec", "45"), 45.0),
+        wake_timeout_sec=_parse_float(_get("workbenchWakeTimeoutSec", "105"), 105.0),
     )
 
 
@@ -146,6 +167,20 @@ class WorkbenchClient:
         self._sleeper = sleeper
         self._poll_interval = max(0.1, poll_interval_sec)
         self._serial_lock = threading.Lock()
+        self._serial_conn: Any = None
+        self._serial_port_opened: str = ""
+        self._last_time_sync_mono: float = 0.0
+
+    def close(self) -> None:
+        """关闭持久串口连接（若已打开）。"""
+        with self._serial_lock:
+            if self._serial_conn is not None:
+                try:
+                    self._serial_conn.close()
+                except Exception:
+                    pass
+                self._serial_conn = None
+                self._serial_port_opened = ""
 
     @property
     def enabled(self) -> bool:
@@ -180,6 +215,9 @@ class WorkbenchClient:
                 if channel == "http":
                     return self._call_http(http_method, http_path, payload, timeout), "http"
                 return self._call_serial(serial_cmd, payload or {}, timeout), "serial"
+            except WorkbenchBusinessError:
+                # 409/429/503/401 等明确业务拒绝绝不能回退另一通道重复发指令
+                raise
             except Exception as exc:
                 errors.append(f"{channel}: {exc}")
         raise RuntimeError("工作台通信失败 (" + "; ".join(errors) + ")")
@@ -202,11 +240,66 @@ class WorkbenchClient:
                 resp = client.get(url, headers=headers)
             else:
                 resp = client.post(url, headers=headers, json=payload or {})
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                err_code = ""
+                err_msg = ""
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict):
+                        err_code = str(body.get("error") or "").strip()
+                        err_msg = str(body.get("message") or body.get("detail") or "").strip()
+                except Exception:
+                    body = None
+                if resp.status_code in {401, 403}:
+                    raise WorkbenchBusinessError(
+                        resp.status_code, err_code or "auth_failed",
+                        f"工作台鉴权失败 (HTTP {resp.status_code})，请核对 API Token",
+                    )
+                if resp.status_code in {400, 404, 409, 429, 503}:
+                    hint = _HTTP_ERROR_HINTS.get(err_code) or err_msg or f"HTTP {resp.status_code}"
+                    raise WorkbenchBusinessError(
+                        resp.status_code,
+                        err_code or f"http_{resp.status_code}",
+                        f"工作台拒绝请求 ({resp.status_code} {err_code or ''}): {hint}".strip(),
+                    )
+                resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, dict):
                 raise RuntimeError("工作台返回了非 JSON 对象")
             return data
+
+    def _open_persistent_serial(self, port: str) -> Any:
+        """打开并复用持久串口；打开前显式关闭 DTR/RTS 防止触发 ESP32 自动复位！"""
+        try:
+            import serial  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("未安装 pyserial，无法使用串口模式控制工作台") from exc
+
+        if (
+            self._serial_conn is not None
+            and self._serial_port_opened == port
+            and getattr(self._serial_conn, "is_open", False)
+        ):
+            return self._serial_conn
+
+        if self._serial_conn is not None:
+            try:
+                self._serial_conn.close()
+            except Exception:
+                pass
+            self._serial_conn = None
+
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = self.config.baudrate
+        ser.timeout = 0.4
+        # 关键：打开前拉低 DTR/RTS，避免 CH340/CP2102 拉低 EN 脚把工作台复位清空队列
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        self._serial_conn = ser
+        self._serial_port_opened = port
+        return ser
 
     def _call_serial(
         self,
@@ -217,12 +310,12 @@ class WorkbenchClient:
         req_id = uuid.uuid4().hex[:8]
         frame = {"id": req_id, "cmd": cmd, **payload}
         if self._serial_commander is not None:
-            return self._serial_commander(frame, timeout)
-
-        try:
-            import serial  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError("未安装 pyserial，无法使用串口模式控制工作台") from exc
+            parsed = self._serial_commander(frame, timeout)
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                err_code = str(parsed.get("error") or "").strip()
+                if err_code in _HTTP_ERROR_HINTS:
+                    raise WorkbenchBusinessError(409, err_code, _HTTP_ERROR_HINTS[err_code])
+            return parsed
 
         port = self.config.serial_port.strip()
         if not port or port.lower() == "auto":
@@ -231,37 +324,72 @@ class WorkbenchClient:
         line = (
             json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        with self._serial_lock, serial.Serial(port, self.config.baudrate, timeout=0.4) as ser:
-            ser.reset_input_buffer()
-            ser.write(line)
-            ser.flush()
-            deadline = self._clock() + timeout
-            while self._clock() < deadline:
-                raw = ser.readline()
-                if not raw:
-                    continue
-                text = raw.decode("utf-8", errors="ignore").strip()
-                if not text.startswith(SERIAL_PREFIX):
-                    continue
-                body = text[len(SERIAL_PREFIX):].strip()
-                try:
-                    parsed = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict) and str(parsed.get("id") or "") in {"", req_id}:
-                    return parsed
+        with self._serial_lock:
+            try:
+                ser = self._open_persistent_serial(port)
+                ser.reset_input_buffer()
+                ser.write(line)
+                ser.flush()
+                deadline = self._clock() + timeout
+                while self._clock() < deadline:
+                    raw = ser.readline()
+                    if not raw:
+                        continue
+                    text = raw.decode("utf-8", errors="ignore").strip()
+                    if not text.startswith(SERIAL_PREFIX):
+                        continue
+                    body = text[len(SERIAL_PREFIX):].strip()
+                    try:
+                        parsed = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict) and str(parsed.get("id") or "") in {"", req_id}:
+                        if parsed.get("ok") is False:
+                            err_code = str(parsed.get("error") or "").strip()
+                            if err_code in _HTTP_ERROR_HINTS:
+                                raise WorkbenchBusinessError(409, err_code, _HTTP_ERROR_HINTS[err_code])
+                        return parsed
+            except WorkbenchBusinessError:
+                raise
+            except Exception:
+                # 底层串口断线时丢弃旧句柄，下次调用重新打开
+                if self._serial_conn is not None:
+                    try:
+                        self._serial_conn.close()
+                    except Exception:
+                        pass
+                    self._serial_conn = None
+                    self._serial_port_opened = ""
+                raise
         raise TimeoutError(f"串口 {port} 响应超时 (cmd={cmd})")
+
+    def sync_time(self, *, epoch_sec: int | None = None, force: bool = False) -> dict[str, Any]:
+        """向 v11 工作台同步本机 Unix 时间戳（替代已砍掉的 DS3231 RTC）。"""
+        now_mono = self._clock()
+        if not force and self._last_time_sync_mono > 0 and (now_mono - self._last_time_sync_mono) < 300.0:
+            return {"ok": True, "skipped": True}
+        epoch = int(epoch_sec if epoch_sec is not None else time.time())
+        try:
+            data = self._call_http("POST", "/api/time", {"epoch": epoch}, self.config.request_timeout_sec)
+            self._last_time_sync_mono = now_mono
+            return data
+        except Exception as exc:
+            logger.debug("同步工作台时钟跳过（可能是旧固件或串口模式）: {}", exc)
+            return {"ok": False, "error": str(exc)}
 
     # ── 业务能力接口 ──
 
-    def get_status(self) -> dict[str, Any]:
-        """获取工作台 6 槽实时状态、母线电压与当前可见热点。"""
+    def get_status(self, *, timeout_sec: float | None = None) -> dict[str, Any]:
+        """获取工作台 6 槽实时状态、母线电压与当前可见热点；必要时自动下发时钟同步。"""
         data, transport = self._call(
             http_method="GET",
             http_path="/api/status",
             serial_cmd="status",
+            timeout_sec=timeout_sec,
         )
         data.setdefault("transport", transport)
+        if transport == "http" and data.get("timeValid") is False:
+            self.sync_time()
         return data
 
     def list_online_ssids(self) -> set[str]:
@@ -339,7 +467,7 @@ class WorkbenchClient:
 
         job_id = int(data.get("jobId") or 0)
         status = str(data.get("status") or ("queued" if job_id else "failed"))
-        terminal_states = {"already_online", "woke", "not_found", "empty", "failed"}
+        terminal_states = {"already_online", "woke", "not_found", "empty", "failed", "blocked"}
         if not wait or data.get("done") or status in terminal_states:
             return self._result_from_job(data, target_ssid, transport)
 

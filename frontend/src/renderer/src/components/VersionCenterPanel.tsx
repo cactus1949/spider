@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Alert, App as AntApp, Button, Card, Empty, Modal, Space, Spin, Tag } from 'antd'
-import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons'
+import { Alert, App as AntApp, Button, Card, Empty, Modal, Space, Spin, Tag, Tooltip } from 'antd'
+import { DownloadOutlined, QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import type { ReleaseInfo } from '../../../preload/index.d'
 import type { VersionCatalog, VersionRecord } from '../../../main/versionCatalog.mjs'
 
@@ -11,7 +11,11 @@ function readableError(err: unknown): string {
   return cleaned || '版本记录读取失败，请刷新重试'
 }
 
-export default function VersionCenterPanel(): JSX.Element {
+export default function VersionCenterPanel({
+  embeddedInAbout = false
+}: {
+  embeddedInAbout?: boolean
+} = {}): JSX.Element {
   const { message } = AntApp.useApp()
   const [release, setRelease] = useState<ReleaseInfo | null>(null)
   const [catalog, setCatalog] = useState<VersionCatalog | null>(null)
@@ -64,35 +68,43 @@ export default function VersionCenterPanel(): JSX.Element {
 
   return (
     <section aria-label="版本中心" style={{ minWidth: 0 }}>
-      <h3 style={{ fontSize: 18, fontWeight: 600, margin: '0 0 20px' }}>版本中心</h3>
-      <Card size="small" style={{ marginBottom: 16 }}>
-        <Space wrap>
-          <span>当前安装</span>
-          {release && <Tag color={release.channel === 'beta' ? 'orange' : 'blue'}>{release.channelLabel}</Tag>}
-          <strong style={{ fontFamily: 'monospace', fontSize: 18 }}>{release ? `v${release.version}` : '读取中'}</strong>
-        </Space>
-      </Card>
-      <Alert
-        type="warning"
-        showIcon
-        message="重新安装旧版前，请先备份数据"
-        description="旧版不一定兼容新版数据。这里只下载当前渠道的安装包，请下载完成后手动安装，不会自动安装或回退。"
-        style={{ marginBottom: 24 }}
-      />
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
-        <h4 style={{ margin: 0, fontSize: 15 }}>版本记录</h4>
+      {!embeddedInAbout && (
+        <>
+          <h3 style={{ fontSize: 18, fontWeight: 600, margin: '0 0 20px' }}>版本中心</h3>
+          <Card style={{ marginBottom: 16 }}>
+            <Space wrap>
+              <span>当前安装</span>
+              {release && <Tag color={release.channel === 'beta' ? 'orange' : 'blue'}>{release.channelLabel}</Tag>}
+              <strong style={{ fontFamily: 'monospace', fontSize: 18 }}>{release ? `v${release.version}` : '读取中'}</strong>
+            </Space>
+          </Card>
+          <Alert
+            type="warning"
+            showIcon
+            message="重新安装旧版前，请先备份数据"
+            description="旧版不一定兼容新版数据。这里只下载当前渠道的安装包，请下载完成后手动安装，不会自动安装或回退。"
+            style={{ marginBottom: 24 }}
+          />
+        </>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <h4 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>历史版本记录</h4>
+          <Tooltip title="联网可拉取当前渠道发布日志；重新安装旧版前建议先在「运维中心 → 维护与备份」导出全量备份">
+            <QuestionCircleOutlined className="apple-tip-icon" />
+          </Tooltip>
+        </span>
         <Button icon={<ReloadOutlined aria-hidden="true" />} loading={loading} disabled={opening} onClick={() => setRefresh(value => value + 1)}>
-          刷新版本记录
+          刷新记录
         </Button>
       </div>
-      <p style={{ margin: '0 0 16px', color: 'rgba(0, 0, 0, 0.55)' }}>
-        版本记录需要联网获取；离线时不影响采集、任务与浏览器接管，联网后点「刷新版本记录」即可。
-      </p>
       {loading && <Space role="status"><Spin size="small" /><span>正在读取版本记录</span></Space>}
       {!loading && error && <Alert type="error" showIcon message="版本记录没有加载成功" description={error} />}
-      {!loading && !error && catalog?.releases.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前渠道暂无版本记录" />}
-      {!loading && !error && catalog?.releases.map(item => (
-        <Card key={item.version} size="small" style={{ marginBottom: 12 }}>
+      {!loading && !error && (!Array.isArray(catalog?.releases) || catalog.releases.length === 0) && (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前渠道暂无版本记录" />
+      )}
+      {!loading && !error && Array.isArray(catalog?.releases) && catalog.releases.map(item => (
+        <Card key={item.version} style={{ marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
             <Space wrap>
               <strong style={{ fontFamily: 'monospace', fontSize: 16 }}>v{item.version}</strong>
@@ -101,7 +113,7 @@ export default function VersionCenterPanel(): JSX.Element {
             </Space>
             <Button icon={<DownloadOutlined aria-hidden="true" />} disabled={opening || !release} onClick={() => setSelected(item)}>下载 v{item.version}</Button>
           </div>
-          {item.notes.length > 0 ? (
+          {Array.isArray(item.notes) && item.notes.length > 0 ? (
             <ul style={{ margin: '16px 0 0', paddingLeft: 20, lineHeight: 1.8, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>
               {item.notes.map((note, index) => <li key={index}>{note}</li>)}
             </ul>

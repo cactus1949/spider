@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { App as AntApp, Button, Segmented, Space, Switch, Tag, Tooltip } from 'antd'
+import { Alert, App as AntApp, Button, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
 import {
   AimOutlined,
   CloseOutlined,
+  CloudUploadOutlined,
   CopyOutlined,
   DeleteOutlined,
   DownOutlined,
@@ -68,6 +69,12 @@ const CELL_STEP: Record<Density, number> = {
   large: 31.5
 }
 
+const MIN_HISTORY_DATE = '2000-01-01'
+const INITIAL_PAST_DAYS = 45
+const INITIAL_FUTURE_DAYS = 21
+const SCROLL_CHUNK_DAYS = 60
+const MAX_WINDOW_DAYS = 365
+
 function formatOffsetLabel(lag: number, dateKind?: string): string {
   if (dateKind === 'month') return lag === 0 ? 'M' : lag > 0 ? `M+${lag}` : `M${lag}`
   if (lag === 0) return 'D'
@@ -81,254 +88,24 @@ function formatBytes(size?: number): string {
   return `${(size / 1024 / 1024).toFixed(2)} MB`
 }
 
-function buildDateList(startIso: string, endIso: string): string[] {
-  const out: string[] = []
-  let cur = dayjs(startIso)
-  const end = dayjs(endIso)
-  let guard = 0
-  while (!cur.isAfter(end, 'day') && guard++ < 420) {
-    out.push(cur.format('YYYY-MM-DD'))
-    cur = cur.add(1, 'day')
-  }
-  return out
+function clampHistoryDate(iso: string): string {
+  return iso < MIN_HISTORY_DATE ? MIN_HISTORY_DATE : iso
 }
 
-function extractUniqueMonths(dates: string[]): string[] {
-  const out: string[] = []
-  for (const d of dates) {
-    const mk = d.slice(0, 7)
-    if (out[out.length - 1] !== mk) out.push(mk)
-  }
-  return out
-}
-
-/** 本地无配置任务时提供贴合广东电力业务的演示数据（日度方格 + 整月长条 + D+2）。 */
-function buildDemoMatrix(startIso: string, endIso: string, todayIso: string): OverviewMatrixResult {
-  const dates = buildDateList(startIso, endIso)
-  const months = extractUniqueMonths(dates)
-  const today = dayjs(todayIso)
-
-  const pubDefs = [
-    { id: '日前节点电价查询导出', name: '日前节点电价查询', lag: 1, date_kind: 'day', size: 1111490 },
-    { id: '日前预测信息披露', name: '日前预测信息（D+2）', lag: 2, date_kind: 'day', size: 197632 },
-    { id: '实时节点电价查询导出', name: '实时节点电价查询', lag: -2, date_kind: 'day', size: 1195376 },
-    { id: '现货交易-现货分日出清量价导出', name: '现货分日出清量价', lag: -1, date_kind: 'day', size: 21299 },
-    { id: '现货分时分类型-日前', name: '现货分时分类型 · 日前', lag: -1, date_kind: 'day', size: 11776 },
-    { id: '现货分时分类型-实时', name: '现货分时分类型 · 实时', lag: -2, date_kind: 'day', size: 10547 },
-    { id: '市场用电信息', name: '市场用电信息', lag: -1, date_kind: 'day', size: 5529 },
-    { id: '信息披露查询实际信息', name: '信息披露查询实际信息', lag: -5, date_kind: 'day', size: 151552 },
-    { id: '结算管理-日清算概览导出', name: '日清算概况 / 统一结算价', lag: -2, date_kind: 'day', size: 9113 },
-    { id: '运行日报', name: '运行日报 (PDF)', lag: -1, date_kind: 'day', size: 3040870 },
-    { id: '结算管理-月结算概况', name: '月结算概况 & 日历', lag: -1, date_kind: 'month', size: 184320 }
-  ]
-
-  const priDefs = [
-    { id: '场站-日前交易结果发电侧导出', name: '场站-日前交易结果发电侧', lag: 2, date_kind: 'day', size: 4710 },
-    { id: '场站-实际运行结果发电侧导出', name: '场站-实际运行结果发电侧', lag: -1, date_kind: 'day', size: 5939 },
-    { id: '场站-信息披露实际数据导出', name: '场站-信息披露实际数据', lag: -5, date_kind: 'day', size: 153600 },
-    { id: '结算管理-日清结果查询及结算单导出', name: '结算管理-日清结果结算单', lag: -2, date_kind: 'day', size: 28672 },
-    { id: '结算管理-月结算单导出', name: '结算管理-月结算单', lag: -1, date_kind: 'month', size: 96256 }
-  ]
-
-  const stations: OverviewScope[] = [
-    { id: 'st1', name: '阳江明阳', ssid: 'HUAWEI-YJ01', slot: 1, kind: 'private', retention_days: 60 },
-    { id: 'st2', name: '阳西', ssid: 'HUAWEI-YX02', slot: 2, kind: 'private', retention_days: 60 },
-    { id: 'st3', name: '韶关浈江', ssid: 'HUAWEI-SG03', slot: 3, kind: 'private', retention_days: 60 },
-    { id: 'st4', name: '蕴阳海风场', ssid: 'HUAWEI-YY04', slot: 4, kind: 'private', retention_days: 60 },
-    { id: 'st5', name: '惠州平海', ssid: 'HUAWEI-HZ05', slot: 5, kind: 'private', retention_days: 60 },
-    { id: 'st6', name: '湛江徐闻', ssid: 'HUAWEI-ZJ06', slot: 6, kind: 'private', retention_days: 60 }
-  ]
-
-  const scopes: OverviewScope[] = [
-    { id: 'public', name: '公有数据', kind: 'public', retention_days: 30 },
-    ...stations
-  ]
-
-  const data: Record<string, { rows: OverviewRow[] }> = {}
-
-  const dMinus1 = today.subtract(1, 'day').format('YYYY-MM-DD')
-  const dMinus2 = today.subtract(2, 'day').format('YYYY-MM-DD')
-  const dMinus5 = today.subtract(5, 'day').format('YYYY-MM-DD')
-  const dPlus2 = today.add(2, 'day').format('YYYY-MM-DD')
-  const mMinus1 = today.subtract(1, 'month').format('YYYY-MM')
-
-  const buildMonthCells = (def: { id: string; name: string; lag: number; size: number }, ownerPrefix: string, stId?: string): Record<string, OverviewCell> => {
-    const cutoffYm = today.add(def.lag, 'month').format('YYYY-MM')
-    const cells: Record<string, OverviewCell> = {}
-    for (const mk of months) {
-      if (mk > cutoffYm) {
-        cells[mk] = { status: 'future' }
-        continue
-      }
-      if (stId === 'st6' && mk === mMinus1) {
-        cells[mk] = {
-          status: 'partial',
-          size: 82944,
-          mtime: `${todayIso} 08:40`,
-          hash: 'zj_m_part',
-          file_name: `${ownerPrefix}${def.name}(${mk}).xlsx`,
-          summary: '月度结算汇总中「调频辅助服务费」列为空'
-        }
-        continue
-      }
-      cells[mk] = {
-        status: 'ok',
-        size: def.size,
-        mtime: `${todayIso} 08:30`,
-        hash: `m${mk.replace('-', '')}9a`,
-        updated_today: mk === mMinus1 && !stId,
-        prev_hash: mk === mMinus1 && !stId ? 'm202610old' : undefined,
-        file_name: `${ownerPrefix}${def.name}(${mk}).xlsx`
-      }
-    }
-    return cells
-  }
-
-  data.public = {
-    rows: pubDefs.map((def) => {
-      if (def.date_kind === 'month') {
-        return {
-          id: def.id,
-          name: def.name,
-          lag: def.lag,
-          date_kind: 'month',
-          cells: buildMonthCells(def, '')
-        }
-      }
-      const cutoff = today.add(def.lag, 'day')
-      const cells: Record<string, OverviewCell> = {}
-      for (const d of dates) {
-        if (dayjs(d).isAfter(cutoff, 'day')) {
-          cells[d] = { status: 'future' }
-          continue
-        }
-        let cell: OverviewCell = {
-          status: 'ok',
-          size: def.size,
-          mtime: `${todayIso} 08:18`,
-          hash: `a91f${d.slice(5).replace('-', '')}`,
-          file_name: def.id === '运行日报' ? `广东电力现货市场运行日报(${d}).pdf` : `${def.name}(${d}).xlsx`
-        }
-        if (def.id === '现货交易-现货分日出清量价导出' && d === dMinus1) {
-          cell = {
-            status: 'partial',
-            size: 19558,
-            mtime: `${todayIso} 08:21`,
-            hash: 'b201c88e',
-            file_name: `现货分日出清量价-按日(${d}).xlsx`,
-            summary: '单 Sheet 4 数值列中 2 列为空（实时出清均价、实时电量）'
-          }
-        } else if (def.id === '日前预测信息披露' && d === dPlus2) {
-          cell = {
-            status: 'partial',
-            size: 180224,
-            mtime: `${todayIso} 08:22`,
-            hash: '32afe8ca',
-            file_name: `信息披露查询预测信息(${d}).xlsx`,
-            summary: '17 个 Sheet 中 4 个仅含表头（阻塞断面 / 机组详情等）'
-          }
-        } else if (def.id === '现货分时分类型-实时' && d === dMinus2) {
-          cell = {
-            status: 'empty',
-            size: 10547,
-            mtime: `${todayIso} 11:30`,
-            hash: '5c285f3e',
-            file_name: `现货分时分类型出清电量_实时(${d}).xlsx`,
-            summary: '8 个 Sheet 仅有 24 时刻骨架，数值全空'
-          }
-        } else if (def.id === '信息披露查询实际信息' && d === dMinus5) {
-          cell = {
-            status: 'empty',
-            size: 9420,
-            mtime: `${todayIso} 11:34`,
-            hash: 'd9c78d52',
-            file_name: `信息披露查询实际信息(${d}).xlsx`,
-            summary: '5 个 Sheet 仅含表头（0 行数据）'
-          }
-        } else if ((def.id === '结算管理-日清算概览导出' || def.id === '市场用电信息') && d === dMinus2) {
-          cell.updated_today = true
-          cell.prev_hash = '3ab9b842'
-          cell.mtime = `${todayIso} 11:32`
-        } else if (def.id === '运行日报' && d === dMinus1) {
-          cell = {
-            status: 'miss',
-            summary: '已过水位截止，本地无该日文件'
-          }
-        }
-        cells[d] = cell
-      }
-      return { id: def.id, name: def.name, lag: def.lag, date_kind: 'day', cells }
-    })
-  }
-
-  for (const st of stations) {
-    data[st.id] = {
-      rows: priDefs.map((def) => {
-        if (def.date_kind === 'month') {
-          return {
-            id: def.id,
-            name: def.name,
-            lag: def.lag,
-            date_kind: 'month',
-            cells: buildMonthCells(def, `${st.name}_`, st.id)
-          }
-        }
-        const cutoff = today.add(def.lag, 'day')
-        const cells: Record<string, OverviewCell> = {}
-        for (const d of dates) {
-          if (dayjs(d).isAfter(cutoff, 'day')) {
-            cells[d] = { status: 'future' }
-            continue
-          }
-          let cell: OverviewCell = {
-            status: 'ok',
-            size: def.size,
-            mtime: `${todayIso} 08:38`,
-            hash: `${st.id}${d.slice(8)}f1`,
-            file_name: `${st.name}_${def.name}(${d}).xlsx`
-          }
-          if (st.id === 'st1' && def.id === '场站-信息披露实际数据导出' && d === dMinus5) {
-            cell = {
-              status: 'empty',
-              size: 9318,
-              mtime: `${todayIso} 11:38`,
-              hash: 'yj_empty',
-              file_name: `${st.name}_信息披露实际(${d}).xlsx`,
-              summary: '仅含表头 0 数据行，等待回刷覆盖'
-            }
-          } else if (st.id === 'st4' && def.id === '场站-信息披露实际数据导出' && d === dMinus5) {
-            cell.updated_today = true
-            cell.prev_hash = 'yy_old'
-            cell.mtime = `${todayIso} 11:41`
-          } else if (st.id === 'st6' && d === cutoff.format('YYYY-MM-DD')) {
-            cell = {
-              status: 'miss',
-              summary: '硬件阻断：未检测到湛江徐闻 UKey'
-            }
-          }
-          cells[d] = cell
-        }
-        return { id: def.id, name: def.name, lag: def.lag, date_kind: 'day', cells }
-      })
-    }
-  }
-
-  return {
-    today: todayIso,
-    start: dates[0],
-    end: dates[dates.length - 1],
-    dates,
-    months,
-    has_real_config: false,
-    download_dir: '',
-    scopes,
-    data
-  }
-}
-
-function mergeMatrices(base: OverviewMatrixResult | null, incoming: OverviewMatrixResult): OverviewMatrixResult {
+function mergeMatrices(
+  base: OverviewMatrixResult | null,
+  incoming: OverviewMatrixResult,
+  extendDir?: 'left' | 'right'
+): OverviewMatrixResult {
   if (!base) return incoming
-  const dates = Array.from(new Set([...base.dates, ...incoming.dates])).sort()
+  let dates = Array.from(new Set([...base.dates, ...incoming.dates])).sort()
+  if (dates.length > MAX_WINDOW_DAYS) {
+    if (extendDir === 'left') {
+      dates = dates.slice(0, MAX_WINDOW_DAYS)
+    } else if (extendDir === 'right') {
+      dates = dates.slice(dates.length - MAX_WINDOW_DAYS)
+    }
+  }
   const months = Array.from(new Set([...(base.months || []), ...(incoming.months || [])])).sort()
   const mergedData: Record<string, { rows: OverviewRow[] }> = {}
   const scopeIds = new Set([...Object.keys(base.data), ...Object.keys(incoming.data)])
@@ -361,12 +138,11 @@ export default function DataOverview(): JSX.Element {
   const { message, modal } = AntApp.useApp()
   const todayIso = useMemo(() => dayjs().format('YYYY-MM-DD'), [])
   const [range, setRange] = useState(() => ({
-    start: dayjs().subtract(45, 'day').format('YYYY-MM-DD'),
-    end: dayjs().add(21, 'day').format('YYYY-MM-DD')
+    start: dayjs().subtract(INITIAL_PAST_DAYS, 'day').format('YYYY-MM-DD'),
+    end: dayjs().add(INITIAL_FUTURE_DAYS, 'day').format('YYYY-MM-DD')
   }))
   const [matrix, setMatrix] = useState<OverviewMatrixResult | null>(null)
-  const [demoMode, setDemoMode] = useState(false)
-  const [hasRealConfig, setHasRealConfig] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
   const [currentScope, setCurrentScope] = useState<string>('public')
   const [onlyTodayIssues, setOnlyTodayIssues] = useState(false)
@@ -383,16 +159,20 @@ export default function DataOverview(): JSX.Element {
     percent: number
     currentFile: string
   } | null>(null)
+  const [uploadingSelected, setUploadingSelected] = useState(false)
   const [catchupProgressOpen, setCatchupProgressOpen] = useState(false)
   const [refetchQueue, setRefetchQueue] = useState<Array<{ title: string; run: CatchupRun }>>([])
   const [refetchIdx, setRefetchIdx] = useState(0)
 
-  // 无感横向滚动 refs
+  // 无感横向滚动 refs（滑动窗口 + 像素锚定，支持向左滑至 2000-01-01、向右无限加载未来）
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const initialScrolledRef = useRef(false)
-  const prevScrollWidthRef = useRef<number | null>(null)
+  const pendingScrollToTodayRef = useRef(false)
+  const scrollAnchorRef = useRef<{ date: string; relLeft: number } | null>(null)
   const extendingRef = useRef(false)
-  const hasLoadedOnceRef = useRef(false)
+  const extendGenRef = useRef(0)
+  const matrixRef = useRef<OverviewMatrixResult | null>(null)
+  matrixRef.current = matrix
   const rangeRef = useRef(range)
   rangeRef.current = range
 
@@ -406,45 +186,89 @@ export default function DataOverview(): JSX.Element {
     baseKeys: Set<string>
   } | null>(null)
 
-  const loadRange = useCallback(
-    async (start: string, end: string, mode: 'replace' | 'merge', forceDemo?: boolean): Promise<void> => {
-      const useDemo = forceDemo !== undefined ? forceDemo : demoMode
-      if (useDemo) {
-        hasLoadedOnceRef.current = true
-        const built = buildDemoMatrix(start, end, todayIso)
-        setMatrix((prev) => (mode === 'merge' ? mergeMatrices(prev, built) : built))
-        return
+  const captureScrollAnchor = useCallback((direction: 'left' | 'right'): void => {
+    const el = scrollRef.current
+    if (!el) return
+    const ths = el.querySelectorAll<HTMLElement>('th[data-date]')
+    if (ths.length === 0) return
+    const elRect = el.getBoundingClientRect()
+    const stickyEdge = elRect.left + 240
+    let chosen: HTMLElement | null = null
+    for (let i = 0; i < ths.length; i++) {
+      const th = ths[i]
+      if (th.getBoundingClientRect().left >= stickyEdge) {
+        chosen = th
+        break
       }
-      setLoading(true)
+    }
+    if (!chosen) {
+      chosen = direction === 'left' ? ths[0] : ths[ths.length - 1]
+    }
+    const anchorDate = chosen.dataset.date
+    if (anchorDate) {
+      scrollAnchorRef.current = {
+        date: anchorDate,
+        relLeft: chosen.getBoundingClientRect().left - elRect.left
+      }
+    }
+  }, [])
+
+  const applyMatrixUpdate = useCallback(
+    (incoming: OverviewMatrixResult, mode: 'replace' | 'merge', extendDir?: 'left' | 'right'): void => {
+      if (mode === 'merge' && extendDir) {
+        captureScrollAnchor(extendDir)
+      }
+      const next = mode === 'merge' ? mergeMatrices(matrixRef.current, incoming, extendDir) : incoming
+      matrixRef.current = next
+      setMatrix(next)
+      const nextRange = { start: next.start, end: next.end }
+      rangeRef.current = nextRange
+      setRange(nextRange)
+    },
+    [captureScrollAnchor]
+  )
+
+  const loadRange = useCallback(
+    async (
+      start: string,
+      end: string,
+      mode: 'replace' | 'merge',
+      extendDir?: 'left' | 'right',
+      silent = false
+    ): Promise<void> => {
+      const safeStart = clampHistoryDate(start)
+      const safeEnd = clampHistoryDate(end)
+      if (!silent) setLoading(true)
       try {
-        const res = await api.getOverviewMatrix(start, end)
-        hasLoadedOnceRef.current = true
-        setHasRealConfig(res.has_real_config)
-        if (!res.has_real_config && forceDemo === undefined) {
-          setDemoMode(true)
-          const demo = buildDemoMatrix(start, end, todayIso)
-          setMatrix(demo)
-          return
-        }
-        setMatrix((prev) => (mode === 'merge' ? mergeMatrices(prev, res) : res))
-      } catch {
-        if (forceDemo === undefined && !hasLoadedOnceRef.current) {
-          hasLoadedOnceRef.current = true
-          setDemoMode(true)
-          setHasRealConfig(false)
-          setMatrix(buildDemoMatrix(start, end, todayIso))
+        const res = mode === 'merge'
+          ? await api.getOverviewMatrix(safeStart, safeEnd, safeStart.slice(0, 7), safeEnd.slice(0, 7))
+          : await api.getOverviewMatrix(safeStart, safeEnd)
+        setLoadError('')
+        applyMatrixUpdate(res, mode, extendDir)
+      } catch (err: unknown) {
+        if (!silent || !matrixRef.current) {
+          setLoadError(err instanceof Error ? err.message : '无法连接本地采集服务，请确认后端已就绪')
         }
       } finally {
-        setLoading(false)
+        if (!silent) setLoading(false)
       }
     },
-    [demoMode, todayIso]
+    [applyMatrixUpdate]
   )
 
   useEffect(() => {
     void loadRange(range.start, range.end, 'replace')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 无人值守画面自动刷新（每 30 秒静默同步本地最新采集文件，拖拽/补数弹窗期间跳过）
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (catchupProgressOpen || dragRectRef.current?.active || extendingRef.current) return
+      void loadRange(rangeRef.current.start, rangeRef.current.end, 'replace', undefined, true)
+    }, 30000)
+    return () => window.clearInterval(timer)
+  }, [catchupProgressOpen, loadRange])
 
   useEffect(() => {
     if (!matrix || !matrix.scopes.length) return
@@ -513,7 +337,7 @@ export default function DataOverview(): JSX.Element {
           ? baseToday.add(r.lag, 'month').format('YYYY-MM')
           : baseToday.add(r.lag, 'day').format('YYYY-MM-DD')
         const cell = r.cells[target]
-        if (!cell || cell.status === 'future') continue
+        if (!cell || cell.status === 'future' || cell.status === 'no_data') continue
         total++
         if (cell.status === 'ok') {
           ok++
@@ -591,65 +415,99 @@ export default function DataOverview(): JSX.Element {
     return map
   }, [flatRows])
 
-  const scrollToToday = useCallback((smooth = false) => {
+  const scrollToTodayNow = useCallback((smooth = false) => {
     const el = scrollRef.current
-    if (!el || !matrix) return
-    const todayIndex = matrix.dates.indexOf(matrix.today)
-    if (todayIndex < 0) return
+    const cur = matrixRef.current
+    if (!el || !cur) return
     const step = CELL_STEP[density]
     const visibleDateWidth = Math.max(200, el.clientWidth - 240)
     const futurePaddingPx = Math.min(visibleDateWidth * 0.3, 11 * step)
-    const targetLeft = Math.max(0, todayIndex * step - (visibleDateWidth - futurePaddingPx))
+    const todayTh = el.querySelector<HTMLElement>(`th[data-date="${cur.today}"]`)
+    let todayOffset: number | null = null
+    if (todayTh) {
+      todayOffset = todayTh.getBoundingClientRect().left - el.getBoundingClientRect().left + el.scrollLeft - 240
+    } else {
+      const todayIndex = cur.dates.indexOf(cur.today)
+      if (todayIndex >= 0) todayOffset = todayIndex * step
+    }
+    if (todayOffset === null) return
+    const targetLeft = Math.max(0, todayOffset - (visibleDateWidth - futurePaddingPx))
     el.scrollTo({ left: targetLeft, behavior: smooth ? 'smooth' : 'auto' })
-  }, [matrix, density])
+  }, [density])
+
+  const scrollToToday = useCallback((smooth = false) => {
+    const cur = matrixRef.current
+    if (!cur) return
+    if (cur.dates.includes(cur.today)) {
+      scrollToTodayNow(smooth)
+      return
+    }
+    const defaultStart = dayjs(cur.today).subtract(INITIAL_PAST_DAYS, 'day').format('YYYY-MM-DD')
+    const defaultEnd = dayjs(cur.today).add(INITIAL_FUTURE_DAYS, 'day').format('YYYY-MM-DD')
+    pendingScrollToTodayRef.current = true
+    void loadRange(defaultStart, defaultEnd, 'replace')
+  }, [scrollToTodayNow, loadRange])
 
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el || !matrix) return
-    if (prevScrollWidthRef.current !== null) {
-      const delta = el.scrollWidth - prevScrollWidthRef.current
-      prevScrollWidthRef.current = null
-      if (delta > 0) el.scrollLeft += delta
+    if (scrollAnchorRef.current) {
+      const { date: anchorDate, relLeft } = scrollAnchorRef.current
+      scrollAnchorRef.current = null
+      const th = el.querySelector<HTMLElement>(`th[data-date="${anchorDate}"]`)
+      if (th) {
+        const afterRel = th.getBoundingClientRect().left - el.getBoundingClientRect().left
+        el.scrollLeft = Math.max(0, el.scrollLeft + (afterRel - relLeft))
+      }
       extendingRef.current = false
+      return
+    }
+    if (pendingScrollToTodayRef.current && matrix.dates.length > 0) {
+      pendingScrollToTodayRef.current = false
+      scrollToTodayNow(false)
       return
     }
     if (!initialScrolledRef.current && matrix.dates.length > 0) {
       initialScrolledRef.current = true
-      scrollToToday(false)
+      scrollToTodayNow(false)
     }
-  }, [matrix?.dates.length, scrollToToday, matrix])
+  }, [matrix?.start, matrix?.end, matrix?.dates.length, scrollToTodayNow, matrix])
 
   const handleHorizontalScroll = useCallback(() => {
     setCtxMenu(null)
     const el = scrollRef.current
-    if (!el || !matrix || extendingRef.current) return
+    const cur = matrixRef.current
+    if (!el || !cur || extendingRef.current) return
 
-    const threshold = 240
-    if (el.scrollLeft < threshold && matrix.dates.length < 365) {
+    const threshold = 280
+    const curStart = cur.start || rangeRef.current.start
+    if (el.scrollLeft < threshold && curStart > MIN_HISTORY_DATE) {
+      const gen = ++extendGenRef.current
       extendingRef.current = true
-      const curStart = rangeRef.current.start
-      const newStart = dayjs(curStart).subtract(30, 'day').format('YYYY-MM-DD')
       const prevEnd = dayjs(curStart).subtract(1, 'day').format('YYYY-MM-DD')
-      prevScrollWidthRef.current = el.scrollWidth
-      setRange({ start: newStart, end: rangeRef.current.end })
-      void loadRange(newStart, prevEnd, 'merge').finally(() => {
-        window.setTimeout(() => { extendingRef.current = false }, 120)
+      const newStart = clampHistoryDate(dayjs(curStart).subtract(SCROLL_CHUNK_DAYS, 'day').format('YYYY-MM-DD'))
+      void loadRange(newStart, prevEnd, 'merge', 'left').finally(() => {
+        window.setTimeout(() => {
+          if (extendGenRef.current === gen) extendingRef.current = false
+        }, 80)
       })
       return
     }
 
     const remainRight = el.scrollWidth - el.scrollLeft - el.clientWidth
-    if (remainRight < threshold && matrix.dates.length < 365) {
+    if (remainRight < threshold) {
+      const gen = ++extendGenRef.current
       extendingRef.current = true
-      const curEnd = rangeRef.current.end
+      const curEnd = cur.end || rangeRef.current.end
       const nextStart = dayjs(curEnd).add(1, 'day').format('YYYY-MM-DD')
-      const newEnd = dayjs(curEnd).add(30, 'day').format('YYYY-MM-DD')
-      setRange({ start: rangeRef.current.start, end: newEnd })
-      void loadRange(nextStart, newEnd, 'merge').finally(() => {
-        window.setTimeout(() => { extendingRef.current = false }, 120)
+      const newEnd = dayjs(curEnd).add(SCROLL_CHUNK_DAYS, 'day').format('YYYY-MM-DD')
+      void loadRange(nextStart, newEnd, 'merge', 'right').finally(() => {
+        window.setTimeout(() => {
+          if (extendGenRef.current === gen) extendingRef.current = false
+        }, 80)
       })
     }
-  }, [matrix, loadRange])
+  }, [loadRange])
 
   const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     if (!e.shiftKey || !scrollRef.current) return
@@ -659,19 +517,17 @@ export default function DataOverview(): JSX.Element {
     }
   }, [])
 
-  const openNativeFile = useCallback(async (cell: OverviewCell, fallbackName: string): Promise<void> => {
+  const openNativeFile = useCallback(async (cell: OverviewCell, _fallbackName: string): Promise<void> => {
     if (cell.status === 'miss') {
       message.warning('本地暂无该文件，可右键点击「重采」')
       return
     }
     if (cell.file_path && window.api?.openFile) {
       await window.api.openFile(cell.file_path)
-    } else if (demoMode) {
-      message.info(`演示文件：${cell.file_name || fallbackName}（真实本地文件将直接调用本机 Excel / WPS 打开）`)
     } else {
       message.warning('本地未找到该文件路径')
     }
-  }, [demoMode, message])
+  }, [message])
 
   useEffect(() => {
     const onMouseUp = (): void => {
@@ -913,6 +769,45 @@ export default function DataOverview(): JSX.Element {
     return { total: selectedItems.length, ok, part, miss, hasPrivate }
   }, [selectedItems])
 
+  const handleManualUploadSelected = async (): Promise<void> => {
+    if (selectedItems.length === 0 || uploadingSelected) return
+    const paths = selectedItems
+      .map((it) => it.cell.file_path || '')
+      .filter((p) => Boolean(p))
+    if (paths.length === 0) {
+      message.warning('所选格子里暂无本地文件可补传')
+      return
+    }
+    modal.confirm({
+      title: `确认手动补传 ${paths.length} 个本地文件到云端？`,
+      okText: '立即补传',
+      cancelText: '取消',
+      content: (
+        <div style={{ fontSize: 13, lineHeight: 1.65 }}>
+          <div>将使用「设置 → 数据上传」中当前启用的上传目标推送所选存量/历史文件。</div>
+          <div style={{ fontSize: 12, color: '#8c929a', marginTop: 4 }}>
+            注：日常自动上传默认仅推送近期日常产物，历史旧数据与手工存量在此按需手动补传。
+          </div>
+        </div>
+      ),
+      onOk: async () => {
+        setUploadingSelected(true)
+        try {
+          const res = await api.uploadOverviewSelected({ paths })
+          if (res.ok) {
+            message.success(`已通过「${res.profile_name}」补传 ${res.uploaded_count} 个文件`)
+          } else {
+            message.warning(res.message || '补传未全部成功，请查看执行日志')
+          }
+        } catch (err: unknown) {
+          message.error(err instanceof Error ? err.message : '手动补传失败')
+        } finally {
+          setUploadingSelected(false)
+        }
+      }
+    })
+  }
+
   const handlePackDownload = async (mode: 'zip' | 'folder'): Promise<void> => {
     if (selectedItems.length === 0 || packing) return
 
@@ -922,32 +817,6 @@ export default function DataOverview(): JSX.Element {
 
     const packLabel = `电力数据取数包_${dayjs().format('YYYYMMDD_HHmm')}`
     const packFilename = mode === 'zip' ? `${packLabel}.zip` : packLabel
-
-    if (demoMode) {
-      setPacking(true)
-      const total = selectedItems.length
-      setPackProgress({ done: 0, total, percent: 0, currentFile: '准备打包…' })
-      for (let i = 0; i < total; i++) {
-        const it = selectedItems[i]
-        setPackProgress({
-          done: i + 1,
-          total,
-          percent: Math.round(((i + 1) * 100) / total),
-          currentFile: it.cell.file_name || `${it.owner}_${it.indicator}(${it.period}).xlsx`
-        })
-        await new Promise((r) => window.setTimeout(r, Math.max(18, Math.min(90, Math.round(900 / total)))))
-      }
-      setPacking(false)
-      setPackProgress(null)
-      message.success(
-        mode === 'zip'
-          ? `演示模式：已模拟打包 ${total} 份文件到 ${pickedDir}/${packFilename}`
-          : `演示模式：已模拟导出 ${total} 份文件到 ${pickedDir}/${packFilename}`
-      )
-      setSelectedKeys(new Set())
-      setCartExpanded(false)
-      return
-    }
 
     const available = selectedItems.filter((it) => it.cell.file_path)
     if (available.length === 0) {
@@ -1049,44 +918,6 @@ export default function DataOverview(): JSX.Element {
     }>,
     clearSelectionAfter = false
   ): void => {
-    if (demoMode) {
-      setMatrix((prev) => {
-        if (!prev) return prev
-        const nextData = { ...prev.data }
-        for (const it of items) {
-          const rows = nextData[it.scopeId]?.rows
-          if (!rows) continue
-          nextData[it.scopeId] = {
-            rows: rows.map((r) =>
-              r.id === it.indicatorId
-                ? {
-                    ...r,
-                    cells: {
-                      ...r.cells,
-                      [it.period]: {
-                        status: 'ok',
-                        size: 152400,
-                        mtime: `${todayIso} 刚刚`,
-                        hash: 'f91a20cc',
-                        updated_today: true,
-                        file_name: `${r.name}(${it.period}).xlsx`
-                      }
-                    }
-                  }
-                : r
-            )
-          }
-        }
-        return { ...prev, data: nextData }
-      })
-      if (clearSelectionAfter) {
-        setSelectedKeys(new Set())
-        setCartExpanded(false)
-      }
-      message.success(`演示模式：已重采覆盖 ${items.length} 份数据`)
-      return
-    }
-
     // 按公有 / 各私有场站拆批串行执行，避免公有与不同场站 UKey 上下文混跑
     const byScope = new Map<string, { scopeId: string; owner: string; list: typeof items }>()
     for (const it of items) {
@@ -1126,13 +957,10 @@ export default function DataOverview(): JSX.Element {
           uploadProfileId: '',
           autoUpload: false,
           downloadDir: matrix?.download_dir || '',
-          pathTemplate: '',
-          pathFolders: [],
-          pathStructure: '',
-          customFilenames: {},
-          stationMode: isPublic ? 'any_one' : 'selected',
+          stationMode: isPublic ? 'any_one' : 'all',
           ukeyStationIds: isPublic || grp.scopeId === 'private_default' ? undefined : [grp.scopeId],
-          waitForHardware: true
+          waitForHardware: true,
+          storageOverridden: false
         }
       }
     })
@@ -1174,10 +1002,10 @@ export default function DataOverview(): JSX.Element {
       okText: '开始重采',
       cancelText: '取消',
       content: (
-        <div style={{ fontSize: 13, lineHeight: 1.65, color: '#374151' }}>
+        <div style={{ fontSize: 13, lineHeight: 1.65, color: 'var(--app-text, #374151)' }}>
           <div>范围：{scopeSummary}</div>
           {okCount > 0 && (
-            <div style={{ color: '#256444' }}>
+            <div style={{ color: '#10b981' }}>
               其中 {okCount} 份当前已到位，重采后将对比哈希覆盖更新。
             </div>
           )}
@@ -1199,6 +1027,7 @@ export default function DataOverview(): JSX.Element {
     if (s === 'partial') return '部分有数（缺 Sheet 或缺列）'
     if (s === 'empty') return '空表头 / 全 0'
     if (s === 'miss') return '缺失未到'
+    if (s === 'no_data') return '已确认无数据（已免自动重试）'
     return '未到水位期'
   }
 
@@ -1252,7 +1081,6 @@ export default function DataOverview(): JSX.Element {
 
         <Space size={8} wrap>
           <Segmented
-            size="small"
             value={density}
             onChange={(v) => setDensity(v as Density)}
             options={[
@@ -1261,32 +1089,30 @@ export default function DataOverview(): JSX.Element {
               { label: '大', value: 'large' }
             ]}
           />
-          <Button size="small" icon={<AimOutlined />} onClick={() => scrollToToday(true)}>
+          <Button icon={<AimOutlined />} onClick={() => scrollToToday(true)}>
             回到今天
           </Button>
-          <Tooltip title={hasRealConfig ? '切换真实本地文件与演示数据' : '本地尚无配置任务，当前展示演示数据'}>
-            <Space size={4} style={{ fontSize: 12, color: '#59606b' }}>
-              <span>演示</span>
-              <Switch
-                size="small"
-                checked={demoMode}
-                onChange={(checked) => {
-                  setDemoMode(checked)
-                  initialScrolledRef.current = false
-                  setSelectedKeys(new Set())
-                  setCartExpanded(false)
-                  void loadRange(range.start, range.end, 'replace', checked)
-                }}
-              />
-            </Space>
-          </Tooltip>
           <Button
-            size="small"
             icon={<ReloadOutlined spin={loading} />}
             onClick={() => void loadRange(range.start, range.end, 'replace')}
           />
         </Space>
       </div>
+
+      {loadError && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 10, flexShrink: 0 }}
+          message="数据总览加载失败（未显示模拟数据）"
+          description={loadError}
+          action={
+            <Button onClick={() => void loadRange(range.start, range.end, 'replace')}>
+              重试
+            </Button>
+          }
+        />
+      )}
 
       {/* 主热力矩阵卡片 */}
       <div className="overview-card">
@@ -1296,6 +1122,7 @@ export default function DataOverview(): JSX.Element {
             <span className="overview-lg"><i className="overview-lg-box partial" /> 部分有数（缺 Sheet/列）</span>
             <span className="overview-lg"><i className="overview-lg-box empty" /> 空表头 / 全 0</span>
             <span className="overview-lg"><i className="overview-lg-box miss" /> 缺失未到</span>
+            <span className="overview-lg"><i className="overview-lg-box no_data" /> 已确认无数据</span>
             <span className="overview-lg"><i className="overview-lg-box future" /> 未到水位期</span>
             <span className="overview-lg"><i className="overview-lg-box upd" /> 今日覆盖更新</span>
           </div>
@@ -1343,9 +1170,14 @@ export default function DataOverview(): JSX.Element {
                     ? `今日异常汇总（共 ${todayOverview.issueCount} 项）`
                     : currentScope === 'all_all'
                       ? `全部总览（公有 + ${privateScopes.length} 场站）`
-                      : currentScope === 'public'
-                        ? '公有指标（外网上传 · 留 30 天）'
-                        : `${matrix?.scopes.find((s) => s.id === currentScope)?.name || '私有'} · 指标（留 60 天）`}
+                      : (() => {
+                          const sc = matrix?.scopes.find((s) => s.id === currentScope)
+                          const ret = sc?.retention_days
+                          const retText = ret ? `留 ${ret} 天` : '本地留存'
+                          return currentScope === 'public'
+                            ? `公有指标（外网上传 · ${retText}）`
+                            : `${sc?.name || '私有'} · 指标（${retText}）`
+                        })()}
                 </th>
                 {monthGroups.map((g, gi) => (
                   <FragmentMonthHeader key={g.monthKey} group={g} withGap={gi > 0} />
@@ -1367,7 +1199,7 @@ export default function DataOverview(): JSX.Element {
               {visibleGroups.length === 0 ? (
                 <tr>
                   <td colSpan={Math.max(2, totalColumns)} style={{ padding: 36, textAlign: 'center', color: '#8c929a' }}>
-                    当前还没有已配置的采集任务，可先在右上角开启「演示」预览效果，或到「任务配置」新建任务。
+                    当前还没有已配置的采集任务或本地数据文件，请先到「任务配置」新建任务或点击右上角刷新。
                   </td>
                 </tr>
               ) : (
@@ -1429,7 +1261,7 @@ export default function DataOverview(): JSX.Element {
           <button
             type="button"
             className="overview-ctx-item"
-            disabled={ctxMenu.cell.status === 'miss'}
+            disabled={ctxMenu.cell.status === 'miss' || ctxMenu.cell.status === 'no_data'}
             onClick={() => {
               const target = ctxMenu
               setCtxMenu(null)
@@ -1470,6 +1302,29 @@ export default function DataOverview(): JSX.Element {
           >
             <SyncOutlined /> 重采
           </button>
+          {(ctxMenu.cell.status === 'no_data' || ctxMenu.cell.cooldown?.active) && ctxMenu.cell.cooldown && (
+            <button
+              type="button"
+              className="overview-ctx-item"
+              onClick={async () => {
+                const cd = ctxMenu.cell.cooldown!
+                setCtxMenu(null)
+                try {
+                  await api.clearOverviewCooldowns({
+                    scope_id: cd.scope_id,
+                    indicator_id: cd.indicator_id,
+                    period: cd.period
+                  })
+                  message.success('已解除无数据/冷却标记，下次将重新纳入自动补采')
+                  void loadRange(range.start, range.end, 'replace')
+                } catch (err: unknown) {
+                  message.error(err instanceof Error ? err.message : '解除失败')
+                }
+              }}
+            >
+              <ReloadOutlined /> 恢复自动补采
+            </button>
+          )}
           <button
             type="button"
             className="overview-ctx-item"
@@ -1498,22 +1353,27 @@ export default function DataOverview(): JSX.Element {
                   待下载数据清单（{cartSummary.total} 份）
                 </span>
                 <Space size={4}>
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    icon={<DeleteOutlined />}
-                    onClick={() => {
+                  <Popconfirm
+                    title={`确认清空已选的 ${cartSummary.total} 份数据清单？`}
+                    okText="清空"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => {
                       setSelectedKeys(new Set())
                       setApplyAllStations(false)
                       setCartExpanded(false)
                     }}
                   >
-                    清空
-                  </Button>
+                    <Button
+                      type="text"
+                      danger
+                      icon={<DeleteOutlined />}
+                    >
+                      清空
+                    </Button>
+                  </Popconfirm>
                   <Button
                     type="text"
-                    size="small"
                     icon={<CloseOutlined />}
                     onClick={() => setCartExpanded(false)}
                   />
@@ -1531,7 +1391,6 @@ export default function DataOverview(): JSX.Element {
                       </div>
                       <Button
                         type="text"
-                        size="small"
                         icon={<CloseOutlined style={{ fontSize: 11 }} />}
                         onClick={() => {
                           setSelectedKeys((prev) => {
@@ -1596,7 +1455,6 @@ export default function DataOverview(): JSX.Element {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <Space size={6}>
                     <Button
-                      size="small"
                       icon={<SyncOutlined />}
                       onClick={() =>
                         triggerCatchupForItems(
@@ -1616,16 +1474,21 @@ export default function DataOverview(): JSX.Element {
                       重采已选 ({cartSummary.total})
                     </Button>
                     <Button
-                      size="small"
                       loading={packing}
                       icon={<FolderOpenOutlined />}
                       onClick={() => void handlePackDownload('folder')}
                     >
                       导出文件夹
                     </Button>
+                    <Button
+                      loading={uploadingSelected}
+                      icon={<CloudUploadOutlined />}
+                      onClick={() => void handleManualUploadSelected()}
+                    >
+                      补传云端
+                    </Button>
                   </Space>
                   <Button
-                    size="small"
                     type="primary"
                     loading={packing}
                     icon={<DownloadOutlined />}
@@ -1660,19 +1523,38 @@ export default function DataOverview(): JSX.Element {
               </div>
             ) : (
               <>
+                <Popconfirm
+                  title={`确认清空已选的 ${cartSummary.total} 份数据清单？`}
+                  okText="清空"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => {
+                    setSelectedKeys(new Set())
+                    setApplyAllStations(false)
+                    setCartExpanded(false)
+                  }}
+                >
+                  <Tooltip title="清空已选">
+                    <button
+                      type="button"
+                      className="overview-cart-pill-clear"
+                      aria-label="清空已选"
+                    >
+                      <DeleteOutlined />
+                    </button>
+                  </Tooltip>
+                </Popconfirm>
                 <button
                   type="button"
                   className="overview-cart-pill-trigger"
                   onClick={() => setCartExpanded((v) => !v)}
                 >
-                  <span className="overview-cart-pill-badge">{cartSummary.total}</span>
                   <span style={{ fontWeight: 600 }}>已选 {cartSummary.total} 份数据</span>
                   {cartExpanded ? <DownOutlined style={{ fontSize: 11 }} /> : <UpOutlined style={{ fontSize: 11 }} />}
                 </button>
 
                 {cartSummary.ok === 0 ? (
                   <Button
-                    size="small"
                     type="primary"
                     shape="round"
                     icon={<SyncOutlined />}
@@ -1695,7 +1577,6 @@ export default function DataOverview(): JSX.Element {
                   </Button>
                 ) : (
                   <Button
-                    size="small"
                     type="primary"
                     shape="round"
                     loading={packing}
@@ -1774,7 +1655,7 @@ function FragmentDayHeader({
             ? (isToday || dayNum === 1 || dayNum % 2 === 1 ? d.slice(8, 10) : '')
             : d.slice(8, 10)
         return (
-          <th key={d} className={`col-day${isToday ? ' today-col' : ''}`} title={d}>
+          <th key={d} data-date={d} className={`col-day${isToday ? ' today-col' : ''}`} title={d}>
             {text}
           </th>
         )

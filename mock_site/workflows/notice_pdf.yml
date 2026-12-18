@@ -1,0 +1,17 @@
+name: 演练运行日报PDF
+scope: public
+date_kind: day
+date_window:
+  start: -1
+  end: -1
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/notice
+  - action: wait
+    selector: "#notice-date"
+  - action: fill
+    selector: "#notice-date"
+    value: "{date}"
+  - action: export
+    selector: "#notice-download"
+    save_as: "演练运行日报PDF_{date}.pdf"

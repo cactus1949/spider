@@ -8,6 +8,7 @@ import Tasks from './pages/Tasks'
 import Indicators from './pages/Indicators'
 import ExecutionLogs from './pages/ExecutionLogs'
 import RecordWorkshop from './pages/RecordWorkshop'
+import SettingsPage from './pages/SettingsPage'
 import ExecutionResultModal from './components/ExecutionResultModal'
 import { UploadProgressHost } from './components/UploadProgress'
 import { api, settingsStore } from './services/api'
@@ -83,7 +84,6 @@ export default function App(): JSX.Element {
           <div style={{ display: 'flex', gap: 8 }}>
             <Button
               type="primary"
-              size="small"
               onClick={async () => {
                 notif.destroy(key)
                 setDownloadState({ percent: 0, version: info.version })
@@ -102,7 +102,6 @@ export default function App(): JSX.Element {
               下载更新
             </Button>
             <Button
-              size="small"
               onClick={() => notif.destroy(key)}
             >
               稍后
@@ -156,7 +155,8 @@ export default function App(): JSX.Element {
             bottom: 16,
             right: 16,
             zIndex: 9999,
-            background: '#fff',
+            background: 'var(--app-surface, #fff)',
+            border: '1px solid var(--app-border, transparent)',
             borderRadius: 12,
             padding: '16px 20px',
             boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
@@ -177,6 +177,8 @@ export default function App(): JSX.Element {
           <Route path="/indicators" element={<Indicators />} />
           <Route path="/execution-logs" element={<ExecutionLogs />} />
           <Route path="/record-workshop" element={<RecordWorkshop />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/site-settings" element={<Navigate to="/settings?tab=site" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

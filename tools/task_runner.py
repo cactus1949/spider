@@ -198,7 +198,8 @@ def plan_task_target_dates(
     return [today + timedelta(days=offset) for offset in offsets]
 
 
-_CATCHUP_MAX_DAYS = 62
+_CATCHUP_MAX_DAYS = 366
+_CATCHUP_MAX_MONTHS = 60
 _CATCHUP_MAX_INDICATORS = 30
 
 
@@ -237,6 +238,7 @@ def plan_workflow_runs(
     backfill_days: int = 1,
     cover_days: int = 0,
     reference_date: date | None = None,
+    date_order: str = "asc",
 ) -> list[dict]:
     """决定每个指标跑哪些天或哪些月。
 
@@ -251,13 +253,14 @@ def plan_workflow_runs(
     和指标默认不同的导出记在 ``output_dates`` 里，键是输出 key。
     """
     reference = reference_date or date.today()
+    reverse = str(date_order or "asc").strip().lower() == "desc"
     windows = indicator_windows or {}
-    explicit = normalize_target_dates(explicit_dates or [])
-    months = normalize_target_months(explicit_months or [])
-    named_dates = normalize_indicator_dates(indicator_dates)
-    named_months = normalize_indicator_months(indicator_months)
+    explicit = normalize_target_dates(explicit_dates or [], reverse=reverse)
+    months = normalize_target_months(explicit_months or [], reverse=reverse)
+    named_dates = normalize_indicator_dates(indicator_dates, reverse=reverse)
+    named_months = normalize_indicator_months(indicator_months, reverse=reverse)
     own_windows = normalize_indicator_windows(output_windows)
-    own_dates = normalize_output_dates(output_dates)
+    own_dates = normalize_output_dates(output_dates, reverse=reverse)
     catchup = bool(named_dates or explicit or own_dates)
     configs = configs or {}
     planned: list[dict] = []
@@ -271,6 +274,8 @@ def plan_workflow_runs(
                 chosen = months
             elif name in windows:
                 chosen = expand_m_window(windows[name][0], windows[name][1], reference)
+                if reverse:
+                    chosen = list(reversed(chosen))
             else:
                 chosen = None
             if chosen:
@@ -282,18 +287,22 @@ def plan_workflow_runs(
                         "query_month": month_start.strftime("%Y-%m"),
                     })
             else:
-                anchor = explicit[-1] if explicit else reference
+                anchor = explicit[0] if (explicit and reverse) else (explicit[-1] if explicit else reference)
                 planned.append({"indicator": name, "mode": "month", "dates": [anchor]})
             continue
         if profile["kind"] == "week":
             if name in named_dates:
-                chosen = sorted({day - timedelta(days=day.weekday()) for day in named_dates[name]})
+                chosen = sorted({day - timedelta(days=day.weekday()) for day in named_dates[name]}, reverse=reverse)
             elif explicit:
-                chosen = sorted({day - timedelta(days=day.weekday()) for day in explicit})
+                chosen = sorted({day - timedelta(days=day.weekday()) for day in explicit}, reverse=reverse)
             elif name in windows:
                 chosen = expand_w_window(windows[name][0], windows[name][1], reference)
+                if reverse:
+                    chosen = list(reversed(chosen))
             else:
                 chosen = expand_w_window(profile["start"], profile["end"], reference)
+                if reverse:
+                    chosen = list(reversed(chosen))
             for monday in chosen:
                 planned.append({"indicator": name, "mode": "week", "dates": [monday]})
             continue
@@ -305,12 +314,16 @@ def plan_workflow_runs(
             dates = []
         elif name in windows:
             dates = expand_d_window(windows[name][0], windows[name][1], reference)
+            if reverse:
+                dates = list(reversed(dates))
         else:
             dates = plan_task_target_dates(
                 backfill_days=backfill_days,
                 cover_days=cover_days,
                 reference_date=reference,
             )
+            if reverse:
+                dates = list(reversed(dates))
         loop_cfg = apply_date_profile(cfg, "day") if isinstance(cfg, dict) else {}
         can_loop = profile["has_repeat"] or any(
             "." in spec.position for spec in workflow_outputs(loop_cfg, name)
@@ -323,9 +336,13 @@ def plan_workflow_runs(
                 chosen = own_dates.get(canonical, dates)
             elif canonical in own_windows:
                 chosen = expand_d_window(own_windows[canonical][0], own_windows[canonical][1], reference)
+                if reverse:
+                    chosen = list(reversed(chosen))
             elif key in step_windows:
                 # 任务里「跟随」= 跟随指标里给这个导出写的范围
                 chosen = expand_d_window(step_windows[key][0], step_windows[key][1], reference)
+                if reverse:
+                    chosen = list(reversed(chosen))
             else:
                 chosen = dates
             if chosen != dates:
@@ -340,6 +357,68 @@ def plan_workflow_runs(
         else:
             for current in dates:
                 planned.append({"indicator": name, "mode": "replay", "dates": [current]})
+    return planned
+
+
+def plan_tiered_workflow_runs(
+    indicators: list[str],
+    *,
+    configs: dict[str, dict | None] | None = None,
+    t0_dates: dict | None = None,
+    t0_months: dict | None = None,
+    t1_dates: dict | None = None,
+    t1_months: dict | None = None,
+    indicator_windows: dict[str, tuple[int, int]] | None = None,
+    output_windows: dict | None = None,
+    output_dates: dict | None = None,
+    backfill_days: int = 1,
+    cover_days: int = 0,
+    reference_date: date | None = None,
+    date_order: str = "desc",
+) -> list[dict]:
+    """两级波次排程：先排完所有指标的 T0 近期保鲜缺口，再按倒序排 T1 历史回填缺口。"""
+    t0_d = t0_dates or {}
+    t0_m = t0_months or {}
+    t1_d = t1_dates or {}
+    t1_m = t1_months or {}
+    planned: list[dict] = []
+
+    t0_inds = [ind for ind in indicators if ind in t0_d or ind in t0_m]
+    if t0_inds:
+        for item in plan_workflow_runs(
+            t0_inds,
+            configs=configs,
+            indicator_dates=t0_d or None,
+            indicator_months=t0_m or None,
+            indicator_windows=indicator_windows,
+            output_windows=output_windows,
+            output_dates=output_dates,
+            backfill_days=backfill_days,
+            cover_days=cover_days,
+            reference_date=reference_date,
+            date_order=date_order,
+        ):
+            item["tier"] = "T0"
+            planned.append(item)
+
+    t1_inds = [ind for ind in indicators if ind in t1_d or ind in t1_m]
+    if t1_inds:
+        for item in plan_workflow_runs(
+            t1_inds,
+            configs=configs,
+            indicator_dates=t1_d or None,
+            indicator_months=t1_m or None,
+            indicator_windows=indicator_windows,
+            output_windows=output_windows,
+            output_dates=output_dates,
+            backfill_days=backfill_days,
+            cover_days=cover_days,
+            reference_date=reference_date,
+            date_order=date_order,
+        ):
+            item["tier"] = "T1"
+            planned.append(item)
+
     return planned
 
 
@@ -391,8 +470,8 @@ def build_catchup_config(
                 raise ValueError(f"请为「{name}」选择日期或月份")
             if any(len(value) > _CATCHUP_MAX_DAYS for value in [own_dates, *output_days]):
                 raise ValueError(f"「{name}」一次最多补 {_CATCHUP_MAX_DAYS} 天")
-            if len(own_months) > 24:
-                raise ValueError(f"「{name}」一次最多补 24 个月")
+            if len(own_months) > _CATCHUP_MAX_MONTHS:
+                raise ValueError(f"「{name}」一次最多补 {_CATCHUP_MAX_MONTHS} 个月")
         if named_dates or named_outputs:
             config["indicator_dates"] = {
                 key: [item.isoformat() for item in value] for key, value in named_dates.items()
@@ -410,8 +489,8 @@ def build_catchup_config(
         raise ValueError("请选择日期或月份")
     if len(dates) > _CATCHUP_MAX_DAYS:
         raise ValueError(f"一次最多补 {_CATCHUP_MAX_DAYS} 天")
-    if len(months) > 24:
-        raise ValueError("一次最多补 24 个月")
+    if len(months) > _CATCHUP_MAX_MONTHS:
+        raise ValueError(f"一次最多补 {_CATCHUP_MAX_MONTHS} 个月")
     if dates:
         config["target_dates"] = [item.isoformat() for item in dates]
     if months:
@@ -731,7 +810,12 @@ class TaskRunner:
                  station_queue: list[dict] | None = None,
                  exec_id: str = "", slot_store=None,
                  workbench_client=None,
-                 wifi_interface_name: str = ""):
+                 wifi_interface_name: str = "",
+                 hardware_provider=None,
+                 route_refresher=None,
+                 on_ruishu_triggered=None,
+                 budget_guard=None,
+                 on_no_data=None):
         self.config = task_config
         self.name = task_config.get("name", "unnamed")
         self.login_name = task_config.get("login", "")
@@ -771,18 +855,61 @@ class TaskRunner:
         self._wifi_interface_name = (
             wifi_interface_name or str(task_config.get("_wifi_interface_name") or "")
         ).strip()
+        self._hardware_provider = hardware_provider
+        self._route_refresher = route_refresher
+        self._on_ruishu_triggered = on_ruishu_triggered
+        self._budget_guard = budget_guard
+        self._budget_stopped_reason = ""
+        self._on_no_data = on_no_data
+        self._auth401_max_relogin = _coerce_int(task_config.get("auth_401_max_relogin", 1), 1, 0, 3)
+        order_raw = str(task_config.get("date_order") or "asc").strip().lower()
+        self.date_order = "desc" if order_raw == "desc" else "asc"
+        _rev = self.date_order == "desc"
+        self._active_station_ssid = ""
         self._prewoken_ssids: set[str] = set()
         self._prewake_tasks: list[asyncio.Task] = []
         self.backfill_days = _coerce_int(task_config.get("backfill_days", 1), 1, 0, 365)
         self.cover_days = _coerce_int(task_config.get("cover_days", 0), 0, 0, 365)
         self.reference_date = _coerce_date(task_config.get("reference_date"))
-        self.target_dates = normalize_target_dates(task_config.get("target_dates") or [])
-        self.target_months = normalize_target_months(task_config.get("target_months") or [])
-        self.indicator_dates = normalize_indicator_dates(task_config.get("indicator_dates"))
-        self.indicator_months = normalize_indicator_months(task_config.get("indicator_months"))
+        self.target_dates = normalize_target_dates(task_config.get("target_dates") or [], reverse=_rev)
+        self.target_months = normalize_target_months(task_config.get("target_months") or [], reverse=_rev)
+        self.indicator_dates = normalize_indicator_dates(task_config.get("indicator_dates"), reverse=_rev)
+        self.indicator_months = normalize_indicator_months(task_config.get("indicator_months"), reverse=_rev)
+        self.t0_indicator_dates = normalize_indicator_dates(task_config.get("t0_indicator_dates"), reverse=_rev)
+        self.t1_indicator_dates = normalize_indicator_dates(task_config.get("t1_indicator_dates"), reverse=_rev)
+        self.t0_indicator_months = normalize_indicator_months(task_config.get("t0_indicator_months"), reverse=_rev)
+        self.t1_indicator_months = normalize_indicator_months(task_config.get("t1_indicator_months"), reverse=_rev)
+        raw_st_dates = task_config.get("station_indicator_dates")
+        self.station_indicator_dates = (
+            {
+                str(k): normalize_indicator_dates(v, reverse=_rev)
+                for k, v in raw_st_dates.items()
+                if isinstance(v, dict)
+            }
+            if isinstance(raw_st_dates, dict)
+            else {}
+        )
+        raw_st_months = task_config.get("station_indicator_months")
+        self.station_indicator_months = (
+            {
+                str(k): normalize_indicator_months(v, reverse=_rev)
+                for k, v in raw_st_months.items()
+                if isinstance(v, dict)
+            }
+            if isinstance(raw_st_months, dict)
+            else {}
+        )
+        def _norm_st_map(raw_map, fn):
+            if not isinstance(raw_map, dict):
+                return {}
+            return {str(k): fn(v, reverse=_rev) for k, v in raw_map.items() if isinstance(v, dict)}
+        self.station_t0_indicator_dates = _norm_st_map(task_config.get("station_t0_indicator_dates"), normalize_indicator_dates)
+        self.station_t1_indicator_dates = _norm_st_map(task_config.get("station_t1_indicator_dates"), normalize_indicator_dates)
+        self.station_t0_indicator_months = _norm_st_map(task_config.get("station_t0_indicator_months"), normalize_indicator_months)
+        self.station_t1_indicator_months = _norm_st_map(task_config.get("station_t1_indicator_months"), normalize_indicator_months)
         self.indicator_windows = normalize_indicator_windows(task_config.get("indicator_windows"))
         self.output_windows = normalize_indicator_windows(task_config.get("output_windows"))
-        self.output_dates = normalize_output_dates(task_config.get("output_dates"))
+        self.output_dates = normalize_output_dates(task_config.get("output_dates"), reverse=_rev)
         self.indicator_folders = self._normalize_indicator_folders(task_config.get("path_folders"))
         self.indicator_dirs = {
             str(name): str(path)
@@ -912,11 +1039,19 @@ class TaskRunner:
         return None
 
     async def run(self, on_event=None, wait_continue=None, *, session=None, hardware_lease=None):
-        from spider_gd.core.crawler.shared_browser import get_shared_browser, station_auth_scope
+        from spider_gd.core.crawler.shared_browser import (
+            get_shared_browser,
+            is_browser_error_page,
+            station_auth_scope,
+        )
         session = session or get_shared_browser()
+        exec_kwargs = {"hardware_lease": hardware_lease}
+        with contextlib.suppress(TypeError, ValueError):
+            if "allow_error_page" in inspect.signature(session.execution).parameters:
+                exec_kwargs["allow_error_page"] = bool(self._station_queue)
         async with session.execution(
             self.config.get("_control_name", self.name), on_event,
-            hardware_lease=hardware_lease,
+            **exec_kwargs,
         ) as emit, station_auth_scope(session):
             self._shared_session = session
             base_emit = emit
@@ -944,8 +1079,15 @@ class TaskRunner:
 
             self._on_event = emit
             self._wait_continue = session.wait_continue
-            self._browser, self._context = session._browser, session.page.context
-            self._shared_pages = [session.page]
+            try:
+                bound_page = session.page
+            except RuntimeError:
+                raw_pages = getattr(session, "_pages", None) or []
+                if not raw_pages:
+                    raise
+                bound_page = raw_pages[getattr(session, "_current_page_idx", 0)]
+            self._browser, self._context = session._browser, bound_page.context
+            self._shared_pages = [bound_page]
             self._current_page_idx = 0
             session._active_runner = self
             await self._prepare_browser()
@@ -955,25 +1097,77 @@ class TaskRunner:
                 copy_resume_slots(self._slot_store, self._resume_from, self._exec_id)
                 self._skip_slots.update(self._slot_store.succeeded_slots(self._exec_id))
             configs = {name: self._load_wf_cfg(name) for name in self.indicators}
-            runs = plan_workflow_runs(
-                list(self.indicators),
-                configs=configs,
-                explicit_dates=self.target_dates or None,
-                explicit_months=self.target_months or None,
-                indicator_dates=self.indicator_dates or None,
-                indicator_months=self.indicator_months or None,
-                indicator_windows=self.indicator_windows,
-                output_windows=self.output_windows,
-                output_dates=self.output_dates or None,
-                backfill_days=self.backfill_days,
-                cover_days=self.cover_days,
-                reference_date=self.reference_date,
-            )
+            if self.t0_indicator_dates or self.t1_indicator_dates or self.t0_indicator_months or self.t1_indicator_months:
+                runs = plan_tiered_workflow_runs(
+                    list(self.indicators),
+                    configs=configs,
+                    t0_dates=self.t0_indicator_dates or None,
+                    t0_months=self.t0_indicator_months or None,
+                    t1_dates=self.t1_indicator_dates or None,
+                    t1_months=self.t1_indicator_months or None,
+                    indicator_windows=self.indicator_windows,
+                    output_windows=self.output_windows,
+                    output_dates=self.output_dates or None,
+                    backfill_days=self.backfill_days,
+                    cover_days=self.cover_days,
+                    reference_date=self.reference_date,
+                    date_order=self.date_order,
+                )
+            else:
+                runs = plan_workflow_runs(
+                    list(self.indicators),
+                    configs=configs,
+                    explicit_dates=self.target_dates or None,
+                    explicit_months=self.target_months or None,
+                    indicator_dates=self.indicator_dates or None,
+                    indicator_months=self.indicator_months or None,
+                    indicator_windows=self.indicator_windows,
+                    output_windows=self.output_windows,
+                    output_dates=self.output_dates or None,
+                    backfill_days=self.backfill_days,
+                    cover_days=self.cover_days,
+                    reference_date=self.reference_date,
+                    date_order=self.date_order,
+                )
             total_steps = (1 if self.login_name else 0) + len(runs)
             step_idx = 0
 
             def _emit(event, **kwargs):
+                if event == "repeat_no_data" and callable(self._on_no_data):
+                    cur_st = getattr(self, "_current_station", None)
+                    scope_id = (
+                        str(cur_st.get("id") or cur_st.get("name") or "public")
+                        if isinstance(cur_st, dict) and str(self.config.get("builtin_role") or "") != "public"
+                        else "public"
+                    )
+                    with contextlib.suppress(Exception):
+                        self._on_no_data(
+                            scope_id,
+                            str(kwargs.get("indicator") or ""),
+                            str(kwargs.get("date") or ""),
+                            str(kwargs.get("message") or ""),
+                        )
                 emit({"event": event, **kwargs})
+
+            # 瑞数全局熔断检查：在操作员确认修复并手动解除前，严禁任何新任务继续触发风控！
+            if self._slot_store is not None:
+                from spider_gd.core.ruishu_guard import format_ruishu_block_message, get_ruishu_fuse
+
+                active_fuse = get_ruishu_fuse(self._slot_store)
+                if active_fuse:
+                    block_msg = format_ruishu_block_message(active_fuse)
+                    _emit(
+                        "ruishu_fuse_tripped",
+                        reason=active_fuse.get("reason") or "",
+                        message=block_msg,
+                        diag_path=active_fuse.get("diag_zip_path") or "",
+                        diag_filename=active_fuse.get("diag_filename") or "",
+                        station=active_fuse.get("station") or "",
+                        indicator=active_fuse.get("indicator") or "",
+                    )
+                    _emit("task_error", error=block_msg)
+                    self._task_error_emitted = True
+                    return
 
             if self._exec_id:
                 _emit("run_context", exec_id=self._exec_id)
@@ -989,8 +1183,15 @@ class TaskRunner:
                 })
             _emit("indicator_plan", items=plan_rows)
 
-            stations = self._station_queue or [None]
+            stations = list(self._station_queue) if self._station_queue else [None]
             multi = len(stations) > 1
+            if multi and self._station_mode != "any_one":
+                from spider_gd.core.ukey_plan import prioritize_active_station
+
+                status_fn = getattr(session, "status", None)
+                active_sess = status_fn().get("active_session") if callable(status_fn) else None
+                if active_sess:
+                    stations = prioritize_active_station(stations, active_sess)
             self._defer_terminal = multi
             self._rolled = {"success": 0, "failed": 0, "skipped": 0}
             base_skip_slots = set(self._skip_slots)
@@ -1027,6 +1228,20 @@ class TaskRunner:
                     self._summary = {"success": 0, "failed": 0, "skipped": 0}
                     pending_runs = runs
                     self._had_error = False
+                    if callable(self._budget_guard):
+                        _guard_msg = str(self._budget_guard() or "").strip()
+                        if _guard_msg:
+                            self._budget_stopped_reason = _guard_msg
+                            _emit("budget_stop", reason=_guard_msg, station=str(station.get("name") or "") if isinstance(station, dict) else "")
+                            if isinstance(station, dict):
+                                for rest_st in stations[station_index:]:
+                                    if isinstance(rest_st, dict):
+                                        self._station_results.append({
+                                            "name": str(rest_st.get("name") or ""),
+                                            "status": "skipped",
+                                            "reason": "安全点软刹车（留待下轮续传）",
+                                        })
+                            break
                     if not self._terminal_sent:
                         self._task_error_emitted = False
                     self._gateway_reset_used = False
@@ -1051,12 +1266,33 @@ class TaskRunner:
                         # 流水线预唤醒：连上第 N 台后，后台异步通知工作台预唤醒第 N+1 台，避免久等休眠
                         if self._station_mode != "any_one" and station_index + 1 < len(stations):
                             self._schedule_prewake_station(stations[station_index + 1], _emit)
-                    if multi:
+                        # WiFi 连上后，若当前页仍停留在断网产生的 chrome-error 页，先重新打开业务入口页
+                        cur_bound = self._shared_pages[self._current_page_idx] if self._shared_pages else None
+                        if cur_bound is not None and is_browser_error_page(self._url(cur_bound)):
+                            entry_url = str(self.config.get("start_page") or "https://pm.gd.csg.cn/portal/#/home")
+                            with contextlib.suppress(Exception):
+                                await cur_bound.goto(entry_url, wait_until="domcontentloaded", timeout=15000)
+
+                    station_matched: bool | None = None
+                    if isinstance(station, dict):
+                        status_fn = getattr(session, "status", None)
+                        cur_active = status_fn().get("active_session") if callable(status_fn) else None
+                        matcher = getattr(session, "active_session_matches", None)
+                        if cur_active and callable(matcher):
+                            station_matched = bool(matcher(
+                                station_name=str(station.get("name") or ""),
+                                ukey_serial=str(station.get("device_id") or station.get("ukey_serial") or ""),
+                                wifi_ssid=str(station.get("wifi_ssid") or ""),
+                            ))
+
+                    need_drop = (station_matched is False) or (multi and station_matched is not True)
+                    if need_drop:
                         await self._drop_station_session()
                         self._login_done = False
                         self._force_station_login = True
                     else:
                         self._force_station_login = False
+
                     if self.login_name:
                         step_idx += 1
                         await self._dismiss_workbench_popups()
@@ -1067,23 +1303,78 @@ class TaskRunner:
                             ) == "stop":
                                 break
                             continue
-                        if multi:
+                        if need_drop:
                             self._login_done = False
                         else:
                             from spider_gd.core.ukey_plan import should_reuse_login
 
                             auth = await session.check_auth()
-                            if should_reuse_login(station_count=1, auth_state=auth["state"]):
+                            if should_reuse_login(
+                                station_count=len(stations),
+                                auth_state=auth["state"],
+                                station_matched=station_matched,
+                            ):
                                 self._login_done = True
                             elif auth["state"] == "unauthenticated":
                                 self._login_done = False
                             else:
                                 self._login_done = await session.require_auth(allow_auto=False)
                         if not self._login_done:
-                            await self._run_login_shared(step_idx, total_steps, _emit)
+                            pin_station_key = (
+                                str(station.get("id") or station.get("name") or "")
+                                if isinstance(station, dict)
+                                else "default"
+                            )
+                            if self._slot_store is not None and self._cert_password:
+                                from spider_gd.core.pin_guard import check_pin_tripped
+
+                                tripped_msg = check_pin_tripped(
+                                    self._slot_store, pin_station_key, self._cert_password
+                                )
+                                if tripped_msg:
+                                    self._failed = True
+                                    self._failure_reason = tripped_msg
+                                    _emit("task_step", step=step_idx, total=total_steps, phase="login",
+                                          name=self.login_name, status="error", message=tripped_msg)
+                            if not self._failed:
+                                await self._run_login_shared(step_idx, total_steps, _emit)
+                                if self._failed and self._slot_store is not None and self._cert_password:
+                                    from spider_gd.core.pin_guard import is_pin_error_message, trip_pin_guard
+
+                                    if is_pin_error_message(self._failure_reason):
+                                        trip_pin_guard(
+                                            self._slot_store,
+                                            pin_station_key,
+                                            self._cert_password,
+                                            self._failure_reason,
+                                        )
+                                if self._failed:
+                                    from spider_gd.core.ruishu_guard import is_ruishu_400_message
+
+                                    if is_ruishu_400_message(self._failure_reason):
+                                        fuse_msg = await self._handle_ruishu_fuse(
+                                            _emit,
+                                            indicator=self.login_name or "登录",
+                                            reason=self._failure_reason,
+                                        )
+                                        self._record_failure(fuse_msg, stop=True)
                             if not self._failed:
                                 self._login_done = await session.require_auth(allow_auto=False)
+                                if self._login_done and isinstance(station, dict) and callable(
+                                    getattr(session, "record_active_session", None)
+                                ):
+                                    session.record_active_session(
+                                        station_name=str(station.get("name") or ""),
+                                        ukey_serial=str(station.get("device_id") or station.get("ukey_serial") or ""),
+                                        wifi_ssid=str(station.get("wifi_ssid") or ""),
+                                    )
                         else:
+                            if isinstance(station, dict) and callable(getattr(session, "record_active_session", None)):
+                                session.record_active_session(
+                                    station_name=str(station.get("name") or ""),
+                                    ukey_serial=str(station.get("device_id") or station.get("ukey_serial") or ""),
+                                    wifi_ssid=str(station.get("wifi_ssid") or ""),
+                                )
                             _emit("task_step", step=step_idx, total=total_steps, phase="login",
                                   name=self.login_name, status="done", message="复用当前业务登录态")
                         await self._dismiss_workbench_popups()
@@ -1111,8 +1402,83 @@ class TaskRunner:
                                 break
                             continue
                     self._summary = {"success": 0, "failed": 0, "skipped": 0}
-                    for index, item in enumerate(runs):
-                        pending_runs = runs[index:]
+                    station_runs = runs
+                    if isinstance(station, dict) and (
+                        self.station_indicator_dates
+                        or self.station_indicator_months
+                        or self.station_t0_indicator_dates
+                        or self.station_t1_indicator_dates
+                        or self.station_t0_indicator_months
+                        or self.station_t1_indicator_months
+                    ):
+                        st_id = str(station.get("id") or "").strip()
+                        st_name = str(station.get("name") or "").strip()
+                        st_t0_d = self.station_t0_indicator_dates.get(st_id) or self.station_t0_indicator_dates.get(st_name) or {}
+                        st_t1_d = self.station_t1_indicator_dates.get(st_id) or self.station_t1_indicator_dates.get(st_name) or {}
+                        st_t0_m = self.station_t0_indicator_months.get(st_id) or self.station_t0_indicator_months.get(st_name) or {}
+                        st_t1_m = self.station_t1_indicator_months.get(st_id) or self.station_t1_indicator_months.get(st_name) or {}
+                        if st_t0_d or st_t1_d or st_t0_m or st_t1_m:
+                            st_inds = [
+                                ind for ind in self.indicators
+                                if ind in st_t0_d or ind in st_t1_d or ind in st_t0_m or ind in st_t1_m
+                            ]
+                            station_runs = plan_tiered_workflow_runs(
+                                st_inds,
+                                configs=configs,
+                                t0_dates=st_t0_d or None,
+                                t0_months=st_t0_m or None,
+                                t1_dates=st_t1_d or None,
+                                t1_months=st_t1_m or None,
+                                indicator_windows=self.indicator_windows,
+                                output_windows=self.output_windows,
+                                output_dates=self.output_dates or None,
+                                backfill_days=self.backfill_days,
+                                cover_days=self.cover_days,
+                                reference_date=self.reference_date,
+                                date_order=self.date_order,
+                            )
+                        else:
+                            st_dates = (
+                                self.station_indicator_dates.get(st_id)
+                                or self.station_indicator_dates.get(st_name)
+                                or {}
+                            )
+                            st_months = (
+                                self.station_indicator_months.get(st_id)
+                                or self.station_indicator_months.get(st_name)
+                                or {}
+                            )
+                            if st_dates or st_months:
+                                st_inds = [
+                                    ind for ind in self.indicators
+                                    if ind in st_dates or ind in st_months
+                                ]
+                                station_runs = plan_workflow_runs(
+                                    st_inds,
+                                    configs=configs,
+                                    indicator_dates=st_dates or None,
+                                    indicator_months=st_months or None,
+                                    indicator_windows=self.indicator_windows,
+                                    output_windows=self.output_windows,
+                                    output_dates=self.output_dates or None,
+                                    backfill_days=self.backfill_days,
+                                    cover_days=self.cover_days,
+                                    reference_date=self.reference_date,
+                                    date_order=self.date_order,
+                                )
+                    for index, item in enumerate(station_runs):
+                        pending_runs = station_runs[index:]
+                        if callable(self._budget_guard):
+                            _ind_guard_msg = str(self._budget_guard() or "").strip()
+                            if _ind_guard_msg:
+                                self._budget_stopped_reason = _ind_guard_msg
+                                _emit("budget_stop", reason=_ind_guard_msg, indicator=item.get("indicator", ""))
+                                self._emit_skipped_download_plans(station_runs[index:], _emit)
+                                self._mark_plan_skipped(station_runs[index:], _emit, "安全点软刹车（留待下轮续传）")
+                                break
+                        if hasattr(session, "wait_if_pause_requested"):
+                            if not await session.wait_if_pause_requested():
+                                self._stopped = True
                         if self._stopped or session._cancel_requested or self._failed:
                             self._emit_skipped_download_plans(runs[index:], _emit)
                             self._mark_plan_skipped(runs[index:], _emit, "任务已停止")
@@ -1148,7 +1514,42 @@ class TaskRunner:
                                 total=len(runs),
                             )
                         step_idx += 1
+                        # 真实硬件多站/单站采集中途校验：若 Windows 悄悄切网或断网，立刻中止本站，防止串站数据污染
+                        if (
+                            self._active_station_ssid
+                            and not (self._hardware_provider is not None and getattr(self._hardware_provider, "is_virtual", False))
+                        ):
+                            try:
+                                from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
+                                from spider_gd.infrastructure.network.wifi_connector import WifiConnector
+
+                                _wc = WifiConnector()
+                                _iface = self._wifi_interface_name
+                                _cur_ssid = await run_hardware_blocking(
+                                    lambda: _wc.current_ssid(_iface) if _iface else _wc.current_ssid()
+                                )
+                                if _cur_ssid != self._active_station_ssid:
+                                    await asyncio.sleep(1.0)
+                                    _cur_ssid = await run_hardware_blocking(
+                                        lambda: _wc.current_ssid(_iface) if _iface else _wc.current_ssid()
+                                    )
+                                if _cur_ssid != self._active_station_ssid:
+                                    _drift_msg = (
+                                        f"采集中途 Wi-Fi 偏离目标场站（期望 {self._active_station_ssid}，"
+                                        f"当前 {_cur_ssid or '未连接'}），已中止本站防止串站污染"
+                                    )
+                                    _emit("station_wifi", name=self._active_station_name, ok=False, message=_drift_msg)
+                                    self._record_failure(_drift_msg, stop=False)
+                                    self._emit_skipped_download_plans(station_runs[index:], _emit)
+                                    self._mark_plan_skipped(station_runs[index:], _emit, _drift_msg)
+                                    break
+                            except Exception as _ssid_exc:
+                                logger.debug("中途 SSID 核验跳过（读取异常）: {}", _ssid_exc)
                         outcome = await self._run_with_retries(item, step_idx, total_steps, _emit, keys)
+                        if self._budget_stopped_reason:
+                            self._emit_skipped_download_plans(station_runs[index + 1:], _emit)
+                            self._mark_plan_skipped(station_runs[index + 1:], _emit, "安全点软刹车（留待下轮续传）")
+                            break
                         if outcome == "fatal":
                             if self._stopped or session._cancel_requested:
                                 self._emit_skipped_download_plans(runs[index + 1:], _emit)
@@ -1156,6 +1557,21 @@ class TaskRunner:
                             break
                     for key in self._rolled:
                         self._rolled[key] += self._summary[key]
+                    if self._budget_stopped_reason:
+                        if isinstance(station, dict):
+                            self._station_results.append({
+                                "name": str(station.get("name") or ""),
+                                "status": "ran",
+                                "reason": self._budget_stopped_reason,
+                            })
+                            for rest_st in stations[station_index + 1:]:
+                                if isinstance(rest_st, dict):
+                                    self._station_results.append({
+                                        "name": str(rest_st.get("name") or ""),
+                                        "status": "skipped",
+                                        "reason": "安全点软刹车（留待下轮续传）",
+                                    })
+                        break
                     # 公有数据模式（any_one）：任一可用场站全部成功即收工，剩余场站无需再跑
                     any_one_done = (
                         self._station_mode == "any_one"
@@ -1363,12 +1779,20 @@ class TaskRunner:
             _emit("station_report", stations=rows)
 
     async def _drop_station_session(self) -> None:
-        """清掉上一场站的登录cookie，不新开页面跳转。"""
+        """清掉上一场站的登录 Cookie 与源存储，并复位活跃场站记录，防止不同 U-Key 串台。"""
         session = self._shared_session
-        context = getattr(getattr(session, "page", None), "context", None)
-        if context is not None:
+        clear_origin = getattr(session, "clear_origin_session", None) if session is not None else None
+        if callable(clear_origin):
             with contextlib.suppress(Exception):
-                await context.clear_cookies()
+                await clear_origin()
+        else:
+            context = getattr(getattr(session, "page", None), "context", None)
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.clear_cookies()
+            clear_active = getattr(session, "clear_active_session", None) if session is not None else None
+            if callable(clear_active):
+                clear_active()
         self._login_done = False
 
     async def _use_station(self, station: dict, index: int, total: int) -> str:
@@ -1398,12 +1822,23 @@ class TaskRunner:
         self._current_station = dict(station)
         if self._shared_session is not None:
             self._shared_session._station_org_name = str(station.get("org_name") or "").strip()
-        if name and total > 1 and self._station_mode != "any_one":
+        should_scope_dir = (
+            bool(name)
+            and self._station_mode != "any_one"
+            and (
+                total > 1
+                or bool(self.config.get("_scope_station_dir"))
+                or bool(self.config.get("ukey_station_ids"))
+                or str(self.config.get("builtin_role") or "").strip().lower() == "private"
+            )
+        )
+        if should_scope_dir:
             from spider_gd.core.output_paths import sanitize_segment, station_scoped_path
 
-            target = validate_write_path(
-                Path(self._download_root) / sanitize_segment(name), "场站下载目录",
-            )
+            seg = sanitize_segment(name)
+            root_path = Path(self._download_root)
+            target_path = root_path if root_path.name == seg else root_path / seg
+            target = validate_write_path(target_path, "场站下载目录")
             target.mkdir(parents=True, exist_ok=True)
             self.download_dir = str(target)
             if not hasattr(self, "_output_dirs_base"):
@@ -1434,7 +1869,9 @@ class TaskRunner:
         return outcome
 
     def _schedule_prewake_station(self, next_station: dict | None, _emit) -> None:
-        """异步预唤醒下一场站随身 WiFi（跑第 N 台时提前叫醒第 N+1 台，不阻塞当前下载）。"""
+        """WiFi 优先：仅在本地扫不到下一站 SSID 时，才静默请求可选工作台预唤醒。"""
+        if self._hardware_provider is not None and getattr(self._hardware_provider, "is_virtual", False):
+            return
         client = self._workbench_client
         if client is None or not getattr(client, "enabled", True):
             return
@@ -1449,25 +1886,41 @@ class TaskRunner:
 
         async def _run_prewake() -> None:
             try:
+                # 若随身 WiFi 本身已经开机在线并能搜到，完全无需惊动工作台
+                from spider_gd.infrastructure.network.wifi_connector import WifiConnector
+
+                def _already_visible() -> bool:
+                    try:
+                        conn = WifiConnector()
+                        iface = self._wifi_interface_name
+                        cur = conn.current_ssid(iface) if iface else conn.current_ssid()
+                        if cur and cur.strip() == next_ssid:
+                            return True
+                        nets = conn.list_networks(iface) if iface else conn.list_networks()
+                        return next_ssid in {item.ssid.strip() for item in nets if item.ssid}
+                    except Exception:
+                        return False
+
+                if await asyncio.to_thread(_already_visible):
+                    logger.debug("下一站随身 WiFi {} 已在线可见，跳过工作台预唤醒", next_ssid)
+                    return
+
                 res = await asyncio.to_thread(
                     client.prewake_by_ssid,
                     next_ssid,
                     name=next_name,
                     wifi_password=next_pass,
                 )
-                _emit(
-                    "station_wifi",
-                    name=next_name or next_ssid,
-                    ok=bool(res.ok),
-                    message=f"预唤醒下一站 {next_name or next_ssid}：{res.message or res.status}",
-                )
+                if res.ok:
+                    _emit(
+                        "station_wifi",
+                        name=next_name or next_ssid,
+                        ok=True,
+                        message=f"工作台预唤醒下一站 {next_name or next_ssid}：{res.message or res.status}",
+                    )
             except Exception as exc:
-                _emit(
-                    "station_wifi",
-                    name=next_name or next_ssid,
-                    ok=False,
-                    message=f"预唤醒下一站失败（不影响当前站）：{exc}",
-                )
+                # 工作台仅为可选兜底外设，预唤醒不可达时静默降级，不打断当前站
+                logger.debug("下一站工作台预唤醒跳过 ({}): {}", next_ssid, exc)
 
         try:
             task = asyncio.create_task(_run_prewake())
@@ -1476,7 +1929,30 @@ class TaskRunner:
             return
 
     async def _connect_station_wifi(self, name: str, ssid: str, password: str) -> str:
-        """连已保存的热点。若扫不到且启用了移动工作台，则先按 SSID 动态唤醒再连。"""
+        """连已保存的热点。纯软件模式走虚拟 Provider（支持联动本地模拟工作台唤醒）；真实模式按需唤醒再连。"""
+        if self._hardware_provider is not None and getattr(self._hardware_provider, "is_virtual", False):
+            ok, msg = await asyncio.to_thread(
+                self._hardware_provider.connect_station_wifi,
+                station_name=name,
+                ssid=ssid,
+                password=password,
+                interface_name=self._wifi_interface_name,
+                workbench_client=self._workbench_client,
+            )
+            self._on_event({
+                "event": "station_wifi",
+                "name": name,
+                "ok": bool(ok),
+                "message": msg,
+            })
+            if ok:
+                logger.info("纯软件切网闭环成功：{} ({}) -> {}", name, ssid, msg)
+                return "ok"
+            self._station_results.append({
+                "name": name, "status": "skipped", "reason": msg,
+            })
+            return "skip"
+
         import time
 
         from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
@@ -1502,12 +1978,39 @@ class TaskRunner:
         def read_current_ssid() -> str:
             return connector.current_ssid(iface) if iface else connector.current_ssid()
 
+        async def _refresh_routes_for_ssid() -> tuple[bool, str]:
+            if self._route_refresher is None:
+                return True, ""
+            try:
+                r_ok, r_msg, _ = await run_hardware_blocking(self._route_refresher, ssid)
+                if r_msg and "未配置" not in r_msg:
+                    self._on_event({
+                        "event": "station_wifi",
+                        "name": name,
+                        "ok": bool(r_ok),
+                        "message": f"专网路由同步：{r_msg}",
+                    })
+                if not r_ok:
+                    return False, f"专网路由刷新失败：{r_msg or '路由未就绪'}"
+                return True, r_msg or ""
+            except Exception as exc:
+                logger.warning("切换场站 {} ({}) 后刷新双网卡路由失败: {}", name, ssid, exc)
+                return False, f"专网路由刷新异常：{exc}"
+
         while pauses < 3:
             try:
                 current = await run_hardware_blocking(read_current_ssid)
             except Exception:
                 current = ""
             if current and current == ssid:
+                r_ok, r_err = await _refresh_routes_for_ssid()
+                if not r_ok:
+                    self._station_results.append({
+                        "name": name, "status": "failed", "reason": r_err,
+                    })
+                    self._record_failure(r_err, stop=False)
+                    return "skip"
+                self._active_station_ssid = ssid
                 self._on_event({
                     "event": "station_wifi",
                     "name": name,
@@ -1581,6 +2084,14 @@ class TaskRunner:
                 self._stopped = True
                 return "stop"
             if result.ok:
+                r_ok, r_err = await _refresh_routes_for_ssid()
+                if not r_ok:
+                    self._station_results.append({
+                        "name": name, "status": "failed", "reason": r_err,
+                    })
+                    self._record_failure(r_err, stop=False)
+                    return "skip"
+                self._active_station_ssid = ssid
                 return "ok"
             if self._unattended or self._wait_continue is None:
                 self._station_results.append({
@@ -2491,6 +3002,7 @@ class TaskRunner:
         indicator = str(item.get("indicator") or "")
         attempt = 0
         force_reset = False
+        relogin_count = 0
         target_text = self._item_target_text(item)
         while True:
             if force_reset:
@@ -2540,27 +3052,61 @@ class TaskRunner:
                 return "ok"
             kind = classify_failure(reason)
             if kind is FailureKind.GATEWAY_400:
-                if self._gateway_reset_used:
-                    message = "同一任务再次出现 HTTP 400（瑞数拦截），已停止以免被封禁。请稍后再运行。"
-                    self._summary["failed"] += 1
-                    self._mark_slots(keys, "failed")
-                    self._record_failure(message, stop=True)
-                    _emit(
-                        "indicator_status", indicator=indicator, slot=keys[0] if keys else "",
-                        slots=keys, status="failed", retry=attempt, message=message,
-                    )
-                    _emit("task_step", step=step_idx, total=total, phase="indicator",
-                          name=indicator, status="error", message=message, target_date=target_text)
-                    _emit("task_error", error=message)
-                    self._task_error_emitted = True
-                    return "fatal"
-                self._gateway_reset_used = True
-                force_reset = True
+                # 瑞数反爬 HTTP 400 严格单次熔断：首次触发立即停机并自动打包诊断包，
+                # 绝不静默清 Cookie 或盲目重试，待排查修复后由操作员手动解除熔断！
+                message = await self._handle_ruishu_fuse(
+                    _emit, indicator=indicator, reason=reason,
+                )
+                self._summary["failed"] += 1
+                self._mark_slots(keys, "failed")
+                self._record_failure(message, stop=True)
+                _emit(
+                    "indicator_status", indicator=indicator, slot=keys[0] if keys else "",
+                    slots=keys, status="failed", retry=attempt, message=message,
+                )
+                _emit("task_step", step=step_idx, total=total, phase="indicator",
+                      name=indicator, status="error", message=message, target_date=target_text)
+                _emit("task_error", error=message)
+                self._task_error_emitted = True
+                return "fatal"
+            if kind is FailureKind.AUTH_EXPIRED and self.login_name and relogin_count < self._auth401_max_relogin:
+                relogin_count += 1
                 _emit(
                     "indicator_status", indicator=indicator, slot=keys[0] if keys else "",
                     slots=keys, status="running", retry=attempt,
-                    message="出现 HTTP 400，回到工作台后只再试一次",
+                    message=f"登录态失效（{reason}），自动重新登录后重试…",
                 )
+                await self._drop_station_session()
+                clear_inv = getattr(self._shared_session, "clear_session_invalidation", None)
+                if callable(clear_inv):
+                    clear_inv()
+                prev_force = self._force_station_login
+                self._force_station_login = True
+                try:
+                    await self._run_login_shared(step_idx, total, _emit)
+                finally:
+                    self._force_station_login = prev_force
+                if self._failed:
+                    from spider_gd.core.ruishu_guard import is_ruishu_400_message
+
+                    if is_ruishu_400_message(self._failure_reason):
+                        fuse_msg = await self._handle_ruishu_fuse(
+                            _emit, indicator=indicator, reason=self._failure_reason,
+                        )
+                        self._record_failure(fuse_msg, stop=True)
+                    self._summary["failed"] += 1
+                    self._mark_slots(keys, "failed")
+                    return "fatal"
+                cur_station = getattr(self, "_current_station", None)
+                if isinstance(cur_station, dict) and callable(
+                    getattr(self._shared_session, "record_active_session", None)
+                ):
+                    self._shared_session.record_active_session(
+                        station_name=str(cur_station.get("name") or ""),
+                        ukey_serial=str(cur_station.get("device_id") or cur_station.get("ukey_serial") or ""),
+                        wifi_ssid=str(cur_station.get("wifi_ssid") or ""),
+                    )
+                attempt += 1
                 continue
             if kind is FailureKind.FATAL:
                 self._summary["failed"] += 1
@@ -2590,6 +3136,58 @@ class TaskRunner:
                 slots=keys, status="failed", retry=attempt, message=reason,
             )
             return "failed"
+
+    async def _handle_ruishu_fuse(self, _emit, *, indicator: str = "", reason: str = "") -> str:
+        """首次触发瑞数反爬 HTTP 400 时立即全局熔断并自动打包脱敏诊断包。"""
+        from spider_gd.core.ruishu_guard import format_ruishu_block_message, trip_ruishu_guard
+
+        page_url = ""
+        if self._shared_pages:
+            page_url = self._url(self._shared_pages[0])
+        elif self._shared_session is not None:
+            with contextlib.suppress(Exception):
+                page_url = str(getattr(self._shared_session.page, "url", "") or "")
+
+        diag_path, diag_filename = "", ""
+        info = {
+            "task_name": self.name,
+            "station": self._active_station_name,
+            "indicator": indicator,
+            "url": page_url,
+            "reason": reason or "接口返回 HTTP 400（瑞数反爬拦截）",
+        }
+        if callable(self._on_ruishu_triggered):
+            try:
+                res = await asyncio.to_thread(self._on_ruishu_triggered, info)
+                if isinstance(res, tuple) and len(res) == 2:
+                    diag_path, diag_filename = str(res[0] or ""), str(res[1] or "")
+            except Exception as exc:
+                logger.warning("瑞数熔断自动诊断回调异常: {}", exc)
+
+        entry = trip_ruishu_guard(
+            self._slot_store,
+            task_name=self.name,
+            station=self._active_station_name,
+            indicator=indicator,
+            url=page_url,
+            reason=info["reason"],
+            diag_zip_path=diag_path,
+            diag_filename=diag_filename,
+        )
+        msg = format_ruishu_block_message(entry)
+        self._stopped = True
+        _emit(
+            "ruishu_fuse_tripped",
+            reason=info["reason"],
+            message=msg,
+            diag_path=diag_path,
+            diag_zip_path=diag_path,
+            diag_filename=diag_filename,
+            station=self._active_station_name,
+            indicator=indicator,
+            url=page_url,
+        )
+        return msg
 
     async def _reset_workbench(self, _emit) -> None:
         """关掉多余标签，必要时重新登录，再强制打开工作台。
@@ -2722,6 +3320,8 @@ class TaskRunner:
             output_dirs=prepared["output_dirs"],
             output_repeat_dates=prepared["output_repeat_dates"],
             custom_filenames=prepared["custom_filenames"],
+            date_order=self.date_order,
+            budget_guard=self._budget_guard,
         )
         # 注入共享浏览器状态
         runner.browser = self._browser
@@ -2729,12 +3329,15 @@ class TaskRunner:
         runner.chrome_proc = None
         runner.pages = self._shared_pages
         runner._current_page_idx = self._current_page_idx
+        runner._auto_relogin_on_expiry = bool(self.login_name)
 
         try:
             await self._execute_bound_workflow(runner)
             # 同步修改过的 pages
             self._shared_pages = runner.pages
             self._current_page_idx = runner._current_page_idx
+            if getattr(runner, "_budget_stopped_reason", ""):
+                self._budget_stopped_reason = runner._budget_stopped_reason
             if runner.failed:
                 reason = runner.failure_reason or f"{indicator_name} 工作流失败"
                 _emit("task_step", step=step_idx, total=total,

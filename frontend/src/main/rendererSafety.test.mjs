@@ -394,10 +394,10 @@ for (const failure of [false, true]) {
     f.props.open = false
     await f.render()
     if (failure) response.reject(new Error('obsolete closed failure'))
-    else response.resolve({ settings: { siteUrl: 'obsolete closed success' } })
+    else response.resolve({ settings: { downloadDir: '/obsolete/closed/success' } })
     const tree = await f.render()
     assert.equal(settingsAlert(tree), undefined, 'closed load must not publish an error')
-    assert.equal(f.form.getFieldValue('siteUrl'), undefined, 'closed load must not populate a draft')
+    assert.equal(f.form.getFieldValue('downloadDir'), undefined, 'closed load must not populate a draft')
     assert.equal(button(tree, '保存').props.disabled, true)
   })
 }
@@ -429,33 +429,112 @@ for (const readback of [false, true]) {
   })
 }
 
+async function siteSettingsFixture(fetchImpl) {
+  const f = desktopFixture({})
+  f.resolveBase('http://127.0.0.1:9911'); await flush()
+  f.messages = []
+  const listeners = new Map()
+  f.window.addEventListener = (type, fn) => {
+    const list = listeners.get(type) || []
+    list.push(fn)
+    listeners.set(type, list)
+  }
+  f.window.removeEventListener = (type, fn) => {
+    const list = listeners.get(type) || []
+    listeners.set(type, list.filter(item => item !== fn))
+  }
+  f.window.dispatchEvent = (event) => {
+    for (const fn of (listeners.get(event.type) || [])) fn(event)
+  }
+  f.globals.Event = Event
+  f.globals.Error = Error
+  f.globals.fetch = async (url, init) => {
+    f.requests.push({ url, method: init?.method || 'GET', body: init?.body })
+    return fetchImpl(url, init)
+  }
+  f.module = loadProduction('../renderer/src/services/api.ts', {}, f.globals)
+  const fields = {}
+  f.form = {
+    setFieldsValue(values) { Object.assign(fields, values) },
+    setFieldValue(name, value) { fields[name] = value },
+    getFieldValue(name) { return fields[name] },
+    getFieldsValue() { return { ...fields } },
+    validateFields: async () => ({ ...fields })
+  }
+  const Form = Object.assign(({ children }) => children, {
+    Item: ({ children }) => children,
+    useForm: () => [f.form],
+    useWatch: (name) => fields[name]
+  })
+  const appContext = { message: {
+    error: text => f.errors.push(text),
+    success: text => f.messages.push({ type: 'success', text }),
+    warning: text => f.messages.push({ type: 'warning', text })
+  } }
+  const App = Object.assign(() => null, { useApp: () => appContext })
+  const Drawer = ({ open, children, footer }) => (open ? [children, footer] : null)
+  const Tooltip = ({ children }) => children
+  const Popconfirm = ({ children }) => children
+  const ui = new Proxy(
+    { Form, App, Drawer, Tooltip, Popconfirm },
+    { get: (obj, key) => obj[key] || Object.assign(() => null, { Password: () => null, Compact: () => null }) }
+  )
+  f.render = renderFiles(f, '../renderer/src/pages/SiteSettings.tsx', {
+    antd: ui, './SiteSettings.css': {}
+  }, {})
+  return f
+}
+
+function stationRowName(tree) {
+  const el = elements(tree).find(e => e.props.className === 'site-station-name')
+  assert.ok(el, 'station row name is rendered')
+  return String(el.props.children)
+}
+
+function editStationButton(tree) {
+  const btn = elements(tree).find(e => e.props['aria-label'] === '编辑场站')
+  assert.ok(btn, 'edit station icon button is rendered')
+  return btn
+}
+
+function drawerButton(tree, text) {
+  const drawer = elements(tree).find(e => e.props.open && e.props.footer)
+  assert.ok(drawer, 'station drawer is open')
+  return button(drawer.props.footer, text)
+}
+
 test('dirty station A is replaced by imported B and Save retains B through the real API', async () => {
   let stored = { siteUrl: 'before', stationProfiles: stationA }
-  const f = await settingsModalFixture(async (url, init) => {
+  const f = await siteSettingsFixture(async (url, init) => {
     if (url.endsWith('/api/data/import')) {
       stored = { ...JSON.parse(init.body).settings }
       return jsonResponse({ status: 'ok', imported: ['settings'], errors: [], warnings: [] })
     }
     if (!url.endsWith('/api/settings')) return jsonResponse({})
     if (init?.method === 'PUT') {
-      // /api/settings replaces the incoming station list; absent IDs are deleted,
-      // not unioned with imported stations. These synthetic rows have no secrets.
       stored = { ...stored, ...JSON.parse(init.body).settings }
       return jsonResponse({ status: 'ok', settings: { ...stored } })
     }
     return jsonResponse({ settings: { ...stored } })
-  }, { settings: { siteUrl: 'imported', stationProfiles: stationB } })
-  let tree = await f.section(await f.render(), 'section-site')
+  })
+  let tree = await f.render()
+  editStationButton(tree).props.onClick()
+  tree = await f.render()
   stationName(tree).props.onChange({ target: { value: 'Dirty Station A' } })
   tree = await f.render()
-  tree = await f.importData(tree)
-  tree = await f.section(tree, 'section-site')
+  drawerButton(tree, '确定').props.onClick()
+  tree = await f.render()
+  assert.equal(stationRowName(tree), 'Dirty Station A')
+  await f.module.api.importAllData({ settings: { siteUrl: 'imported', stationProfiles: stationB } })
+  f.window.dispatchEvent(new Event('settings-imported'))
+  await flush()
+  tree = await f.render()
   f.form.setFieldValue('siteUrl', 'saved-after-import')
   await button(tree, '保存').props.onClick()
   tree = await f.render()
   const persisted = await f.module.api.getSettings()
   assert.deepEqual(JSON.parse(persisted.settings.stationProfiles).map(row => row.id), ['b'], 'Save must not delete imported B by resubmitting dirty A')
-  assert.equal(stationName(tree).props.value, 'Station B')
+  assert.equal(stationRowName(tree), 'Station B')
   assert.equal(persisted.settings.siteUrl, 'saved-after-import')
   assert.deepEqual(f.errors, [])
   assert.ok(f.messages.some(m => m.type === 'success' && m.text === '设置已保存'))
@@ -463,7 +542,7 @@ test('dirty station A is replaced by imported B and Save retains B through the r
 
 test('failed import readback and ordinary retry preserve dirty station drafts', async () => {
   let imported = false, fail = true
-  const f = await settingsModalFixture(async (url) => {
+  const f = await siteSettingsFixture(async (url) => {
     if (url.endsWith('/api/data/import')) {
       imported = true
       return jsonResponse({ status: 'ok', imported: ['settings'], errors: [], warnings: [] })
@@ -472,16 +551,25 @@ test('failed import readback and ordinary retry preserve dirty station drafts', 
     if (imported && fail) throw new Error('readback failed')
     return jsonResponse({ settings: { siteUrl: 'before', stationProfiles: imported ? stationB : stationA } })
   })
-  let tree = await f.section(await f.render(), 'section-site')
+  let tree = await f.render()
+  editStationButton(tree).props.onClick()
+  tree = await f.render()
   stationName(tree).props.onChange({ target: { value: 'Dirty Station A' } })
-  tree = await f.importData(await f.render())
-  tree = await f.section(tree, 'section-site')
-  assert.equal(stationName(tree).props.value, 'Dirty Station A')
+  tree = await f.render()
+  drawerButton(tree, '确定').props.onClick()
+  tree = await f.render()
+  assert.equal(stationRowName(tree), 'Dirty Station A')
+  await f.module.api.importAllData({})
+  f.window.dispatchEvent(new Event('settings-imported'))
+  await flush()
+  tree = await f.render()
+  assert.equal(stationRowName(tree), 'Dirty Station A')
   assert.equal(button(tree, '保存').props.disabled, true)
   fail = false
   settingsAlert(tree).props.action.props.onClick()
+  await flush()
   tree = await f.render()
-  assert.equal(stationName(tree).props.value, 'Dirty Station A')
+  assert.equal(stationRowName(tree), 'Dirty Station A')
   assert.equal(button(tree, '保存').props.disabled, false)
 })
 
@@ -550,7 +638,8 @@ test('Settings import warns instead of reporting completion when settings readba
   assert.ok(button, 'actual import button is rendered')
   button.props.onClick(); await change
   tree = await render()
-  assert.deepEqual(events, ['settings-updated'])
+  assert.ok(events.includes('settings-updated'))
+  assert.ok(events.includes('settings-imported'))
   assert.equal(f.module.settingsStore.ready(), false)
   assert.ok(elements(tree).some(e => e.props.description === 'readback unavailable'))
   assert.ok(!f.messages.some(m => m.type === 'success'))

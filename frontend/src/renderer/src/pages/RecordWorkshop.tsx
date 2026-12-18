@@ -167,14 +167,13 @@ export default function RecordWorkshop(): JSX.Element {
           <Tooltip title={r.status === 'submitted' ? '重新提交' : '提交'}>
             <Button
               type="link"
-              size="small"
               icon={<CloudUploadOutlined />}
               loading={submittingId === r.export_id}
               onClick={() => handleSubmit(r)}
             />
           </Tooltip>
           <Tooltip title="在系统中打开">
-            <Button type="link" size="small" icon={<FolderOpenOutlined />}
+            <Button type="link" icon={<FolderOpenOutlined />}
               onClick={() => window.api.revealFile(r.path)} />
           </Tooltip>
           <Popconfirm
@@ -188,7 +187,6 @@ export default function RecordWorkshop(): JSX.Element {
             <Tooltip title="删除">
               <Button
                 type="link"
-                size="small"
                 danger
                 icon={<DeleteOutlined />}
                 loading={deletingId === r.export_id}
@@ -207,7 +205,6 @@ export default function RecordWorkshop(): JSX.Element {
         <Tooltip title="使用说明">
           <Button
             type="text"
-            size="small"
             icon={<QuestionCircleOutlined style={{ color: '#8c8c8c' }} />}
             onClick={() => setHelpOpen(true)}
           />
@@ -256,7 +253,6 @@ export default function RecordWorkshop(): JSX.Element {
             <Space direction="vertical" style={{ width: '100%' }}>
               <Button
                 type="primary"
-                size="large"
                 block
                 icon={<ToolOutlined />}
                 loading={building}
@@ -278,7 +274,7 @@ export default function RecordWorkshop(): JSX.Element {
           style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}
           styles={{ body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 0 } }}
           extra={
-            <Button size="small" icon={<ReloadOutlined />} onClick={loadRecords} loading={loading}>
+            <Button icon={<ReloadOutlined />} onClick={loadRecords} loading={loading}>
               刷新
             </Button>
           }
@@ -288,7 +284,6 @@ export default function RecordWorkshop(): JSX.Element {
             dataSource={records}
             rowKey="export_id"
             loading={loading}
-            size="small"
             pagination={false}
             locale={{ emptyText: '暂无导出记录' }}
           />

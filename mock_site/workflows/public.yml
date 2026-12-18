@@ -1,0 +1,21 @@
+name: 演练公有数据
+scope: public
+date_kind: day
+date_window:
+  start: -1
+  end: -1
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/public
+  - action: wait
+    selector: "#market-date"
+  - action: fill
+    selector: "#market-date"
+    value: "{date}"
+  - action: click
+    selector: "#market-query"
+  - action: wait
+    selector: "#market-export:not([disabled])"
+  - action: export
+    selector: "#market-export"
+    save_as: "演练公有数据_{date}.xlsx"

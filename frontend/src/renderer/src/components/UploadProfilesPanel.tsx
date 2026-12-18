@@ -1,12 +1,14 @@
 import { forwardRef, useEffect, useImperativeHandle, useState, type ReactNode } from 'react'
-import { Button, Card, Checkbox, Empty, Form, Input, Modal, Select, Space, Tooltip, App as AntApp } from 'antd'
+import { Button, Card, Checkbox, Empty, Form, Input, Modal, Popconfirm, Select, Space, Tooltip, App as AntApp } from 'antd'
 import {
   ApiOutlined,
   DeleteOutlined,
   EditOutlined,
+  FileTextOutlined,
+  InfoCircleOutlined,
   LinkOutlined,
   PlusOutlined,
-  WifiOutlined
+  SaveOutlined
 } from '@ant-design/icons'
 import { api, type UploadHeader, type UploadParam, type UploadProfile } from '../services/api'
 
@@ -36,6 +38,7 @@ function emptyDraft(): Draft {
     id: newId('up'),
     name: '',
     url: '',
+    remark: '',
     fileFieldName: 'file',
     headers: [],
     params: [],
@@ -73,6 +76,7 @@ function normalize(raw: UploadProfile): Draft {
   return {
     ...emptyDraft(),
     ...raw,
+    remark: typeof raw.remark === 'string' ? raw.remark : '',
     wifiPassword: '',
     fileFieldName: (raw.fileFieldName || 'file').trim() || 'file',
     headers: Array.isArray(raw.headers) ? raw.headers.map((item) => normalizeHeader(item)) : [],
@@ -85,7 +89,12 @@ function compact(row: Draft): Draft {
     ...row,
     name: row.name.trim(),
     url: row.url.trim(),
+    remark: (row.remark || '').trim(),
     fileFieldName: row.fileFieldName.trim(),
+    wifiSsid: '',
+    wifiPassword: '',
+    wifiPasswordSaved: false,
+    wifiInterface: '',
     headers: row.headers
       .map((item) => ({ ...item, name: item.name.trim() }))
       .filter((item) => item.name || item.value.trim()),
@@ -135,12 +144,6 @@ function requestSummary(row: Draft): string {
   return `字段 ${field} · 请求头 ${headerCount} · 参数 ${paramCount}`
 }
 
-function wifiSummary(row: Draft): string {
-  const ssid = row.wifiSsid.trim()
-  if (!ssid) return '不切换网络'
-  return row.wifiPasswordSaved || row.wifiPassword.trim() ? `${ssid} · 已填密码` : ssid
-}
-
 function InfoLine({
   icon,
   label,
@@ -159,7 +162,7 @@ function InfoLine({
       <span
         title={title}
         style={{
-          color: '#1A1D21',
+          color: 'var(--app-text, #1A1D21)',
           minWidth: 0,
           flex: 1,
           overflow: 'hidden',
@@ -173,10 +176,15 @@ function InfoLine({
   )
 }
 
-function SectionLabel({ children }: { children: string }): JSX.Element {
+function SectionLabel({ children, tip }: { children: string; tip?: string }): JSX.Element {
   return (
-    <div style={{ margin: '2px 0 12px', fontSize: 13, fontWeight: 600, color: '#5A6068' }}>
-      {children}
+    <div style={{ margin: '2px 0 10px', fontSize: 13, fontWeight: 600, color: 'var(--app-text, #3f4650)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+      <span>{children}</span>
+      {tip && (
+        <Tooltip title={tip}>
+          <InfoCircleOutlined style={{ color: '#8c95a2', fontSize: 12, cursor: 'help' }} />
+        </Tooltip>
+      )}
     </div>
   )
 }
@@ -196,7 +204,6 @@ function SecretValueInput({
   if (secret) {
     return (
       <Input.Password
-        size="small"
         value={value}
         placeholder={placeholder}
         visibilityToggle={false}
@@ -207,7 +214,6 @@ function SecretValueInput({
   }
   return (
     <Input
-      size="small"
       value={value}
       placeholder={placeholder}
       onChange={(event) => onChange(event.target.value)}
@@ -234,15 +240,16 @@ function ColumnLabels({ columns, labels }: { columns: string; labels: string[] }
   )
 }
 
-const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(function UploadProfilesPanel(
-  { open },
+const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pageMode?: boolean }>(function UploadProfilesPanel(
+  { open, pageMode = false },
   ref
 ) {
   const { message, modal } = AntApp.useApp()
   const [rows, setRows] = useState<Draft[]>([])
   const [editor, setEditor] = useState<Draft | null>(null)
   const [testingUploadId, setTestingUploadId] = useState('')
-  const [testingWifiId, setTestingWifiId] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [dirty, setDirty] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState(false)
 
@@ -269,20 +276,35 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
     return () => { cancelled = true }
   }, [open, message])
 
-  useImperativeHandle(ref, () => ({
-    async save() {
-      if (!loaded) return
-      const nextRows = rows.map(compact)
-      for (const row of nextRows) {
-        const error = validateDraft(row)
-        if (error) throw new Error(error)
-      }
-      const res = await api.saveUploadProfiles(nextRows)
-      const next = (res.profiles || []).map(normalize)
-      setRows(next)
-      setEditor((current) => current && next.some((row) => row.id === current.id) ? current : null)
+  const persistRows = async (): Promise<void> => {
+    if (!loaded) return
+    const nextRows = rows.map(compact)
+    for (const row of nextRows) {
+      const error = validateDraft(row)
+      if (error) throw new Error(error)
     }
+    const res = await api.saveUploadProfiles(nextRows)
+    const next = (res.profiles || []).map(normalize)
+    setRows(next)
+    setDirty(false)
+    setEditor((current) => current && next.some((row) => row.id === current.id) ? current : null)
+  }
+
+  useImperativeHandle(ref, () => ({
+    save: persistRows
   }), [loaded, rows])
+
+  const saveInPage = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      await persistRows()
+      message.success('上传配置已保存')
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const isNew = editor ? !rows.some((row) => row.id === editor.id) : false
 
@@ -317,19 +339,21 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
     setRows((prev) => prev.some((row) => row.id === next.id)
       ? prev.map((row) => row.id === next.id ? next : row)
       : [...prev, next])
+    setDirty(true)
     setEditor(null)
   }
 
   const confirmDelete = (row: Draft): void => {
     modal.confirm({
       title: `删除上传配置「${row.name.trim() || '未命名配置'}」？`,
-      content: '删除后要点右下角「保存」才会生效。',
+      content: pageMode ? '删除后需点击右上角「保存」才会生效。' : '删除后要点右下角「保存」才会生效。',
       okText: '删除',
       cancelText: '取消',
       okButtonProps: { danger: true },
       zIndex: 2000,
       onOk: () => {
         setRows((prev) => prev.filter((item) => item.id !== row.id))
+        setDirty(true)
         setEditor((current) => current?.id === row.id ? null : current)
       }
     })
@@ -354,23 +378,6 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
     }
   }
 
-  const testWifi = async (profile: Draft): Promise<void> => {
-    if (!profile.wifiSsid.trim()) {
-      message.warning('请先填写 WiFi 名')
-      return
-    }
-    setTestingWifiId(profile.id)
-    try {
-      const res = await api.testUploadWifi({ profile: compact(profile) })
-      if (res.ok) message.success(res.message || 'WiFi 测试完成')
-      else message.error(res.message || 'WiFi 测试失败')
-    } catch (error: unknown) {
-      message.error('WiFi 测试失败: ' + (error instanceof Error ? error.message : String(error)))
-    } finally {
-      setTestingWifiId('')
-    }
-  }
-
   const updateHeader = (id: string, partial: Partial<UploadHeader>): void => {
     setEditor((prev) => prev ? {
       ...prev,
@@ -386,36 +393,69 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
   }
 
   return (
-    <div>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          gap: 16,
-          marginBottom: 16
-        }}
-      >
-        <div style={{ minWidth: 0 }}>
-          <h3 id="section-upload" style={{ fontSize: 18, fontWeight: 600, margin: '0 0 8px' }}>
-            数据上传
-          </h3>
-          <div style={{ color: '#8b98a8', fontSize: 13, lineHeight: 1.7 }}>
-            接口使用 multipart/form-data。文件字段名可配置，默认 file，文件夹会先打成 zip。
-            自定义请求头和参数按原文发送。标成敏感的值和 WiFi 密码会加密保存，留空表示保持原值。
-            点编辑图标修改，改完后点右下角「保存」。
+    <div className={pageMode ? 'settings-pane' : undefined} style={pageMode ? undefined : { display: 'flex', flexDirection: 'column', gap: 0 }}>
+      {pageMode ? (
+        <div className="apple-pane-header">
+          <div className="apple-pane-header-row">
+            <div className="apple-pane-title-line">
+              <h2 className="apple-pane-title">数据上传</h2>
+              <Tooltip title="使用 multipart/form-data 上传（默认文件字段 file，文件夹自动打包为 zip）；网络沿用外网链路">
+                <InfoCircleOutlined className="apple-tip-icon" />
+              </Tooltip>
+              {loaded && rows.length > 0 && (
+                <span className="apple-status-pill">{rows.length} 个目标</span>
+              )}
+              {dirty && <span className="site-pill dirty">未保存</span>}
+            </div>
+            <Space size={8}>
+              <Button
+                icon={<PlusOutlined />}
+                disabled={!loaded}
+                onClick={openCreate}
+              >
+                新增配置
+              </Button>
+              <Button
+                type="primary"
+                icon={<SaveOutlined />}
+                disabled={!loaded}
+                loading={saving}
+                onClick={() => { void saveInPage() }}
+              >
+                保存
+              </Button>
+            </Space>
           </div>
         </div>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          disabled={!loaded}
-          onClick={openCreate}
-          style={{ flexShrink: 0 }}
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: 16,
+            marginBottom: 16
+          }}
         >
-          新增配置
-        </Button>
-      </div>
+          <div style={{ minWidth: 0 }}>
+            <h3 id="section-upload" style={{ fontSize: 18, fontWeight: 600, margin: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span>数据上传</span>
+              <Tooltip title="使用 multipart/form-data 上传（默认文件字段 file，文件夹自动打包为 zip）。网络自动沿用「网站与网络 → 双网卡分流」配置的外网（网线或办公 WiFi），修改后点右下角保存生效。">
+                <InfoCircleOutlined style={{ color: '#8c95a2', fontSize: 14, cursor: 'help' }} />
+              </Tooltip>
+            </h3>
+          </div>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            disabled={!loaded}
+            onClick={openCreate}
+            style={{ flexShrink: 0 }}
+          >
+            新增配置
+          </Button>
+        </div>
+      )}
 
       {!loaded && !loadError && (
         <div style={{ color: '#8A8F95', padding: '12px 0' }}>正在读取上传配置…</div>
@@ -442,6 +482,7 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
           {rows.map((row) => {
             const named = row.name.trim() || '未命名配置'
             const url = row.url.trim()
+            const remark = (row.remark || '').trim()
             const summary = requestSummary(row)
             return (
               <Card
@@ -461,7 +502,6 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                   <Tooltip title="编辑">
                     <Button
                       type="text"
-                      size="small"
                       icon={<EditOutlined />}
                       onClick={() => openEdit(row)}
                     />
@@ -469,7 +509,6 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                   <Tooltip title="删除">
                     <Button
                       type="text"
-                      size="small"
                       danger
                       icon={<DeleteOutlined />}
                       onClick={() => confirmDelete(row)}
@@ -483,7 +522,7 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                     fontWeight: 600,
                     marginBottom: 12,
                     paddingRight: 64,
-                    color: '#1A1D21',
+                    color: 'var(--app-text, #1A1D21)',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap'
@@ -493,7 +532,7 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                   {named}
                 </div>
 
-                <div style={{ fontSize: 13, color: '#5A6068', lineHeight: 1.9 }}>
+                <div style={{ fontSize: 13, color: 'var(--app-text-secondary, #5A6068)', lineHeight: 1.9 }}>
                   <InfoLine
                     icon={<LinkOutlined />}
                     label="接口"
@@ -501,7 +540,12 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                     value={url || <span style={{ color: '#8A8F95' }}>未填写</span>}
                   />
                   <InfoLine icon={<ApiOutlined />} label="请求" title={summary} value={summary} />
-                  <InfoLine icon={<WifiOutlined />} label="WiFi" title={wifiSummary(row)} value={wifiSummary(row)} />
+                  <InfoLine
+                    icon={<FileTextOutlined />}
+                    label="备注"
+                    title={remark || undefined}
+                    value={remark || <span style={{ color: '#8A8F95' }}>—</span>}
+                  />
                 </div>
 
                 <div
@@ -510,24 +554,15 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
                     gap: 8,
                     marginTop: 14,
                     paddingTop: 12,
-                    borderTop: '1px solid #F0F1F2'
+                    borderTop: '1px solid var(--app-border-subtle, #F0F1F2)'
                   }}
                 >
                   <Button
-                    size="small"
                     block
                     loading={testingUploadId === row.id}
                     onClick={() => { void testUpload(row) }}
                   >
                     测试上传
-                  </Button>
-                  <Button
-                    size="small"
-                    block
-                    loading={testingWifiId === row.id}
-                    onClick={() => { void testWifi(row) }}
-                  >
-                    测试 WiFi
                   </Button>
                 </div>
               </Card>
@@ -554,12 +589,6 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
               >
                 测试上传
               </Button>
-              <Button
-                loading={editor !== null && testingWifiId === editor.id}
-                onClick={() => { if (editor) void testWifi(editor) }}
-              >
-                测试切换 WiFi
-              </Button>
             </Space>
             <Space>
               <Button onClick={closeEditor}>取消</Button>
@@ -569,179 +598,187 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean }>(
         }
       >
         {editor && (
-          <div className="task-editor">
-            <SectionLabel>接口</SectionLabel>
-            <Form.Item label="名称" required>
-              <Input
-                autoFocus
-                value={editor.name}
-                placeholder="例如：生产环境"
-                maxLength={64}
-                onChange={(event) => patchEditor({ name: event.target.value })}
-              />
-            </Form.Item>
-            <Form.Item label="上传接口 URL" required>
-              <Input
-                value={editor.url}
-                placeholder="https://example.com/upload"
-                onChange={(event) => patchEditor({ url: event.target.value })}
-              />
-            </Form.Item>
-            <Form.Item label="文件字段名" extra="multipart 里每个文件都用这个字段名，默认 file">
-              <Input
-                value={editor.fileFieldName}
-                placeholder="file"
-                onChange={(event) => patchEditor({ fileFieldName: event.target.value })}
-              />
-            </Form.Item>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
-              <SectionLabel>自定义请求头</SectionLabel>
-              <Button
-                type="link"
-                size="small"
-                icon={<PlusOutlined />}
-                onClick={() => patchEditor({ headers: [...editor.headers, emptyHeader()] })}
-                style={{ marginBottom: 12 }}
-              >
-                添加
-              </Button>
-            </div>
-            <div style={{ margin: '-4px 0 12px', color: '#8A8F95', fontSize: 12, lineHeight: 1.6 }}>
-              名称不能重复。勾选敏感后加密保存，留空表示不修改；取消勾选并留空会清空该值。值按原文发送。
-            </div>
-            {editor.headers.length === 0 ? (
-              <div className="task-window-empty" style={{ marginBottom: 16 }}>还没有请求头</div>
-            ) : (
-              <div style={{ marginBottom: 8 }}>
-                <ColumnLabels columns={HEADER_COLUMNS} labels={['名称', '值', '敏感', '']} />
-                {editor.headers.map((item) => (
-                  <div
-                    key={item.id}
-                    style={{ display: 'grid', gridTemplateColumns: HEADER_COLUMNS, gap: 8, alignItems: 'center', marginBottom: 8 }}
-                  >
-                    <Input
-                      size="small"
-                      value={item.name}
-                      placeholder="Authorization"
-                      spellCheck={false}
-                      onChange={(event) => updateHeader(item.id, { name: event.target.value })}
-                    />
-                    <SecretValueInput
-                      secret={item.secret}
-                      saved={item.saved}
-                      value={item.value}
-                      onChange={(value) => updateHeader(item.id, { value })}
-                    />
-                    <span style={{ display: 'flex', justifyContent: 'center' }}>
-                      <Checkbox
-                        checked={item.secret}
-                        onChange={(event) => updateHeader(item.id, { secret: event.target.checked })}
-                      />
+          <Form layout="vertical" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ background: 'var(--app-surface-subtle, #f8fafc)', border: '1px solid var(--app-border-subtle, #eceee9)', borderRadius: 10, padding: '14px 16px 4px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 0.8fr', gap: 12 }}>
+                <Form.Item label="名称" required style={{ marginBottom: 12 }}>
+                  <Input
+                    autoFocus
+                    value={editor.name}
+                    placeholder="例如：生产环境"
+                    maxLength={64}
+                    onChange={(event) => patchEditor({ name: event.target.value })}
+                  />
+                </Form.Item>
+                <Form.Item
+                  label={
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span>文件字段名</span>
+                      <Tooltip title="multipart/form-data 里的文件表单字段名，默认 file">
+                        <InfoCircleOutlined style={{ color: '#8c95a2', fontSize: 12, cursor: 'help' }} />
+                      </Tooltip>
                     </span>
-                    <Tooltip title="删除">
-                      <Button
-                        type="text"
-                        size="small"
-                        danger
-                        icon={<DeleteOutlined />}
-                        onClick={() => patchEditor({ headers: editor.headers.filter((row) => row.id !== item.id) })}
-                      />
-                    </Tooltip>
-                  </div>
-                ))}
+                  }
+                  style={{ marginBottom: 12 }}
+                >
+                  <Input
+                    value={editor.fileFieldName}
+                    placeholder="file"
+                    onChange={(event) => patchEditor({ fileFieldName: event.target.value })}
+                  />
+                </Form.Item>
               </div>
-            )}
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
-              <SectionLabel>自定义参数</SectionLabel>
-              <Button
-                type="link"
-                size="small"
-                icon={<PlusOutlined />}
-                onClick={() => patchEditor({ params: [...editor.params, emptyParam()] })}
-                style={{ marginBottom: 12 }}
-              >
-                添加
-              </Button>
-            </div>
-            <div style={{ margin: '-4px 0 12px', color: '#8A8F95', fontSize: 12, lineHeight: 1.6 }}>
-              同一位置的名称不能重复。查询参数会合并进 URL，同名时以这里的值为准；表单参数作为普通字段，不能和文件字段名相同。
-            </div>
-            {editor.params.length === 0 ? (
-              <div className="task-window-empty" style={{ marginBottom: 16 }}>还没有参数</div>
-            ) : (
-              <div style={{ marginBottom: 8 }}>
-                <ColumnLabels columns={PARAM_COLUMNS} labels={['名称', '值', '位置', '敏感', '']} />
-                {editor.params.map((item) => (
-                  <div
-                    key={item.id}
-                    style={{ display: 'grid', gridTemplateColumns: PARAM_COLUMNS, gap: 8, alignItems: 'center', marginBottom: 8 }}
-                  >
-                    <Input
-                      size="small"
-                      value={item.name}
-                      placeholder="token"
-                      spellCheck={false}
-                      onChange={(event) => updateParam(item.id, { name: event.target.value })}
-                    />
-                    <SecretValueInput
-                      secret={item.secret}
-                      saved={item.saved}
-                      value={item.value}
-                      onChange={(value) => updateParam(item.id, { value })}
-                    />
-                    <Select
-                      size="small"
-                      value={item.in}
-                      options={[
-                        { value: 'query', label: 'query' },
-                        { value: 'form', label: 'form' }
-                      ]}
-                      onChange={(value: 'query' | 'form') => updateParam(item.id, { in: value })}
-                    />
-                    <span style={{ display: 'flex', justifyContent: 'center' }}>
-                      <Checkbox
-                        checked={item.secret}
-                        onChange={(event) => updateParam(item.id, { secret: event.target.checked })}
-                      />
-                    </span>
-                    <Tooltip title="删除">
-                      <Button
-                        type="text"
-                        size="small"
-                        danger
-                        icon={<DeleteOutlined />}
-                        onClick={() => patchEditor({ params: editor.params.filter((row) => row.id !== item.id) })}
-                      />
-                    </Tooltip>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <SectionLabel>WiFi</SectionLabel>
-            <div className="task-form-grid">
-              <Form.Item label="WiFi 名（可选）">
+              <Form.Item label="上传接口 URL" required style={{ marginBottom: 12 }}>
                 <Input
-                  value={editor.wifiSsid}
-                  placeholder="留空则不切换网络"
-                  onChange={(event) => patchEditor({ wifiSsid: event.target.value })}
+                  value={editor.url}
+                  placeholder="https://example.com/upload"
+                  onChange={(event) => patchEditor({ url: event.target.value })}
                 />
               </Form.Item>
-              <Form.Item
-                label="WiFi 密码（可选）"
-                extra={editor.wifiPasswordSaved ? '已保存，留空保持原值' : undefined}
-              >
-                <Input.Password
-                  value={editor.wifiPassword}
-                  placeholder={editor.wifiPasswordSaved ? '已保存，留空保持' : '可选'}
-                  visibilityToggle={false}
-                  onChange={(event) => patchEditor({ wifiPassword: event.target.value })}
+              <Form.Item label="备注" style={{ marginBottom: 12 }}>
+                <Input
+                  value={editor.remark || ''}
+                  placeholder="选填，例如：推送至现货预测平台测试库"
+                  maxLength={200}
+                  onChange={(event) => patchEditor({ remark: event.target.value })}
                 />
               </Form.Item>
             </div>
-          </div>
+
+            <div style={{ background: 'var(--app-surface-subtle, #f8fafc)', border: '1px solid var(--app-border-subtle, #eceee9)', borderRadius: 10, padding: '12px 16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <SectionLabel tip="名称不能重复；勾选敏感后加密保存，留空不修改；值按原文发送">自定义请求头</SectionLabel>
+                <Button
+                  type="link"
+                  icon={<PlusOutlined />}
+                  onClick={() => patchEditor({ headers: [...editor.headers, emptyHeader()] })}
+                  style={{ marginBottom: 10, padding: 0 }}
+                >
+                  添加
+                </Button>
+              </div>
+              {editor.headers.length === 0 ? (
+                <div style={{ color: '#9ca3af', fontSize: 12.5, textAlign: 'center', padding: '10px 0', border: '1px dashed var(--app-border, #e2e8f0)', borderRadius: 8, background: 'var(--app-surface, #fff)' }}>
+                  暂无请求头
+                </div>
+              ) : (
+                <div>
+                  <ColumnLabels columns={HEADER_COLUMNS} labels={['名称', '值', '敏感', '']} />
+                  {editor.headers.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{ display: 'grid', gridTemplateColumns: HEADER_COLUMNS, gap: 8, alignItems: 'center', marginBottom: 8 }}
+                    >
+                      <Input
+                        value={item.name}
+                        placeholder="Authorization"
+                        spellCheck={false}
+                        onChange={(event) => updateHeader(item.id, { name: event.target.value })}
+                      />
+                      <SecretValueInput
+                        secret={item.secret}
+                        saved={item.saved}
+                        value={item.value}
+                        onChange={(value) => updateHeader(item.id, { value })}
+                      />
+                      <span style={{ display: 'flex', justifyContent: 'center' }}>
+                        <Checkbox
+                          checked={item.secret}
+                          onChange={(event) => updateHeader(item.id, { secret: event.target.checked })}
+                        />
+                      </span>
+                      <Popconfirm
+                        title="确定删除此请求头？"
+                        okText="删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => patchEditor({ headers: editor.headers.filter((row) => row.id !== item.id) })}
+                      >
+                        <Tooltip title="删除">
+                          <Button
+                            type="text"
+                            danger
+                            icon={<DeleteOutlined />}
+                          />
+                        </Tooltip>
+                      </Popconfirm>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ background: 'var(--app-surface-subtle, #f8fafc)', border: '1px solid var(--app-border-subtle, #eceee9)', borderRadius: 10, padding: '12px 16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <SectionLabel tip="query 参数合并进 URL；form 参数作为表单字段（不能与文件字段名重名）">自定义参数</SectionLabel>
+                <Button
+                  type="link"
+                  icon={<PlusOutlined />}
+                  onClick={() => patchEditor({ params: [...editor.params, emptyParam()] })}
+                  style={{ marginBottom: 10, padding: 0 }}
+                >
+                  添加
+                </Button>
+              </div>
+              {editor.params.length === 0 ? (
+                <div style={{ color: '#9ca3af', fontSize: 12.5, textAlign: 'center', padding: '10px 0', border: '1px dashed var(--app-border, #e2e8f0)', borderRadius: 8, background: 'var(--app-surface, #fff)' }}>
+                  暂无参数
+                </div>
+              ) : (
+                <div>
+                  <ColumnLabels columns={PARAM_COLUMNS} labels={['名称', '值', '位置', '敏感', '']} />
+                  {editor.params.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{ display: 'grid', gridTemplateColumns: PARAM_COLUMNS, gap: 8, alignItems: 'center', marginBottom: 8 }}
+                    >
+                      <Input
+                        value={item.name}
+                        placeholder="token"
+                        spellCheck={false}
+                        onChange={(event) => updateParam(item.id, { name: event.target.value })}
+                      />
+                      <SecretValueInput
+                        secret={item.secret}
+                        saved={item.saved}
+                        value={item.value}
+                        onChange={(value) => updateParam(item.id, { value })}
+                      />
+                      <Select
+                        value={item.in}
+                        options={[
+                          { value: 'query', label: 'query' },
+                          { value: 'form', label: 'form' }
+                        ]}
+                        onChange={(value: 'query' | 'form') => updateParam(item.id, { in: value })}
+                      />
+                      <span style={{ display: 'flex', justifyContent: 'center' }}>
+                        <Checkbox
+                          checked={item.secret}
+                          onChange={(event) => updateParam(item.id, { secret: event.target.checked })}
+                        />
+                      </span>
+                      <Popconfirm
+                        title="确定删除此参数？"
+                        okText="删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => patchEditor({ params: editor.params.filter((row) => row.id !== item.id) })}
+                      >
+                        <Tooltip title="删除">
+                          <Button
+                            type="text"
+                            danger
+                            icon={<DeleteOutlined />}
+                          />
+                        </Tooltip>
+                      </Popconfirm>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Form>
         )}
       </Modal>
     </div>

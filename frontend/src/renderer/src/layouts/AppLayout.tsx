@@ -13,12 +13,14 @@ import {
   MenuUnfoldOutlined,
   FileTextOutlined,
   VideoCameraOutlined,
-  WifiOutlined
+  ToolOutlined,
+  UpOutlined,
+  DownOutlined
 } from '@ant-design/icons'
 import HealthIndicators from '../components/HealthIndicators'
-import SettingsModal from '../components/SettingsModal'
 import { App } from 'antd'
 import { api, settingsStore } from '../services/api'
+import { appearanceStore, resolveThemeMode, type AppearanceConfig } from '../theme'
 import type { ReleaseInfo } from '../../../preload/index.d'
 
 const { Sider, Header, Content } = Layout
@@ -29,11 +31,14 @@ interface NavItem {
   label: string
 }
 
-const NAV_ITEMS: NavItem[] = [
+const PRIMARY_NAV_ITEMS: NavItem[] = [
   { key: '/', icon: <AppstoreOutlined />, label: '数据总览' },
   { key: '/tasks', icon: <ScheduleOutlined />, label: '任务配置' },
-  { key: '/files', icon: <FolderOutlined />, label: '文件中心' },
   { key: '/execution-logs', icon: <FileTextOutlined />, label: '执行日志' },
+]
+
+const ADVANCED_NAV_ITEMS: NavItem[] = [
+  { key: '/files', icon: <FolderOutlined />, label: '文件中心' },
   { key: '/indicators', icon: <CodeOutlined />, label: '指标配置' },
   { key: '/record-workshop', icon: <VideoCameraOutlined />, label: '录制工坊' },
 ]
@@ -42,43 +47,31 @@ export default function AppLayout(): JSX.Element {
   const navigate = useNavigate()
   const location = useLocation()
   const [collapsed, setCollapsed] = useState(true)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const isAdvancedActive = ADVANCED_NAV_ITEMS.some((item) => item.key === location.pathname)
+  const isSettingsActive = location.pathname === '/settings'
   const [releaseInfo, setReleaseInfo] = useState<ReleaseInfo | null>(null)
   const version = releaseInfo?.version || ''
-  const [currentWifi, setCurrentWifi] = useState('')
-  const [wifiError, setWifiError] = useState('')
-  const [wifiChecked, setWifiChecked] = useState(false)
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false)
+  const [appearance, setAppearance] = useState<AppearanceConfig>(() => appearanceStore.get())
+  const [systemDark, setSystemDark] = useState<boolean>(() => resolveThemeMode('system') === 'dark')
   const { message } = App.useApp()
+
+  useEffect(() => appearanceStore.subscribe(setAppearance), [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (e: MediaQueryListEvent): void => setSystemDark(e.matches)
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+
+  const resolvedMode: 'light' | 'dark' =
+    appearance.mode === 'system' ? (systemDark ? 'dark' : 'light') : appearance.mode
 
   useEffect(() => {
     window.api.getReleaseInfo().then(setReleaseInfo).catch(() => {})
-  }, [])
-
-  useEffect(() => {
-    let alive = true
-    const refreshWifi = async (): Promise<void> => {
-      try {
-        const result = await api.currentWifi()
-        if (!alive) return
-        setCurrentWifi(result.ssid || '')
-        setWifiError(result.error || '')
-      } catch {
-        if (!alive) return
-        setCurrentWifi('')
-        setWifiError('无法读取当前 Wi-Fi')
-      } finally {
-        if (alive) setWifiChecked(true)
-      }
-    }
-    void refreshWifi()
-    const timer = window.setInterval(() => { void refreshWifi() }, 15000)
-    window.addEventListener('settings-updated', refreshWifi)
-    return () => {
-      alive = false
-      window.clearInterval(timer)
-      window.removeEventListener('settings-updated', refreshWifi)
-    }
   }, [])
 
   return (
@@ -88,8 +81,14 @@ export default function AppLayout(): JSX.Element {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          border-bottom: 1px solid #E7E8E3;
+          border-bottom: 1px solid var(--app-border, #E7E8E3);
           min-width: 0;
+        }
+        .app-sider.is-light {
+          border-right: 1px solid var(--app-border, #E7E8E3);
+        }
+        .app-sider.is-dark {
+          border-right: 1px solid #1E242E;
         }
         .app-header-left,
         .app-header-tools {
@@ -153,6 +152,10 @@ export default function AppLayout(): JSX.Element {
         .app-content.execution-logs-content {
           overflow: hidden;
         }
+        .app-content.settings-content {
+          overflow: hidden;
+          padding: 18px 22px;
+        }
         .app-content.overview-content {
           padding: 14px 18px 14px;
           overflow: hidden;
@@ -188,6 +191,107 @@ export default function AppLayout(): JSX.Element {
         }
         .execution-logs-table .ant-pagination {
           flex-shrink: 0;
+        }
+        .app-sider-bottom {
+          padding: 8px;
+          border-top: 1px solid rgba(255,255,255,0.08);
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          flex-shrink: 0;
+        }
+        .app-sider.is-light .app-sider-bottom {
+          border-top-color: var(--app-border, #E7E8E3);
+        }
+        .app-sider-bottom-btn {
+          width: 100%;
+          height: 36px;
+          border: none;
+          border-radius: 8px;
+          background: transparent;
+          color: rgba(255,255,255,0.65);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 10px;
+          padding: 0;
+          font-size: 13.5px;
+          cursor: pointer;
+          transition: background 0.15s, color 0.15s;
+        }
+        .app-sider.is-light .app-sider-bottom-btn {
+          color: #4b5563;
+        }
+        .app-sider-bottom-btn.expanded {
+          justify-content: space-between;
+          padding: 0 12px;
+        }
+        .app-sider-bottom-btn:hover {
+          color: #fff;
+          background: rgba(255,255,255,0.08);
+        }
+        .app-sider.is-light .app-sider-bottom-btn:hover {
+          color: #1a1d21;
+          background: #f3f4f6;
+        }
+        .app-sider-bottom-btn.active {
+          color: #fff;
+          background: var(--app-primary, #1F5FFF);
+        }
+        .app-sider.is-light .app-sider-bottom-btn.active {
+          color: var(--app-primary, #1F5FFF);
+          background: var(--app-primary-soft, rgba(31,95,255,0.11));
+          font-weight: 600;
+        }
+        .app-sider-bottom-btn.active-soft {
+          color: #fff;
+          background: var(--app-primary-soft, rgba(31,95,255,0.22));
+        }
+        .app-sider.is-light .app-sider-bottom-btn.active-soft {
+          color: var(--app-primary, #1F5FFF);
+          background: var(--app-primary-soft, rgba(31,95,255,0.11));
+        }
+        .app-sider-advanced-list {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          padding: 2px 0 4px 10px;
+        }
+        .app-sider-advanced-item {
+          width: 100%;
+          height: 32px;
+          border: none;
+          border-radius: 7px;
+          background: transparent;
+          color: rgba(255,255,255,0.62);
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          padding: 0 10px;
+          font-size: 13px;
+          cursor: pointer;
+          text-align: left;
+          transition: background 0.15s, color 0.15s;
+        }
+        .app-sider.is-light .app-sider-advanced-item {
+          color: #4b5563;
+        }
+        .app-sider-advanced-item:hover {
+          color: #fff;
+          background: rgba(255,255,255,0.08);
+        }
+        .app-sider.is-light .app-sider-advanced-item:hover {
+          color: #1a1d21;
+          background: #f3f4f6;
+        }
+        .app-sider-advanced-item.active {
+          color: #fff;
+          background: var(--app-primary, #1F5FFF);
+        }
+        .app-sider.is-light .app-sider-advanced-item.active {
+          color: var(--app-primary, #1F5FFF);
+          background: var(--app-primary-soft, rgba(31,95,255,0.11));
+          font-weight: 600;
         }
         .app-version {
           position: fixed;
@@ -317,11 +421,11 @@ export default function AppLayout(): JSX.Element {
         }
       `}</style>
       <Sider
-        className="app-sider"
+        className={`app-sider is-${resolvedMode}`}
         width={200}
         collapsedWidth={56}
         collapsed={collapsed}
-        theme="dark"
+        theme={resolvedMode}
         style={{ overflow: 'hidden' }}
       >
         <div
@@ -340,43 +444,101 @@ export default function AppLayout(): JSX.Element {
               gap: 10,
               padding: collapsed ? 0 : '0 18px',
               justifyContent: collapsed ? 'center' : 'flex-start',
-              color: '#fff',
+              color: resolvedMode === 'dark' ? '#fff' : '#1a1d21',
               flexShrink: 0,
               cursor: 'default'
             }}
           >
-            <ThunderboltFilled style={{ color: '#1F5FFF', fontSize: 22 }} />
+            <ThunderboltFilled style={{ color: 'var(--app-primary, #1F5FFF)', fontSize: 22 }} />
             {!collapsed && (
               <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>电力采集</span>
             )}
           </div>
 
-          {/* 中间 Menu，撑满剩余空间 */}
+          {/* 中间主导航：仅保留日常高频页面 */}
           <Menu
-            theme="dark"
+            theme={resolvedMode}
             mode="inline"
-            selectedKeys={[location.pathname]}
+            selectedKeys={PRIMARY_NAV_ITEMS.some((item) => item.key === location.pathname) ? [location.pathname] : []}
             onClick={({ key }) => navigate(String(key))}
-            items={NAV_ITEMS.map(({ key, icon, label }) => ({ key, icon, label }))}
-            style={{ flex: 1, minHeight: 0, borderInlineEnd: 'none' }}
+            items={PRIMARY_NAV_ITEMS.map(({ key, icon, label }) => ({ key, icon, label }))}
+            style={{ flex: 1, minHeight: 0, overflowY: 'auto', borderInlineEnd: 'none' }}
           />
 
-          {/* 底部：设置图标按钮 */}
-          <div
-            style={{
-              padding: 8,
-              borderTop: '1px solid rgba(255,255,255,0.08)',
-              display: 'flex',
-              justifyContent: 'center',
-              flexShrink: 0
-            }}
-          >
-            <Button
-              type="text"
-              style={{ color: 'rgba(255,255,255,0.65)' }}
-              icon={<SettingOutlined />}
-              onClick={() => setSettingsOpen(true)}
-            />
+          {/* 底部：其余次级页面收纳在设置上方 */}
+          <div className="app-sider-bottom">
+            {collapsed ? (
+              <Dropdown
+                placement="topLeft"
+                trigger={['hover', 'click']}
+                menu={{
+                  selectedKeys: [location.pathname],
+                  items: ADVANCED_NAV_ITEMS.map(({ key, icon, label }) => ({ key, icon, label })),
+                  onClick: ({ key }) => navigate(String(key))
+                }}
+              >
+                <button
+                  type="button"
+                  aria-label="更多功能"
+                  className={`app-sider-bottom-btn${isAdvancedActive ? ' active' : ''}`}
+                >
+                  <ToolOutlined />
+                </button>
+              </Dropdown>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`app-sider-bottom-btn expanded${isAdvancedActive && !advancedOpen ? ' active-soft' : ''}`}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                    <ToolOutlined />
+                    <span>更多功能</span>
+                  </span>
+                  {advancedOpen ? <DownOutlined style={{ fontSize: 11 }} /> : <UpOutlined style={{ fontSize: 11 }} />}
+                </button>
+                {advancedOpen && (
+                  <div className="app-sider-advanced-list">
+                    {ADVANCED_NAV_ITEMS.map(({ key, icon, label }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`app-sider-advanced-item${location.pathname === key ? ' active' : ''}`}
+                        onClick={() => navigate(key)}
+                      >
+                        {icon}
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            {collapsed ? (
+              <Tooltip title="系统设置" placement="right">
+                <button
+                  type="button"
+                  aria-label="设置"
+                  className={`app-sider-bottom-btn${isSettingsActive ? ' active' : ''}`}
+                  onClick={() => navigate('/settings')}
+                >
+                  <SettingOutlined />
+                </button>
+              </Tooltip>
+            ) : (
+              <button
+                type="button"
+                className={`app-sider-bottom-btn expanded${isSettingsActive ? ' active' : ''}`}
+                onClick={() => navigate('/settings')}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <SettingOutlined />
+                  <span>系统设置</span>
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </Sider>
@@ -393,33 +555,9 @@ export default function AppLayout(): JSX.Element {
             />
           </div>
           <div className="app-header-tools">
-            <div className="app-header-wifi">
-              <Tooltip title={currentWifi ? `当前连接的 Wi-Fi：${currentWifi}` : (wifiError || (wifiChecked ? '当前没有连接 Wi-Fi' : '正在读取 Wi-Fi'))}>
-                <Tag
-                  icon={<WifiOutlined />}
-                  className="app-header-wifi-tag"
-                  style={{
-                    borderRadius: 6,
-                    padding: '1px 10px',
-                    margin: 0,
-                    fontSize: 12,
-                    lineHeight: '22px',
-                    fontWeight: 500,
-                    color: currentWifi ? '#fff' : '#8b98a8',
-                    background: currentWifi ? '#10b981' : '#2d333b',
-                    borderColor: currentWifi ? '#10b981' : '#444c56'
-                  }}
-                >
-                  <span className="app-header-wifi-name">
-                    Wi-Fi {currentWifi || (wifiError ? '检测失败' : wifiChecked ? '未连接' : '检测中…')}
-                  </span>
-                </Tag>
-              </Tooltip>
-            </div>
             <HealthIndicators />
             <Dropdown.Button
               className="app-header-diagnostics"
-              size="small"
               loading={diagnosticsLoading}
               menu={{
                 items: [{ key: 'logs', label: '打开日志目录' }],
@@ -452,7 +590,7 @@ export default function AppLayout(): JSX.Element {
         </Header>
         <BrowserSessionPanel />
         <Content
-          className={`app-content${location.pathname === '/execution-logs' ? ' execution-logs-content' : ''}${location.pathname === '/' ? ' overview-content' : ''}`}
+          className={`app-content${location.pathname === '/execution-logs' ? ' execution-logs-content' : ''}${location.pathname === '/settings' ? ' settings-content' : ''}${location.pathname === '/' ? ' overview-content' : ''}`}
         >
           <Outlet />
         </Content>
@@ -462,8 +600,6 @@ export default function AppLayout(): JSX.Element {
         <Tag color={releaseInfo?.channel === 'beta' ? 'orange' : 'green'}>{releaseInfo?.channelLabel || '...'}</Tag>
         v{version || '...'}
       </div>
-
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </Layout>
   )
 }

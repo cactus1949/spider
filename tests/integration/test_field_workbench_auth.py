@@ -9,6 +9,13 @@ from task_runner import TaskRunner
 from spider_gd.core.crawler.shared_browser import SharedBrowser
 
 
+async def _launch_headless(pw):
+    try:
+        return await pw.chromium.launch(headless=True)
+    except Exception:
+        return await pw.chromium.launch(channel="chrome", headless=True)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("legacy_selector", [".el-menu", ".ant-menu-horizontal, .el-menu"])
 async def test_runtime_legacy_selector_accepts_recorded_workbench(tmp_path, legacy_selector):
@@ -16,7 +23,7 @@ async def test_runtime_legacy_selector_accepts_recorded_workbench(tmp_path, lega
     session.configure(success_selector=legacy_selector)
     html = (Path(__file__).parents[1] / "fixtures/gd_workbench_header.html").read_text()
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await _launch_headless(pw)
         page = await browser.new_page()
         await page.route("https://pm.gd.csg.cn/**", lambda route: route.fulfill(body=html))
         await page.goto("https://pm.gd.csg.cn/portal/#/powerEnterprise")
@@ -40,7 +47,7 @@ async def test_auth_accepts_visible_user_when_first_matching_menu_is_hidden(tmp_
     session = SharedBrowser(config_path=tmp_path / "session.json")
     html = (Path(__file__).parents[1] / "fixtures/gd_workbench_header.html").read_text()
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await _launch_headless(pw)
         page = await browser.new_page()
         await page.route("https://pm.gd.csg.cn/**", lambda route: route.fulfill(body=html))
         await page.goto("https://pm.gd.csg.cn/portal/#/powerEnterprise")
@@ -56,7 +63,7 @@ async def test_compact_legacy_selector_accepts_workbench_user(tmp_path):
     session.configure(success_selector=".ant-menu-horizontal,.el-menu")
     html = (Path(__file__).parents[1] / "fixtures/gd_workbench_header.html").read_text()
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await _launch_headless(pw)
         page = await browser.new_page()
         await page.route("https://pm.gd.csg.cn/**", lambda route: route.fulfill(body=html))
         await page.goto("https://pm.gd.csg.cn/portal/#/powerEnterprise")
@@ -81,7 +88,7 @@ async def test_task_auto_login_then_indicator_uses_same_workbench(tmp_path):
     session = SharedBrowser()
     session.configure(success_selector=".el-menu")
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await _launch_headless(pw)
         context = await browser.new_context()
         page = await context.new_page()
         await page.route("https://pm.gd.csg.cn/**", lambda route: route.fulfill(body=html))

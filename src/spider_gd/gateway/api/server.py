@@ -17,7 +17,8 @@ import contextlib
 import json
 import re
 import sys
-from datetime import datetime
+import uuid
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -92,6 +93,7 @@ class BrowserPageRequest(BaseModel):
 class BrowserRunControlRequest(BaseModel):
     run_id: str
     pause_version: int = 0
+    reason: str = ""
 
 
 _browser_background_tasks: set = set()
@@ -231,6 +233,16 @@ class WorkbenchWakeRequest(BaseModel):
     timeout_sec: float | None = None
 
 
+class OverviewPackRequest(BaseModel):
+    """数据总览框选文件打包/导出请求。"""
+
+    items: list[dict[str, Any]]
+    target_path: str
+    mode: str = "zip"
+    layout: str = "station_indicator"
+    filename: str = ""
+
+
 def _make_wf_loader(service):
     """创建从 DB 加载工作流配置的 loader（供 TaskRunner 使用）。"""
     def _load(wf_id: str):
@@ -267,19 +279,20 @@ def _group_output_dirs(flat_dirs: dict[str, str]) -> dict[str, dict[str, str]]:
 
 def _make_dated_download_dir(base_dir: str) -> str:
     """构建日期分层下载目录: {base}/{YYYY-MM}/{YYYY-MM-DD}/"""
-    from datetime import datetime
+    from datetime import date, datetime
     today = datetime.now()
     d = Path(base_dir) / today.strftime("%Y-%m") / today.strftime("%Y-%m-%d")
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
 
 
-def _current_wifi_name(fallback: str = "") -> str:
+def _current_wifi_name(fallback: str = "", interface_name: str = "") -> str:
     """当前连接的 WiFi 名；读不到时用配置的目标 SSID / 占位。"""
     try:
         from spider_gd.infrastructure.network import WifiConnector
 
-        ssid = WifiConnector().current_ssid()
+        iface = str(interface_name or "").strip()
+        ssid = WifiConnector().current_ssid(iface) if iface else WifiConnector().current_ssid()
         if ssid:
             return ssid
     except Exception:
@@ -379,6 +392,23 @@ def _diagnostic_secret_values(store: Any) -> list[str]:
                     secrets.append(getattr(param, "value", "") or "")
     except Exception:
         pass
+    for setting_key in (
+        "deliveryEmailPassword",
+        "deliveryWecomWebhook",
+        "deliveryDingtalkWebhook",
+        "deliveryDingtalkSecret",
+        "deliveryServerchanSendKey",
+        "deliveryPushplusToken",
+        "publicWifiPassword",
+        "wifiPassword",
+        "workbenchToken",
+    ):
+        try:
+            val = store.get_setting(setting_key) or ""
+            if val:
+                secrets.append(val)
+        except Exception:
+            pass
     return [item for item in secrets if item and item != "******"]
 
 
@@ -599,8 +629,10 @@ def create_app(
         return get_log_stats(service._ctx.settings.log.file_dir)
 
     @app.post("/api/alert/test")
-    async def alert_test() -> dict[str, Any]:
-        return await service.test_alert()
+    async def alert_test(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        channel = str((body or {}).get("channel") or "").strip()
+        recipient = str((body or {}).get("recipient") or "").strip()
+        return await service.test_alert(channel=channel, recipient=recipient)
 
     @app.get("/api/tasks")
     async def list_tasks(limit: int = 20) -> dict[str, Any]:
@@ -924,6 +956,16 @@ def create_app(
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
 
+        if imported:
+            try:
+                from spider_gd.app import reload_task_jobs_if_changed
+                from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+                ensure_builtin_tasks(service._ctx.state_store)
+                await reload_task_jobs_if_changed(service._ctx)
+            except Exception as exc:
+                logger.debug("批量导入工作流后同步内置任务跳过: {}", exc)
+
         return {"status": "ok", "imported": imported, "errors": errors}
 
     @app.post("/api/workflows/import-archive")
@@ -975,6 +1017,16 @@ def create_app(
                 imported.append(item["id"])
             except Exception as exc:
                 errors.append(f"{item.get('id', '?')}: {exc}")
+        if imported:
+            try:
+                from spider_gd.app import reload_task_jobs_if_changed
+                from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+                ensure_builtin_tasks(service._ctx.state_store)
+                await reload_task_jobs_if_changed(service._ctx)
+            except Exception as exc:
+                logger.debug("批量导入工作流后同步内置任务跳过: {}", exc)
+
         return {"status": "ok", "imported": imported, "errors": errors}
 
     @app.get("/api/workflows/{name}")
@@ -1037,18 +1089,47 @@ def create_app(
             "yaml_text": text,
             "group_id": group_id,
         })
+        try:
+            from spider_gd.app import reload_task_jobs_if_changed
+            from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+            ensure_builtin_tasks(service._ctx.state_store)
+            await reload_task_jobs_if_changed(service._ctx)
+        except Exception as exc:
+            logger.debug("保存工作流后同步内置任务跳过: {}", exc)
         logger.info("工作流已保存: {} ({} bytes)", name, len(text))
         return {"status": "ok", "name": name}
 
     @app.delete("/api/workflows/{name}")
     async def delete_workflow(name: str) -> dict[str, Any]:
-        used_by = [task["name"] for task in service._ctx.state_store.list_task_configs()
-                   if task.get("login") == name or name in task.get("indicators", [])]
+        from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS
+
+        all_tasks = service._ctx.state_store.list_task_configs()
+        used_by = [
+            task["name"]
+            for task in all_tasks
+            if (task.get("login") == name or name in (task.get("indicators") or []))
+            and not (
+                str(task.get("id") or "") in BUILTIN_TASK_IDS
+                and bool(task.get("sync_all_indicators"))
+                and task.get("login") != name
+            )
+        ]
         if used_by:
             raise HTTPException(status_code=409, detail="已被任务引用：" + "、".join(used_by))
         ok = service._ctx.state_store.delete_workflow_config(name)
         if not ok:
             raise HTTPException(status_code=404, detail="工作流不存在")
+        # 同步从自动维护全部指标的内置任务中移除已删工作流
+        for task in all_tasks:
+            if (
+                str(task.get("id") or "") in BUILTIN_TASK_IDS
+                and bool(task.get("sync_all_indicators"))
+                and name in (task.get("indicators") or [])
+            ):
+                updated = dict(task)
+                updated["indicators"] = [x for x in (task.get("indicators") or []) if x != name]
+                service._ctx.state_store.save_task_config(updated)
         return {"status": "ok"}
 
     @app.post("/api/workflows/{name}/run")
@@ -1547,8 +1628,38 @@ def create_app(
     # ---- 任务配置 REST API（SQLite 存储） ----
     @app.get("/api/task-configs")
     async def list_task_configs() -> list[dict[str, Any]]:
-        """返回所有任务配置（从 SQLite）。"""
+        """返回所有任务配置（从 SQLite；自动确保内置公有/私有任务存在）。"""
+        from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+        try:
+            ensure_builtin_tasks(service._ctx.state_store)
+        except Exception:
+            logger.exception("初始化内置公有/私有任务失败")
         return service._ctx.state_store.list_task_configs()
+
+    @app.get("/api/task-configs/builtin-status")
+    async def builtin_task_status() -> dict[str, Any]:
+        """返回内置「公有 / 私有」全量填满任务在当前保留期内的到位率与缺口概览。"""
+        from spider_gd.core.builtin_tasks import (
+            BUILTIN_PRIVATE_ID,
+            BUILTIN_PUBLIC_ID,
+            ensure_builtin_tasks,
+            plan_task_gap_fill,
+        )
+
+        ensure_builtin_tasks(service._ctx.state_store)
+        default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+        statuses: dict[str, Any] = {}
+        for tid in (BUILTIN_PUBLIC_ID, BUILTIN_PRIVATE_ID):
+            cfg = service._ctx.state_store.get_task_config(tid)
+            if cfg:
+                statuses[tid] = await asyncio.to_thread(
+                    plan_task_gap_fill,
+                    service._ctx.state_store,
+                    cfg,
+                    default_download_dir=default_dl,
+                )
+        return {"items": statuses}
 
     @app.get("/api/task-configs/export-all")
     async def export_all_task_configs() -> Any:
@@ -1590,6 +1701,14 @@ def create_app(
                     "output_windows": cfg.get("output_windows") or {},
                     "upload_profile_id": cfg.get("upload_profile_id", ""),
                     "auto_upload": bool(cfg.get("auto_upload", False)),
+                    "indicator_retry": cfg.get("indicator_retry", 3),
+                    "ukey_station_ids": cfg.get("ukey_station_ids") or [],
+                    "station_mode": cfg.get("station_mode", "all"),
+                    "builtin_role": cfg.get("builtin_role", ""),
+                    "retention_days": cfg.get("retention_days", 0),
+                    "retry_times": cfg.get("retry_times") or [],
+                    "auto_fill_gaps": bool(cfg.get("auto_fill_gaps", False)),
+                    "sync_all_indicators": bool(cfg.get("sync_all_indicators", False)),
                 }
                 zf.writestr(filename, _json.dumps(export_data, ensure_ascii=False, indent=2))
 
@@ -1637,8 +1756,14 @@ def create_app(
                     "output_windows": f.get("output_windows") or {},
                     "upload_profile_id": f.get("upload_profile_id", ""),
                     "auto_upload": bool(f.get("auto_upload", False)),
+                    "indicator_retry": f.get("indicator_retry", 3),
                     "ukey_station_ids": f.get("ukey_station_ids") or [],
                     "station_mode": f.get("station_mode", "all"),
+                    "builtin_role": f.get("builtin_role", ""),
+                    "retention_days": f.get("retention_days", 0),
+                    "retry_times": f.get("retry_times") or [],
+                    "auto_fill_gaps": bool(f.get("auto_fill_gaps", False)),
+                    "sync_all_indicators": bool(f.get("sync_all_indicators", False)),
                 })
                 imported.append(cfg_id)
             except Exception as exc:
@@ -1651,6 +1776,16 @@ def create_app(
             await reload_task_jobs_if_changed(service._ctx)
         except Exception:
             pass
+
+        if imported:
+            try:
+                from spider_gd.app import reload_task_jobs_if_changed
+                from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+                ensure_builtin_tasks(service._ctx.state_store)
+                await reload_task_jobs_if_changed(service._ctx)
+            except Exception as exc:
+                logger.debug("批量导入工作流后同步内置任务跳过: {}", exc)
 
         return {"status": "ok", "imported": imported, "errors": errors}
 
@@ -1770,13 +1905,22 @@ def create_app(
 
     @app.delete("/api/task-configs/{config_id}")
     async def delete_task_config(config_id: str) -> dict[str, Any]:
+        from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS
+
+        if config_id in BUILTIN_TASK_IDS:
+            raise HTTPException(status_code=400, detail="内置核心任务不可删除，可关闭开关停用")
         ok = service._ctx.state_store.delete_task_config(config_id)
         if not ok:
             raise HTTPException(status_code=404, detail="任务配置不存在")
 
-        # 移除对应的调度任务
+        # 移除对应的主调度和所有重试时段任务
         try:
-            await service._ctx.scheduler.remove_job(f"task_{config_id}")
+            existing_jobs = await service._ctx.scheduler.list_jobs()
+            prefix = f"task_{config_id}"
+            for job in existing_jobs:
+                jid = str(getattr(job, "job_id", ""))
+                if jid == prefix or jid.startswith(f"{prefix}__retry_"):
+                    await service._ctx.scheduler.remove_job(jid)
         except Exception:
             pass
 
@@ -1950,11 +2094,36 @@ def create_app(
             _sys.path.insert(0, str(_tools))
         from task_runner import TaskRunner
 
+        # 凭据兜底：界面请求留空或传入掩码占位时，自动从本地设置库补齐
+        if not cert_password or cert_password == "******":
+            cert_password = (
+                str(service._ctx.state_store.get_setting("certPassword") or "")
+                or service._ctx.settings.crawler.cert_password
+                or ""
+            ).strip()
+        if not account:
+            account = (
+                str(service._ctx.state_store.get_setting("account") or "")
+                or service._ctx.settings.crawler.username
+                or ""
+            ).strip()
+        if not account_password or account_password == "******":
+            account_password = (
+                str(service._ctx.state_store.get_setting("accountPassword") or "")
+                or service._ctx.settings.crawler.password
+                or ""
+            ).strip()
+
         cfg = {}
         if prepared is not None:
             cfg = dict(prepared)
             name = str(cfg.get("_control_name") or name)
         else:
+            from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS, ensure_builtin_tasks
+
+            if name in BUILTIN_TASK_IDS:
+                with contextlib.suppress(Exception):
+                    ensure_builtin_tasks(service._ctx.state_store)
             task_path = _task_file(name)
             db_cfg = None
             try:
@@ -1992,6 +2161,11 @@ def create_app(
                     "upload_profile_id": db_cfg.get("upload_profile_id", ""),
                     "auto_upload": bool(db_cfg.get("auto_upload", False)),
                     "indicator_retry": db_cfg.get("indicator_retry", cfg.get("indicator_retry", 3)),
+                    "builtin_role": db_cfg.get("builtin_role", ""),
+                    "retention_days": db_cfg.get("retention_days", 0),
+                    "retry_times": db_cfg.get("retry_times") or [],
+                    "auto_fill_gaps": bool(db_cfg.get("auto_fill_gaps", False)),
+                    "sync_all_indicators": bool(db_cfg.get("sync_all_indicators", False)),
                 })
             from spider_gd.core.ukey_plan import configured_station_mode, configured_ukey_ids
 
@@ -2003,6 +2177,60 @@ def create_app(
             )
             if reference_date.strip():
                 cfg["reference_date"] = reference_date.strip()
+
+            # 保留期全量补缺模式：按本地缺口精确展开日期/月份清单；若已 100% 到位则直接回报完成
+            if cfg.get("auto_fill_gaps"):
+                from spider_gd.core.builtin_tasks import prepare_gap_fill_task_config
+
+                ref_day = None
+                if cfg.get("reference_date"):
+                    try:
+                        ref_day = date.fromisoformat(str(cfg["reference_date"]))
+                    except ValueError:
+                        ref_day = None
+                dl_hint = (
+                    download_dir.strip()
+                    or str(service._ctx.state_store.get_setting("downloadDir") or "")
+                    or str(cfg.get("download_dir") or "")
+                    or str(service._ctx.settings.storage.data_dir)
+                )
+                cfg, gap_plan = await asyncio.to_thread(
+                    prepare_gap_fill_task_config,
+                    service._ctx.state_store,
+                    cfg,
+                    default_download_dir=dl_hint,
+                    today=ref_day,
+                )
+                if gap_plan.get("total_gaps", 0) <= 0:
+                    now_done = _time.strftime("%Y-%m-%d %H:%M:%S")
+                    done_exec_id = f"tsk_{_uuid.uuid4().hex[:12]}"
+                    done_msg = (
+                        f"保留期内全量数据已完整到位"
+                        f"（{gap_plan.get('ok_cells', 0)}/{gap_plan.get('total_cells', 0)}），无需重复采集"
+                    )
+                    service._ctx.state_store.create_execution_log(
+                        ExecutionLogRecord(
+                            exec_id=done_exec_id,
+                            name=cfg.get("name", name),
+                            type="scheduled_manual",
+                            target_id=name,
+                            status="success",
+                            reason=done_msg,
+                            detail_log=done_msg,
+                            created_at=now_done,
+                            updated_at=now_done,
+                        )
+                    )
+
+                    async def _already_full_stream():
+                        yield f"data: {json.dumps({'event': 'run_context', 'exec_id': done_exec_id}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'event': 'task_done', 'summary': {'success': 0, 'failed': 0, 'skipped': 0}, 'message': done_msg}, ensure_ascii=False)}\n\n"
+
+                    return StreamingResponse(
+                        _already_full_stream(),
+                        media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+                    ), None
 
         # 创建执行日志记录
         now_ts = _time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2104,6 +2332,24 @@ def create_app(
             else:
                 return f"📌 {evt}: {json.dumps({k: v for k, v in data.items() if k != 'event'}, ensure_ascii=False)}"
 
+        def _fail_early_log(err_msg: str) -> None:
+            with contextlib.suppress(Exception):
+                service._ctx.state_store.update_execution_log(
+                    exec_id,
+                    status="failed",
+                    reason=(err_msg or "任务准备阶段失败")[:200],
+                    updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+
+        # 瑞数全局熔断前置阻断：修复前禁止启动新采集任务
+        from spider_gd.core.ruishu_guard import format_ruishu_block_message, get_ruishu_fuse
+
+        active_ruishu_fuse = get_ruishu_fuse(service._ctx.state_store)
+        if active_ruishu_fuse:
+            fuse_msg = format_ruishu_block_message(active_ruishu_fuse)
+            _fail_early_log(fuse_msg)
+            raise HTTPException(status_code=409, detail=fuse_msg)
+
         from spider_gd.app import ensure_dual_nic_ready, network_preflight_label
         from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
 
@@ -2157,9 +2403,17 @@ def create_app(
             str(service._ctx.state_store.get_setting("downloadDir") or ""),
             str(service._ctx.settings.storage.data_dir),
         ))
-        wifi_name = _current_wifi_name(
-            str(service._ctx.state_store.get_setting("wifiSsid") or "")
-        )
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+        hw_provider_dir = resolve_hardware_provider(service._ctx)
+        wifi_iface_dir = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
+        if hw_provider_dir.is_virtual:
+            wifi_name = hw_provider_dir.current_ssid(wifi_iface_dir) or str(service._ctx.state_store.get_setting("wifiSsid") or "")
+        else:
+            wifi_name = _current_wifi_name(
+                str(service._ctx.state_store.get_setting("wifiSsid") or ""),
+                interface_name=wifi_iface_dir,
+            )
         structure = str(cfg.get("path_structure") or "").strip()
         task_indicators = [str(item) for item in (cfg.get("indicators") or [])]
         output_dirs: dict[str, dict[str, str]] = {}
@@ -2187,9 +2441,9 @@ def create_app(
                 dl_dir, flat_dirs = build_structure_dirs(base_dir, result)
                 output_dirs = _group_output_dirs(flat_dirs)
             except ValueError as exc:
-                raise HTTPException(
-                    status_code=400, detail=f"任务存储结构配置错误: {exc}"
-                ) from exc
+                msg = f"任务存储结构配置错误: {exc}"
+                _fail_early_log(msg)
+                raise HTTPException(status_code=400, detail=msg) from exc
             structure_issues = structure_warnings(
                 result, task_outputs, indicators=known_indicators,
             )
@@ -2205,12 +2459,15 @@ def create_app(
                         base_dir, template, datetime.now().date(), ssid=wifi_name,
                     ))
                 except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=f"任务存储路径配置错误: {exc}") from exc
+                    msg = f"任务存储路径配置错误: {exc}"
+                    _fail_early_log(msg)
+                    raise HTTPException(status_code=400, detail=msg) from exc
             else:
                 dl_dir = base_dir
         try:
             validate_write_path(dl_dir, "任务下载目录")
         except ValueError as exc:
+            _fail_early_log(str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         Path(dl_dir).mkdir(parents=True, exist_ok=True)
         from spider_gd.app import _snapshot_download_files
@@ -2256,27 +2513,41 @@ def create_app(
                 service._ctx.state_store.get_setting("stationProfiles") or ""
             )
         except ValueError as exc:
+            _fail_early_log(str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         selected_ids = configured_ukey_ids(cfg)
         station_mode = configured_station_mode(cfg)
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+        hw_provider = resolve_hardware_provider(service._ctx)
         workbench_client = build_workbench_client(service._ctx)
         wifi_iface = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
+        cfg["_scope_station_dir"] = bool(saved_profiles) and station_mode != "any_one"
         if saved_profiles or selected_ids:
-            def _open_once(rows, timeout):
-                picked = pick_stations(rows, timeout_sec=timeout)
-                if picked is None:
-                    return None
-                return [item.id for item in picked]
+            if hw_provider.is_virtual:
+                ukey_plan = hw_provider.plan_stations(
+                    saved_profiles,
+                    selected_ids=selected_ids,
+                    mode="manual",
+                    fallback_cert_password=cert_password,
+                    station_mode=station_mode,
+                )
+            else:
+                def _open_once(rows, timeout):
+                    picked = pick_stations(rows, timeout_sec=timeout)
+                    if picked is None:
+                        return None
+                    return [item.id for item in picked]
 
-            ukey_plan = await run_hardware_blocking(
-                collect_runtime_plan,
-                saved_profiles,
-                selected_ids=selected_ids,
-                mode="manual",
-                fallback_cert_password=cert_password,
-                opener=_open_once,
-                station_mode=station_mode,
-            )
+                ukey_plan = await run_hardware_blocking(
+                    collect_runtime_plan,
+                    saved_profiles,
+                    selected_ids=selected_ids,
+                    mode="manual",
+                    fallback_cert_password=cert_password,
+                    opener=_open_once,
+                    station_mode=station_mode,
+                )
             report = format_station_report(ukey_plan.skipped)
             if report:
                 with contextlib.suppress(Exception):
@@ -2291,12 +2562,56 @@ def create_app(
                 station_mode,
                 wifi_interface_name=wifi_iface,
                 workbench_client=workbench_client,
+                hardware_provider=hw_provider,
             )
             cfg["_skipped_stations"] = [
                 {"name": item.name, "status": item.status, "reason": item.reason}
                 for item in ukey_plan.skipped
             ]
         cfg["_unattended"] = False
+        from spider_gd.app import refresh_dual_nic_routes_only
+        from spider_gd.core.runtime_ops import (
+            check_maintenance_window,
+            load_runtime_ops_config,
+            make_run_budget_guard,
+        )
+        from spider_gd.gateway.diagnostics_bundle import auto_generate_ruishu_diagnostics_zip
+
+        _ops_cfg = load_runtime_ops_config(service._ctx.state_store)
+        cfg.setdefault("auth_401_max_relogin", _ops_cfg.auth_401_max_relogin)
+        # 若操作员在正常时段手动触发大补数，跨近维护窗时同样软刹车；若操作员主动在维护期内手动调试则放行（仍守最长时长上限）
+        _started_in_mw = check_maintenance_window(_ops_cfg, include_lead=False)["in_window"]
+        _manual_budget_guard = (
+            make_run_budget_guard(
+                _ops_cfg,
+                started_monotonic=_time.monotonic(),
+                check_maintenance=(not _started_in_mw and bool(cfg.get("auto_fill_gaps"))),
+            )
+            if bool(cfg.get("auto_fill_gaps"))
+            else None
+        )
+
+        def _manual_record_no_data(scope_id: str, indicator_id: str, period: str, reason: str) -> None:
+            if not indicator_id or not period:
+                return
+            age_days = 0
+            try:
+                p_date = date.fromisoformat(period) if len(period) == 10 else date.fromisoformat(f"{period}-01")
+                age_days = max(0, (date.today() - p_date).days)
+            except Exception:
+                age_days = 0
+            service._ctx.state_store.record_gap_cooldown(
+                scope_id,
+                indicator_id,
+                period,
+                kind="no_data",
+                reason=reason,
+                age_days=age_days,
+                recent_cooldown_hours=_ops_cfg.gap_no_data_recent_cooldown_hours,
+                confirm_age_days=_ops_cfg.gap_no_data_confirm_age_days,
+                confirm_attempts=_ops_cfg.gap_no_data_confirm_attempts,
+            )
+
         runner = TaskRunner(cfg, download_dir=dl_dir, headless=is_headless,
                           minimized=is_minimized,
                           workflow_loader=_make_wf_loader(service),
@@ -2308,7 +2623,12 @@ def create_app(
                           exec_id=exec_id,
                           slot_store=service._ctx.state_store,
                           workbench_client=workbench_client,
-                          wifi_interface_name=wifi_iface)
+                          wifi_interface_name=wifi_iface,
+                          hardware_provider=hw_provider,
+                          route_refresher=lambda ssid: refresh_dual_nic_routes_only(service._ctx, active_ssid=ssid),
+                          on_ruishu_triggered=lambda info: auto_generate_ruishu_diagnostics_zip(service._ctx, **info),
+                          budget_guard=_manual_budget_guard,
+                          on_no_data=_manual_record_no_data)
 
         event_queue: _asyncio.Queue = _asyncio.Queue()
         cont_evt: _asyncio.Event = _asyncio.Event()
@@ -2350,8 +2670,34 @@ def create_app(
                     _current_action = data.get("action", "")
                     _current_summary = data.get("summary", "")
 
-                # 告警：步骤错误 / 任务错误 / 站点不可达 / 错误弹窗暂停
-                if evt in ("step_error", "task_error", "site_unreachable", "captcha_failed", "error_pause"):
+                # 告警：瑞数反爬 400 全局熔断 / 步骤错误 / 任务错误 / 站点不可达 / 错误弹窗暂停
+                if evt == "ruishu_fuse_tripped":
+                    err = data.get("reason") or data.get("message") or "触发瑞数反爬 400，已紧急熔断"
+                    diag_path = data.get("diag_zip_path") or data.get("diag_path") or ""
+                    _log_final_status[:] = ["failed", str(err)[:200]]
+                    service._ctx.state_store.update_execution_log(
+                        exec_id,
+                        status="failed",
+                        reason=_log_final_status[1],
+                        updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"),
+                    )
+                    now_ts = _time.strftime("%Y-%m-%d %H:%M:%S")
+                    alert_text = (
+                        f"## 🛑 紧急：触发瑞数反爬 400（已自动熔断）\n\n"
+                        f"- 任务: {name}\n"
+                        f"- 场站: {data.get('station') or _current_target or '默认'}\n"
+                        f"- 指标: {data.get('indicator') or '?'}\n"
+                        f"- 原因: {str(err)[:500]}\n"
+                        f"- 诊断包: {diag_path or '请点击顶部【下载诊断包】导出'}\n"
+                        f"- 处置: 已阻断后续任务，请把诊断包发给开发人员排查修复后再解除熔断。\n"
+                        f"- 时间: {now_ts}"
+                    )
+                    _asyncio.create_task(
+                        service._ctx.alert.send_alert(
+                            AlertLevel.CRITICAL, alert_text, event_type="ruishu_fuse"
+                        )
+                    )
+                elif evt in ("step_error", "task_error", "site_unreachable", "captcha_failed", "error_pause"):
                     err = data.get("message", "") if evt == "site_unreachable" else ""
                     err = err or data.get("error", "") or data.get("message", "")
                     should_alert = True
@@ -2456,6 +2802,7 @@ def create_app(
                         f"⚠️ 稳定发送失败，已进入补发队列: {delivery_exc}",
                     )
                 try:
+                    from spider_gd.app import prepare_public_wifi_connection, resolve_upload_wifi_interface
                     from spider_gd.gateway.data_upload_flow import maybe_upload_after_run
 
                     def _emit_upload(data: dict) -> None:
@@ -2464,6 +2811,9 @@ def create_app(
                         except Exception:
                             pass
 
+                    if bool(cfg.get("auto_upload")) and str(cfg.get("upload_profile_id") or "").strip():
+                        with contextlib.suppress(Exception):
+                            await run_hardware_blocking(prepare_public_wifi_connection, service._ctx)
                     await maybe_upload_after_run(
                         service._ctx.state_store,
                         profile_id=str(cfg.get("upload_profile_id") or ""),
@@ -2471,9 +2821,10 @@ def create_app(
                         exec_id=exec_id,
                         download_dir=str(dl_dir),
                         before=download_snapshot,
-                        interface_name=str(service._ctx.state_store.get_setting("wifiInterfaceName") or ""),
+                        interface_name=resolve_upload_wifi_interface(service._ctx),
                         on_event=_emit_upload,
                         hardware_lease=hardware_lease,
+                        indicator_waterlines=cfg.get("indicator_waterlines") or None,
                     )
                 except Exception as upload_exc:
                     service._ctx.state_store.append_execution_log_detail(
@@ -2794,6 +3145,12 @@ def create_app(
         settings = service._ctx.state_store.get_all_settings()
         if settings.get("wifiPassword"):
             settings["wifiPassword"] = "******"
+        if settings.get("publicWifiPassword"):
+            settings["publicWifiPassword"] = "******"
+        if settings.get("deliveryEmailPassword"):
+            settings["deliveryEmailPassword"] = "******"
+        if settings.get("deliveryDingtalkSecret"):
+            settings["deliveryDingtalkSecret"] = "******"
         # 上传配置里的密文不走通用设置接口，避免被设置页整包覆盖或展示。
         settings.pop("dataUploadProfiles", None)
         if settings.get("stationProfiles"):
@@ -2809,6 +3166,12 @@ def create_app(
         kv = {str(k): str(v) for k, v in settings.items()}
         if not kv.get("wifiPassword", "").strip():
             kv.pop("wifiPassword", None)
+        if not kv.get("publicWifiPassword", "").strip():
+            kv.pop("publicWifiPassword", None)
+        if not kv.get("deliveryEmailPassword", "").strip():
+            kv.pop("deliveryEmailPassword", None)
+        if not kv.get("deliveryDingtalkSecret", "").strip():
+            kv.pop("deliveryDingtalkSecret", None)
         if "stationProfiles" in kv:
             try:
                 existing = service._ctx.state_store.get_setting("stationProfiles") or ""
@@ -2836,6 +3199,12 @@ def create_app(
         readback = {key: stored.get(key, "") for key in kv}
         if readback.get("wifiPassword"):
             readback["wifiPassword"] = "******"
+        if readback.get("publicWifiPassword"):
+            readback["publicWifiPassword"] = "******"
+        if readback.get("deliveryEmailPassword"):
+            readback["deliveryEmailPassword"] = "******"
+        if readback.get("deliveryDingtalkSecret"):
+            readback["deliveryDingtalkSecret"] = "******"
         return {"status": "ok", "settings": readback}
 
     @app.get("/api/stations/usb-devices")
@@ -3382,6 +3751,268 @@ def create_app(
 
     # ---- 网络路由 API ----
 
+    @app.get("/api/hardware/mode")
+    async def get_hardware_mode() -> dict[str, Any]:
+        """返回当前生效的硬件适配模式（real / virtual）及判定来源。"""
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_mode
+
+        info = resolve_hardware_mode(service._ctx)
+        return {
+            "mode": info.mode,
+            "reason": info.reason,
+            "configured_mode": info.configured_mode,
+            "site_url": info.site_url,
+        }
+
+    @app.post("/api/hardware/self-test")
+    async def hardware_self_test() -> dict[str, Any]:
+        """独立硬件层自检（WiFi / UKey / 工作台 / 双网卡配置），不启动浏览器或交易站点。"""
+        from spider_gd.infrastructure.hardware_provider import run_hardware_self_test
+
+        report = await asyncio.to_thread(run_hardware_self_test, service._ctx)
+        _record_action_log(
+            exec_prefix="hw",
+            name=f"硬件自检（{'纯软件模式' if report.mode == 'virtual' else '真实硬件'}）",
+            log_type="network_route",
+            target_id="hardware_self_test",
+            status="success" if report.ok else "failed",
+            reason="；".join(item.get("summary", "") for item in report.checks[:3]),
+            detail_lines=[
+                f"[{item.get('component')}] {'通过' if item.get('ok') else '未通过'} - {item.get('summary')}"
+                for item in report.checks
+            ],
+        )
+        return {
+            "mode": report.mode,
+            "ok": report.ok,
+            "checks": report.checks,
+        }
+
+    @app.get("/api/preflight/check")
+    async def preflight_check(task_id: str = "") -> dict[str, Any]:
+        """执行前就绪检查（面向无工作站单机用户：提示 WiFi 和 UKey 是否已到位）。"""
+        import sys as _sys
+
+        from spider_gd.core.station_profile import org_name_matches, parse_station_profiles
+        from spider_gd.core.ukey_plan import configured_ukey_ids
+        from spider_gd.infrastructure.hardware_provider import (
+            resolve_hardware_mode,
+            resolve_hardware_provider,
+        )
+
+        def _check() -> dict[str, Any]:
+            hw_info = resolve_hardware_mode(service._ctx)
+            hw_provider = resolve_hardware_provider(service._ctx)
+            settings = service._ctx.state_store.get_all_settings()
+            workbench_on = str(settings.get("workbenchEnabled") or "").strip().lower() in {"1", "true", "yes"}
+            login_mode = str(settings.get("loginMode") or "cert").strip().lower()
+
+            if hw_provider.is_virtual:
+                return {
+                    "ok": True,
+                    "standalone_mode": not workbench_on,
+                    "hardware_mode": "virtual",
+                    "hardware_mode_reason": hw_info.reason,
+                    "current_wifi": hw_provider.current_ssid(),
+                    "ukey_count": len((hw_provider.probe_ukeys() or {}).get("ukeys") or []),
+                    "available_cert_count": len(hw_provider.silent_cert_thumbprints() or set()),
+                    "issues": [],
+                }
+
+            task_cfg = service._ctx.state_store.get_task_config(task_id) if task_id else None
+            from spider_gd.core.ukey_plan import configured_station_mode
+
+            station_mode = configured_station_mode(task_cfg) if task_cfg else "all"
+            stations = parse_station_profiles(str(settings.get("stationProfiles") or ""))
+            task_station_ids = set(configured_ukey_ids(task_cfg)) if task_cfg else set()
+            target_stations = (
+                [st for st in stations if st.id in task_station_ids]
+                if task_station_ids
+                else stations
+            )
+            station_ssid_pairs = [
+                (st.name.strip() or st.wifi_ssid.strip(), st.wifi_ssid.strip())
+                for st in target_stations
+                if st.wifi_ssid.strip()
+            ]
+            expected_ssids = [ssid for _name, ssid in station_ssid_pairs]
+            default_ssid = str(settings.get("wifiSsid") or "").strip()
+            if not expected_ssids and default_ssid:
+                expected_ssids = [default_ssid]
+                station_ssid_pairs = [(default_ssid, default_ssid)]
+
+            iface = str(settings.get("wifiInterfaceName") or "").strip()
+            current_wifi = ""
+            try:
+                current_wifi = hw_provider.current_ssid(iface)
+            except Exception:
+                current_wifi = ""
+
+            scanned_ssids: set[str] = set()
+            try:
+                scanned_ssids = {
+                    item.ssid.strip()
+                    for item in hw_provider.list_wifi_networks(iface)
+                    if getattr(item, "ssid", "") and item.ssid.strip()
+                }
+            except Exception:
+                scanned_ssids = set()
+            visible_ssids = ({current_wifi.strip()} if current_wifi.strip() else set()) | scanned_ssids
+
+            issues: list[dict[str, str]] = []
+
+            # 1. WiFi 优先就绪检查：只要目标随身 WiFi 已连接或能搜到就无需工作台；扫不到时才提示
+            if expected_ssids:
+                if station_mode == "any_one":
+                    # 公有任务：任意一个目标随身 WiFi 搜得到即可
+                    any_ready = any(s in visible_ssids for s in expected_ssids)
+                    if not any_ready and not workbench_on:
+                        issues.append({
+                            "kind": "wifi",
+                            "level": "warning",
+                            "title": "未搜到随身 WiFi",
+                            "detail": (
+                                f"当前 WiFi：{current_wifi or '未连接'}；"
+                                f"未搜到 {' / '.join(expected_ssids[:3])}，请确认随身 WiFi 已开机"
+                            ),
+                        })
+                else:
+                    # 私有/指定场站任务：逐站核对随身 WiFi 是否可见
+                    missing_labels = [
+                        f"{st_name}({ssid})" if st_name != ssid else ssid
+                        for st_name, ssid in station_ssid_pairs
+                        if ssid not in visible_ssids
+                    ]
+                    if missing_labels and not workbench_on:
+                        issues.append({
+                            "kind": "wifi",
+                            "level": "warning",
+                            "title": "部分随身 WiFi 未搜到",
+                            "detail": (
+                                f"未搜到：{', '.join(missing_labels[:4])}"
+                                + (f" 等 {len(missing_labels)} 台" if len(missing_labels) > 4 else "")
+                                + "，请确认已开机"
+                            ),
+                        })
+
+            # 2. Windows 证书登录模式下静默检查 UKey（不弹 PIN）
+            ukey_count = 0
+            available_cert_count = 0
+            if login_mode == "cert" and _sys.platform == "win32":
+                try:
+                    rep = hw_provider.probe_ukeys()
+                    ukeys = rep.get("ukeys") if isinstance(rep, dict) else []
+                    certs = rep.get("certificates") if isinstance(rep, dict) else []
+                    ukey_count = len(ukeys) if isinstance(ukeys, list) else 0
+                    live_thumbs = hw_provider.silent_cert_thumbprints()
+                    if live_thumbs is not None:
+                        available_cert_count = len(live_thumbs)
+                    if ukey_count == 0 and (live_thumbs is None or available_cert_count == 0):
+                        issues.append({
+                            "kind": "ukey",
+                            "level": "warning",
+                            "title": "未检测到 UKey",
+                            "detail": "未识别到已插入的 UKey 或在线私钥",
+                        })
+                    elif target_stations and live_thumbs is not None and isinstance(certs, list):
+                        live_orgs = [
+                            str(c.get("organization") or "")
+                            for c in certs
+                            if isinstance(c, dict)
+                            and str(c.get("thumbprint") or "").lower() in live_thumbs
+                            and str(c.get("organization") or "").strip()
+                        ]
+                        missing_orgs = [
+                            st.name or st.org_name
+                            for st in target_stations
+                            if st.org_name.strip()
+                            and not any(org_name_matches(st.org_name, org) for org in live_orgs)
+                        ]
+                        configured_with_org = [s for s in target_stations if s.org_name.strip()]
+                        if station_mode == "any_one":
+                            # 公有任务：仅在所有候选场站的 UKey 都未就绪时告警
+                            if missing_orgs and configured_with_org and len(missing_orgs) == len(configured_with_org):
+                                issues.append({
+                                    "kind": "ukey",
+                                    "level": "warning",
+                                    "title": "当前 UKey 与任务场站不匹配",
+                                    "detail": f"未检测到任何可用场站证书私钥（期望 {', '.join(missing_orgs[:3])}）",
+                                })
+                        elif missing_orgs:
+                            # 私有/指定场站任务：全部缺失或部分缺失均明确点名提示
+                            all_missing = bool(configured_with_org) and len(missing_orgs) == len(configured_with_org)
+                            issues.append({
+                                "kind": "ukey",
+                                "level": "warning",
+                                "title": "当前 UKey 与任务场站不匹配" if all_missing else "部分场站 UKey 未就绪",
+                                "detail": (
+                                    f"缺少 {', '.join(missing_orgs[:4])}"
+                                    + (f" 等 {len(missing_orgs)} 个场站" if len(missing_orgs) > 4 else "")
+                                    + " 的在线证书私钥，请确认对应 UKey 已插入"
+                                ),
+                            })
+                except Exception:
+                    pass
+            elif login_mode == "cert" and _sys.platform == "darwin":
+                try:
+                    rep = hw_provider.probe_ukeys()
+                    devs = rep.get("devices") if isinstance(rep, dict) else []
+                    ukeys = rep.get("ukeys") if isinstance(rep, dict) else []
+                    dev_list = devs if isinstance(devs, list) else []
+                    ukey_count = len(ukeys) if isinstance(ukeys, list) else 0
+                    bound_targets = [
+                        st for st in target_stations
+                        if st.device_id.strip() and not st.device_id.strip().upper().startswith("VIRTUAL-")
+                    ]
+                    if bound_targets:
+                        missing_bound: list[str] = []
+                        matched_bound = 0
+                        for st in bound_targets:
+                            bid = st.device_id.strip().lower()
+                            hit = any(
+                                isinstance(d, dict) and (
+                                    bid == str(d.get("id") or "").lower()
+                                    or bid in str(d.get("id") or "").lower()
+                                    or bid == f"{str(d.get('vid') or '').lower()}:{str(d.get('pid') or '').lower()}"
+                                )
+                                for d in dev_list
+                            )
+                            if hit:
+                                matched_bound += 1
+                            else:
+                                missing_bound.append(st.name or st.device_id)
+                        ukey_count = max(ukey_count, matched_bound)
+                        if station_mode == "any_one":
+                            if matched_bound == 0:
+                                issues.append({
+                                    "kind": "ukey",
+                                    "level": "warning",
+                                    "title": "未检测到已绑定的 USB / UKey 设备",
+                                    "detail": f"期望接入 {', '.join(missing_bound[:3])} 绑定的设备，请确认已插入 Mac USB 口",
+                                })
+                        elif missing_bound:
+                            issues.append({
+                                "kind": "ukey",
+                                "level": "warning",
+                                "title": "部分场站绑定的 USB / UKey 未接入",
+                                "detail": f"未检测到 {', '.join(missing_bound[:4])} 绑定的设备，请确认已插入",
+                            })
+                except Exception:
+                    pass
+
+            return {
+                "ok": len(issues) == 0,
+                "standalone_mode": not workbench_on,
+                "hardware_mode": hw_info.mode,
+                "hardware_mode_reason": hw_info.reason,
+                "current_wifi": current_wifi,
+                "ukey_count": ukey_count,
+                "available_cert_count": available_cert_count,
+                "issues": issues,
+            }
+
+        return await asyncio.to_thread(_check)
+
     @app.get("/api/network/interfaces")
     async def list_interfaces() -> dict[str, Any]:
         """列出系统可用网络接口（Windows: Get-NetAdapter → wmic 兜底, 其他: ifconfig）。"""
@@ -3489,6 +4120,67 @@ def create_app(
                     if not error:
                         error = f"netsh 异常: {e}"
                     logger.warning("获取网络接口失败 (netsh): {}", e)
+        elif _plat.system() == "Darwin":
+            try:
+                # 1) 优先用 networksetup -listallhardwareports 读取真实物理/USB/Wi-Fi 硬件端口
+                ports_res = run_capture(["networksetup", "-listallhardwareports"], timeout=6)
+                port_map: dict[str, str] = {}
+                port_order: list[str] = []
+                cur_port = ""
+                if ports_res.returncode == 0 and ports_res.stdout:
+                    for raw_line in ports_res.stdout.splitlines():
+                        line = raw_line.strip()
+                        if line.startswith("Hardware Port:"):
+                            cur_port = line.split(":", 1)[1].strip()
+                        elif line.startswith("Device:") and cur_port:
+                            dev = line.split(":", 1)[1].strip()
+                            if dev and dev not in port_map:
+                                port_map[dev] = cur_port
+                                port_order.append(dev)
+                            cur_port = ""
+
+                # 2) 用 ifconfig 获取每个设备的真实活跃状态与 IPv4
+                if_res = run_capture(["ifconfig"], timeout=5)
+                dev_status: dict[str, str] = {}
+                dev_ip: dict[str, str] = {}
+                cur_dev = ""
+                for raw_line in (if_res.stdout or "").splitlines():
+                    if raw_line and not raw_line.startswith(("\t", " ")):
+                        cur_dev = raw_line.split(":", 1)[0].strip()
+                        dev_status.setdefault(cur_dev, "Down")
+                    elif cur_dev:
+                        s = raw_line.strip()
+                        if s.startswith("status:"):
+                            st = s.split(":", 1)[1].strip().lower()
+                            dev_status[cur_dev] = "Up" if st == "active" else "Down"
+                        elif s.startswith("inet "):
+                            parts = s.split()
+                            if len(parts) >= 2 and not parts[1].startswith(("127.", "169.254.")):
+                                dev_ip[cur_dev] = parts[1]
+                                dev_status[cur_dev] = "Up"
+
+                for idx, dev in enumerate(port_order, start=1):
+                    label = port_map[dev]
+                    ip_val = dev_ip.get(dev, "")
+                    status = dev_status.get(dev, "Down")
+                    desc = f"{label} ({ip_val})" if ip_val else label
+                    interfaces.append({
+                        "name": dev,
+                        "desc": desc,
+                        "status": status,
+                        "index": idx,
+                    })
+                # 活跃接口（且 Wi-Fi 优先）排在前面
+                interfaces.sort(
+                    key=lambda it: (
+                        0 if it["status"] == "Up" else 1,
+                        0 if "wi-fi" in it["desc"].lower() else 1,
+                        it["index"],
+                    )
+                )
+            except Exception as e:
+                error = f"macOS 网卡读取异常: {e}"
+                logger.warning("获取 macOS 网络接口失败: {}", e)
         else:
             try:
                 result = run_capture(["ifconfig"], timeout=5)
@@ -3579,20 +4271,68 @@ def create_app(
         service._ctx.state_store.save_route_rules(rules)
         return {"status": "ok"}
 
+    def _record_action_log(
+        *,
+        exec_prefix: str,
+        name: str,
+        log_type: str,
+        target_id: str,
+        status: str,
+        reason: str = "",
+        detail_lines: list[str] | None = None,
+    ) -> None:
+        """把导出、双网卡校验、WiFi 测试、工作台联动等操作统一写入执行日志。"""
+        try:
+            now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            exec_id = f"{exec_prefix}_{uuid.uuid4().hex[:12]}"
+            detail_log = "\n".join(str(line) for line in (detail_lines or []) if str(line).strip())
+            service._ctx.state_store.create_execution_log(
+                ExecutionLogRecord(
+                    exec_id=exec_id,
+                    name=name,
+                    type=log_type,
+                    target_id=target_id,
+                    status=status,
+                    reason=(reason or "")[:260],
+                    detail_log=detail_log,
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+            )
+        except Exception as exc:
+            logger.debug(f"记录操作执行日志失败 ({log_type}/{name}): {exc}")
+
     @app.post("/api/network/wifi/test")
     async def test_wifi_connection() -> dict[str, Any]:
-        """按当前设置尝试连接目标 WiFi。"""
-        from spider_gd.app import prepare_wifi_connection
+        """按当前设置尝试连接目标 WiFi（同时支持随身 WiFi 与办公 WiFi）。"""
+        from spider_gd.app import prepare_public_wifi_connection, prepare_wifi_connection
         from spider_gd.infrastructure.hardware_lease import (
             HardwareBusyError,
             hardware_operation,
             run_hardware_blocking,
         )
 
+        def _run_both():
+            priv_ok, priv_msg, priv_details = prepare_wifi_connection(service._ctx)
+            pub_ok, pub_msg, pub_details = prepare_public_wifi_connection(service._ctx)
+            details = [*priv_details, *pub_details]
+            if pub_details or not pub_ok:
+                msg = f"{priv_msg}；{pub_msg}"
+            else:
+                msg = priv_msg
+            return priv_ok and pub_ok, msg, details
+
         try:
             with hardware_operation():
-                ok, message, details = await run_hardware_blocking(
-                    prepare_wifi_connection, service._ctx
+                ok, message, details = await run_hardware_blocking(_run_both)
+                _record_action_log(
+                    exec_prefix="net",
+                    name="WiFi 连接测试",
+                    log_type="network_route",
+                    target_id="wifi_test",
+                    status="success" if ok else "failed",
+                    reason=message,
+                    detail_lines=[f"结果: {'成功' if ok else '失败'} - {message}", *details],
                 )
                 return {
                     "ok": ok,
@@ -3602,25 +4342,265 @@ def create_app(
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.get("/api/network/wifi/current")
-    async def get_current_wifi() -> dict[str, str]:
-        """只读取当前 WiFi 名称，不触发附近网络扫描。"""
-        from spider_gd.infrastructure.network import WifiConnector
+    @app.post("/api/network/wifi/switch-test")
+    async def test_wifi_switch(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """逐站测试随身 WiFi 切换链路（扫描 → 扫不到则工作台唤醒 → 切网 → 等待 DHCP → 验证外网）。"""
+        import time as _time
+
+        from spider_gd.app import build_workbench_client, prepare_public_wifi_connection
+        from spider_gd.core.station_profile import parse_station_profiles
+        from spider_gd.infrastructure.hardware_lease import (
+            HardwareBusyError,
+            hardware_operation,
+            run_hardware_blocking,
+        )
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+        from spider_gd.infrastructure.network.wifi_connector import (
+            WifiConnectOptions,
+            WifiConnector,
+            wait_for_interface_ip_ready,
+        )
+
+        payload = body or {}
+        want_ids = {str(x).strip() for x in (payload.get("station_ids") or []) if str(x).strip()}
+
+        def _run_switch_test() -> dict[str, Any]:
+            store = service._ctx.state_store
+            hw_provider = resolve_hardware_provider(service._ctx)
+            workbench = build_workbench_client(service._ctx, require_enabled=True)
+            iface = str(store.get_setting("wifiInterfaceName") or "").strip()
+            try:
+                timeout_sec = max(5, int(str(store.get_setting("wifiConnectTimeoutSec") or "30").strip()))
+            except ValueError:
+                timeout_sec = 30
+
+            targets: list[dict[str, str]] = []
+            try:
+                profiles = parse_station_profiles(str(store.get_setting("stationProfiles") or ""))
+            except Exception:
+                profiles = []
+            for st in profiles:
+                if want_ids and st.id not in want_ids and st.name not in want_ids:
+                    continue
+                if st.wifi_ssid.strip():
+                    targets.append({
+                        "id": st.id,
+                        "name": st.name or st.wifi_ssid.strip(),
+                        "ssid": st.wifi_ssid.strip(),
+                        "password": st.wifi_password or "",
+                    })
+            if not targets:
+                default_ssid = str(store.get_setting("wifiSsid") or "").strip()
+                if default_ssid:
+                    targets.append({
+                        "id": "default",
+                        "name": "默认随身 WiFi",
+                        "ssid": default_ssid,
+                        "password": str(store.get_setting("wifiPassword") or ""),
+                    })
+            if not targets:
+                return {
+                    "ok": False,
+                    "mode": hw_provider.mode,
+                    "passed": 0,
+                    "total": 0,
+                    "message": "尚未配置任何随身 WiFi（请在「站点与场站」添加场站或填写默认随身 WiFi）",
+                    "results": [],
+                    "public_wifi": {"ok": True, "message": ""},
+                }
+
+            results: list[dict[str, Any]] = []
+            for item in targets:
+                t0 = _time.monotonic()
+                woke = False
+                ip_info = ""
+                if hw_provider.is_virtual:
+                    ok_one, msg_one = hw_provider.connect_station_wifi(
+                        station_name=item["name"],
+                        ssid=item["ssid"],
+                        password=item["password"],
+                        interface_name=iface,
+                        workbench_client=workbench,
+                    )
+                    woke = "唤醒" in msg_one and ok_one
+                    ip_info = "127.0.0.1（纯软件模式）" if ok_one else ""
+                else:
+                    connector = WifiConnector()
+                    cur = ""
+                    try:
+                        cur = connector.current_ssid(iface) if iface else connector.current_ssid()
+                    except Exception:
+                        cur = ""
+                    visible: set[str] = {cur} if cur else set()
+                    if cur != item["ssid"]:
+                        try:
+                            nets = connector.list_networks(iface) if iface else connector.list_networks()
+                            visible.update(n.ssid.strip() for n in nets if n.ssid)
+                        except Exception:
+                            pass
+                    wake_note = ""
+                    if item["ssid"] not in visible and workbench is not None:
+                        try:
+                            wres = workbench.wake_by_ssid(
+                                item["ssid"], name=item["name"], wifi_password=item["password"]
+                            )
+                            woke = bool(getattr(wres, "ok", False))
+                            wake_note = f"工作台唤醒({getattr(wres, 'message', '') or getattr(wres, 'status', '')}) → "
+                        except Exception as exc:
+                            wake_note = f"工作台唤醒异常({exc}) → "
+                    conn_res = connector.prepare(
+                        WifiConnectOptions(
+                            ssid=item["ssid"],
+                            password=item["password"],
+                            interface_name=iface,
+                            timeout_sec=timeout_sec,
+                        )
+                    )
+                    ok_one = bool(conn_res.ok)
+                    if ok_one and iface:
+                        ip_ok, ip_msg = wait_for_interface_ip_ready(iface, timeout_sec=8.0)
+                        ip_info = ip_msg
+                        if not ip_ok:
+                            ok_one = False
+                            msg_one = f"{wake_note}{conn_res.message}；{ip_msg}"
+                        else:
+                            msg_one = f"{wake_note}{conn_res.message}" + (f"（{ip_msg}）" if ip_msg else "")
+                    else:
+                        msg_one = f"{wake_note}{conn_res.message or conn_res.error}"
+                elapsed_ms = int((_time.monotonic() - t0) * 1000)
+                results.append({
+                    "id": item["id"],
+                    "name": item["name"],
+                    "ssid": item["ssid"],
+                    "ok": ok_one,
+                    "woke_by_workbench": woke,
+                    "ip_info": ip_info,
+                    "elapsed_ms": elapsed_ms,
+                    "message": msg_one,
+                })
+
+            pub_ok, pub_msg, _ = prepare_public_wifi_connection(service._ctx)
+            passed = sum(1 for r in results if r["ok"])
+            total = len(results)
+            overall_ok = passed == total and pub_ok
+            summary = f"随身 WiFi 切换测试：{passed}/{total} 个场站通过" + (
+                "" if pub_ok else f"；办公 WiFi 异常：{pub_msg}"
+            )
+            return {
+                "ok": overall_ok,
+                "mode": hw_provider.mode,
+                "passed": passed,
+                "total": total,
+                "message": summary,
+                "results": results,
+                "public_wifi": {"ok": pub_ok, "message": pub_msg},
+            }
 
         try:
-            return {"ssid": WifiConnector().current_ssid(), "error": ""}
+            with hardware_operation():
+                res = await run_hardware_blocking(_run_switch_test)
+            detail_lines = [res["message"]]
+            for r in res.get("results") or []:
+                mark = "✅" if r["ok"] else "❌"
+                detail_lines.append(
+                    f"{mark} {r['name']} ({r['ssid']}): {r['message']} [{r['elapsed_ms']}ms]"
+                )
+            _record_action_log(
+                exec_prefix="net",
+                name="多场站 WiFi 切换测试",
+                log_type="network_route",
+                target_id="wifi_switch_test",
+                status="success" if res.get("ok") else "failed",
+                reason=str(res.get("message") or ""),
+                detail_lines=detail_lines,
+            )
+            return res
+        except HardwareBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/network/wifi/current")
+    async def get_current_wifi() -> dict[str, Any]:
+        """只读取当前 WiFi 名称与链路状态，不触发附近网络扫描（双无线网卡时优先读取专网网卡）。"""
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+        from spider_gd.infrastructure.network.wifi_connector import WifiConnector
+
+        try:
+            hw_provider = resolve_hardware_provider(service._ctx)
+            iface = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
+            ssid = hw_provider.current_ssid(iface)
+            wifi_iface = iface
+            if not ssid and iface:
+                fallback_ssid = hw_provider.current_ssid("")
+                if fallback_ssid:
+                    ssid = fallback_ssid
+                    wifi_iface = ""
+            connected = bool(ssid)
+            privacy_redacted = False
+            wifi_ip = ""
+            if not ssid and not hw_provider.is_virtual:
+                mac_info = WifiConnector().macos_wifi_status(iface)
+                if mac_info.get("connected"):
+                    connected = True
+                    privacy_redacted = bool(mac_info.get("privacy_redacted", True))
+                    wifi_ip = str(mac_info.get("ip") or "")
+                    wifi_iface = str(mac_info.get("interface") or iface)
+            pub_ssid = ""
+            net_type = str(service._ctx.state_store.get_setting("publicNetworkType") or "ethernet").strip().lower()
+            pub_iface = str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
+            if net_type == "wifi" and pub_iface and not hw_provider.is_virtual:
+                with contextlib.suppress(Exception):
+                    pub_ssid = hw_provider.current_ssid(pub_iface)
+            return {
+                "ssid": ssid,
+                "public_ssid": pub_ssid,
+                "connected": connected,
+                "privacy_redacted": privacy_redacted,
+                "ip": wifi_ip,
+                "interface": wifi_iface,
+                "error": "",
+            }
         except Exception as exc:
-            return {"ssid": "", "error": str(exc)}
+            return {
+                "ssid": "",
+                "public_ssid": "",
+                "connected": False,
+                "privacy_redacted": False,
+                "ip": "",
+                "interface": "",
+                "error": str(exc),
+            }
 
     @app.get("/api/network/wifi/networks")
-    async def list_wifi_networks(interface_name: str = "") -> dict[str, Any]:
-        """扫描附近可用 WiFi，供设置页选择目标 SSID。"""
+    async def list_wifi_networks(interface_name: str = "", real_only: bool = False) -> dict[str, Any]:
+        """扫描附近可用 WiFi，供设置页选择目标 SSID。
+
+        当 ``real_only=True``（如「外网网卡 → 办公 WiFi」）时，始终扫描本机真实无线网卡，
+        即使站点指向本地模拟站也不返回虚拟工作台热点。
+        """
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
         from spider_gd.infrastructure.network import WifiConnector
 
+        def _scan() -> tuple[list[Any], str]:
+            if real_only:
+                iface = (
+                    interface_name.strip()
+                    or str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
+                )
+                return WifiConnector().scan_networks(iface)
+            hw_provider = resolve_hardware_provider(service._ctx)
+            iface = (
+                interface_name.strip()
+                or str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
+            )
+            nets = hw_provider.list_wifi_networks(iface)
+            try:
+                cur = hw_provider.current_ssid(iface)
+            except Exception:
+                cur = ""
+            return nets, cur
+
         try:
-            connector = WifiConnector()
-            networks = connector.list_networks(interface_name)
-            current_ssid = connector.current_ssid(interface_name)
+            networks, current_ssid = await asyncio.to_thread(_scan)
             return {
                 "networks": [
                     {
@@ -3698,6 +4678,22 @@ def create_app(
                 )
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _record_action_log(
+            exec_prefix="wb",
+            name=f"工作台唤醒：{name or ssid or '未命名'}",
+            log_type="workbench",
+            target_id=req.station_id.strip() or ssid or name or "workbench_wake",
+            status="success" if res.ok else "failed",
+            reason=res.message or (f"槽位 {res.slot_id} 已唤醒" if res.ok else "唤醒失败"),
+            detail_lines=[
+                f"场站/名称: {name or '-'}",
+                f"目标 SSID: {res.ssid or ssid or '-'}",
+                f"通信通道: {res.transport or '-'}",
+                f"命中槽位: {res.slot_id if res.slot_id is not None else '-'}",
+                f"信号 RSSI: {res.rssi if res.rssi is not None else '-'}",
+                f"状态: {res.status} / {res.message}",
+            ],
+        )
         return {
             "ok": res.ok,
             "status": res.status,
@@ -3723,10 +4719,28 @@ def create_app(
         try:
             with hardware_operation():
                 data = await run_hardware_blocking(client.wake_all)
+            _record_action_log(
+                exec_prefix="wb",
+                name="工作台一键唤醒全部 WiFi",
+                log_type="workbench",
+                target_id="workbench_wake_all",
+                status="success",
+                reason="已向工作台下发全槽唤醒指令",
+                detail_lines=[json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "ok"],
+            )
             return {"ok": True, "data": data, "error": ""}
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            _record_action_log(
+                exec_prefix="wb",
+                name="工作台一键唤醒全部 WiFi",
+                log_type="workbench",
+                target_id="workbench_wake_all",
+                status="failed",
+                reason=str(exc),
+                detail_lines=[f"错误: {exc}"],
+            )
             return {"ok": False, "data": None, "error": str(exc)}
 
     @app.post("/api/workbench/discover")
@@ -3743,10 +4757,28 @@ def create_app(
         try:
             with hardware_operation():
                 data = await run_hardware_blocking(client.discover_slots, wait=wait)
+            _record_action_log(
+                exec_prefix="wb",
+                name="工作台全槽动态认槽",
+                log_type="workbench",
+                target_id="workbench_discover",
+                status="success",
+                reason="已触发工作台全槽动态认槽",
+                detail_lines=[json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "ok"],
+            )
             return {"ok": True, "data": data, "error": ""}
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            _record_action_log(
+                exec_prefix="wb",
+                name="工作台全槽动态认槽",
+                log_type="workbench",
+                target_id="workbench_discover",
+                status="failed",
+                reason=str(exc),
+                detail_lines=[f"错误: {exc}"],
+            )
             return {"ok": False, "data": None, "error": str(exc)}
 
     @app.post("/api/workbench/sync-profiles")
@@ -3765,25 +4797,46 @@ def create_app(
                 service._ctx.state_store.get_setting("stationProfiles") or ""
             )
         except ValueError as exc:
+            _record_action_log(
+                exec_prefix="wb",
+                name="同步场站档案到工作台",
+                log_type="workbench",
+                target_id="workbench_sync_profiles",
+                status="failed",
+                reason=str(exc),
+                detail_lines=[f"场站配置解析失败: {exc}"],
+            )
             return {"ok": False, "count": 0, "error": str(exc)}
         client = build_workbench_client(service._ctx, require_enabled=False)
         try:
             with hardware_operation():
                 data = await run_hardware_blocking(client.sync_profiles, profiles)
-            return {"ok": True, "count": int(data.get("count", len(profiles))), "data": data, "error": ""}
+            synced_count = int(data.get("count", len(profiles)))
+            _record_action_log(
+                exec_prefix="wb",
+                name="同步场站档案到工作台",
+                log_type="workbench",
+                target_id="workbench_sync_profiles",
+                status="success",
+                reason=f"已同步 {synced_count} 条场站档案到工作台",
+                detail_lines=[f"场站数: {synced_count}", json.dumps(data, ensure_ascii=False, indent=2)],
+            )
+            return {"ok": True, "count": synced_count, "data": data, "error": ""}
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            _record_action_log(
+                exec_prefix="wb",
+                name="同步场站档案到工作台",
+                log_type="workbench",
+                target_id="workbench_sync_profiles",
+                status="failed",
+                reason=str(exc),
+                detail_lines=[f"错误: {exc}"],
+            )
             return {"ok": False, "count": 0, "data": None, "error": str(exc)}
 
     # ---- 数据总览热力矩阵与框选打包 ----
-
-    class OverviewPackRequest(BaseModel):
-        items: list[dict[str, Any]]
-        target_path: str
-        mode: str = "zip"
-        layout: str = "station_indicator"
-        filename: str = ""
 
     @app.get("/api/overview/matrix")
     async def overview_matrix(
@@ -3830,6 +4883,39 @@ def create_app(
             max_rows=limit,
         )
 
+    def _log_overview_pack_result(req: OverviewPackRequest, res: dict[str, Any]) -> None:
+        ok = bool(res.get("ok"))
+        count = int(res.get("count", 0) or 0)
+        missing = res.get("missing") or []
+        output = str(res.get("output") or "")
+        err = str(res.get("error") or "")
+        action_label = "打包 ZIP" if req.mode == "zip" else "导出文件夹"
+        reason = (
+            f"成功导出 {count} 个文件" + (f"（跳过缺失 {len(missing)} 个）" if missing else "")
+            if ok
+            else (err or "打包导出失败")
+        )
+        detail_lines = [
+            f"方式: {action_label}（目录布局: {req.layout}）",
+            f"目标目录: {req.target_path.strip()}",
+            f"请求项数: {len(req.items)}，成功写入: {count}",
+        ]
+        if output:
+            detail_lines.append(f"输出位置: {output}")
+        if missing:
+            detail_lines.append(f"缺失跳过 ({len(missing)}): " + "、".join(str(m) for m in missing[:20]))
+        if err:
+            detail_lines.append(f"错误: {err}")
+        _record_action_log(
+            exec_prefix="pack",
+            name=f"数据总览{action_label}（{len(req.items)} 项）",
+            log_type="overview_pack",
+            target_id=req.mode or "zip",
+            status="success" if ok else "failed",
+            reason=reason,
+            detail_lines=detail_lines,
+        )
+
     @app.post("/api/overview/pack")
     async def overview_pack(req: OverviewPackRequest) -> dict[str, Any]:
         """将总览热力图框选的本地最新文件打包为 ZIP 或导出到用户选定的目录。"""
@@ -3842,7 +4928,7 @@ def create_app(
         if not target.is_absolute():
             raise HTTPException(status_code=400, detail="导出路径必须是绝对路径")
 
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             pack_overview_files,
             req.items,
             target_path=target,
@@ -3850,9 +4936,11 @@ def create_app(
             layout=req.layout,
             filename=req.filename.strip(),
         )
+        _log_overview_pack_result(req, res)
+        return res
 
     @app.post("/api/overview/pack/stream")
-    async def overview_pack_stream(req: OverviewPackRequest) -> StreamingResponse:
+    async def overview_pack_stream(req: OverviewPackRequest):
         """流式 SSE 打包/导出接口，实时回传每个文件的处理进度。"""
         from spider_gd.core.overview_matrix import iter_pack_overview_files
 
@@ -3866,6 +4954,7 @@ def create_app(
         async def event_stream():
             queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             loop = asyncio.get_running_loop()
+            done_event: dict[str, Any] | None = None
 
             def _worker() -> None:
                 try:
@@ -3891,16 +4980,186 @@ def create_app(
                     ev = await queue.get()
                     if ev is None:
                         break
+                    if ev.get("event") == "done":
+                        done_event = ev
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             finally:
                 await fut
+                if done_event is not None:
+                    _log_overview_pack_result(req, done_event)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.get("/api/ops/config")
+    async def get_ops_config() -> dict[str, Any]:
+        """读取集中式高级与运维热配置、维护时段实时状态及缓存/冷却计数。"""
+        from spider_gd.core.runtime_ops import (
+            DEFAULT_RUNTIME_OPS,
+            check_maintenance_window,
+            load_runtime_ops_config,
+        )
+
+        store = service._ctx.state_store
+        cfg = load_runtime_ops_config(store)
+        mw = check_maintenance_window(cfg, include_lead=True)
+        cache_count = store.count_file_inspect_cache() if hasattr(store, "count_file_inspect_cache") else 0
+        cooldowns = store.list_gap_cooldowns() if hasattr(store, "list_gap_cooldowns") else []
+        confirmed_count = sum(1 for item in cooldowns if item.get("confirmed"))
+        return {
+            "config": cfg.to_api_dict(),
+            "defaults": DEFAULT_RUNTIME_OPS.to_api_dict(),
+            "maintenance_status": mw,
+            "cache_count": cache_count,
+            "cooldown_count": len(cooldowns),
+            "confirmed_no_data_count": confirmed_count,
+            "hot_reload": True,
+        }
+
+    @app.put("/api/ops/config")
+    async def update_ops_config(body: dict[str, Any]) -> dict[str, Any]:
+        """更新高级与运维参数（全部热生效，无需重启软件）。"""
+        from spider_gd.core.crawler.shared_browser import get_shared_browser
+        from spider_gd.core.overview_matrix import clear_inspect_memory_cache
+        from spider_gd.core.runtime_ops import (
+            check_maintenance_window,
+            load_runtime_ops_config,
+            validate_runtime_ops_patch,
+        )
+
+        store = service._ctx.state_store
+        incoming = body.get("config") if isinstance(body.get("config"), dict) else body
+        current = load_runtime_ops_config(store)
+        validated, errors = validate_runtime_ops_patch(incoming if isinstance(incoming, dict) else {}, current)
+        if errors:
+            raise HTTPException(status_code=400, detail="；".join(errors))
+        if validated:
+            store.save_settings(validated)
+            if "browserAuthPolicy" in validated:
+                with contextlib.suppress(Exception):
+                    get_shared_browser().configure(auth_policy=validated["browserAuthPolicy"])
+            if "indicatorFileAliases" in validated:
+                clear_inspect_memory_cache()
+        updated = load_runtime_ops_config(store)
+        return {
+            "status": "ok",
+            "config": updated.to_api_dict(),
+            "maintenance_status": check_maintenance_window(updated, include_lead=True),
+            "restart_required": False,
+            "updated_keys": list(validated.keys()),
+        }
+
+    @app.post("/api/ops/config/reset")
+    async def reset_ops_config() -> dict[str, Any]:
+        """恢复全部高级与运维参数至默认值（即时热生效）。"""
+        from spider_gd.core.crawler.shared_browser import get_shared_browser
+        from spider_gd.core.overview_matrix import clear_inspect_memory_cache
+        from spider_gd.core.runtime_ops import (
+            DEFAULT_RUNTIME_OPS,
+            check_maintenance_window,
+            load_runtime_ops_config,
+        )
+
+        store = service._ctx.state_store
+        store.save_settings(DEFAULT_RUNTIME_OPS.to_settings_dict())
+        with contextlib.suppress(Exception):
+            get_shared_browser().configure(auth_policy=DEFAULT_RUNTIME_OPS.browser_auth_policy)
+        clear_inspect_memory_cache()
+        updated = load_runtime_ops_config(store)
+        return {
+            "status": "ok",
+            "config": updated.to_api_dict(),
+            "maintenance_status": check_maintenance_window(updated, include_lead=True),
+            "restart_required": False,
+        }
+
+    @app.get("/api/overview/cooldowns")
+    async def list_overview_cooldowns() -> dict[str, Any]:
+        store = service._ctx.state_store
+        items = store.list_gap_cooldowns() if hasattr(store, "list_gap_cooldowns") else []
+        return {"items": items, "total": len(items)}
+
+    @app.delete("/api/overview/cooldowns")
+    async def clear_overview_cooldowns(
+        scope_id: str = "",
+        indicator_id: str = "",
+        period: str = "",
+    ) -> dict[str, Any]:
+        store = service._ctx.state_store
+        if scope_id and indicator_id and period:
+            removed = 1 if store.clear_gap_cooldown(scope_id, indicator_id, period) else 0
+        else:
+            removed = store.clear_all_gap_cooldowns()
+        return {"status": "ok", "removed": removed}
+
+    @app.post("/api/overview/cache/clear")
+    async def clear_overview_cache() -> dict[str, Any]:
+        from spider_gd.core.overview_matrix import clear_inspect_memory_cache
+
+        clear_inspect_memory_cache()
+        removed = service._ctx.state_store.clear_file_inspect_cache()
+        return {"status": "ok", "removed": removed}
+
+    @app.post("/api/overview/stock-scan")
+    async def run_overview_stock_scan(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """存量历史数据目录预检：扫描本地已有文件，报告已识别/损坏/未命中文件。"""
+        from spider_gd.core.overview_matrix import preview_stock_scan
+
+        payload = body or {}
+        days = int(payload.get("days") or 90)
+        dl_dir = (
+            str(service._ctx.state_store.get_setting("downloadDir") or "").strip()
+            or str(service._ctx.settings.storage.data_dir)
+        )
+        return await asyncio.to_thread(
+            preview_stock_scan,
+            service._ctx.state_store,
+            default_download_dir=dl_dir,
+            days=days,
+        )
+
+    @app.post("/api/overview/upload-selected")
+    async def upload_overview_selected(body: dict[str, Any]) -> dict[str, Any]:
+        """从数据总览一键手动补传框选的存量/历史文件到指定上传配置。"""
+        from spider_gd.app import prepare_public_wifi_connection, resolve_upload_wifi_interface
+        from spider_gd.gateway.data_upload_flow import upload_selected_paths
+        from spider_gd.gateway.upload_profiles import get_profile, load_profiles
+        from spider_gd.infrastructure.hardware_lease import HardwareBusyError, run_hardware_blocking
+
+        raw_paths = body.get("paths") or []
+        paths = [str(p).strip() for p in raw_paths if str(p).strip() and Path(str(p).strip()).is_file()]
+        if not paths:
+            raise HTTPException(status_code=400, detail="没有可上传的本地有效文件")
+
+        profile_id = str(body.get("profile_id") or "").strip()
+        profile = get_profile(service._ctx.state_store, profile_id) if profile_id else None
+        if profile is None:
+            enabled_list = [p for p in load_profiles(service._ctx.state_store) if p.enabled]
+            profile = enabled_list[0] if enabled_list else None
+        if profile is None:
+            raise HTTPException(status_code=400, detail="请先在「设置 -> 数据上传」中配置并启用上传目标")
+
+        try:
+            with contextlib.suppress(Exception):
+                await run_hardware_blocking(prepare_public_wifi_connection, service._ctx)
+            res = await upload_selected_paths(
+                service._ctx.state_store,
+                profile,
+                paths,
+                interface_name=resolve_upload_wifi_interface(service._ctx),
+            )
+            return {
+                "ok": bool(res.ok),
+                "message": res.message,
+                "profile_name": profile.name,
+                "uploaded_count": len(paths),
+            }
+        except HardwareBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/network/route-rules/apply")
     async def apply_route_rules() -> dict[str, Any]:
         """应用路由规则到系统：专网动态 DNS → /32 路由 → 专网/公网验证。"""
-        from spider_gd.app import prepare_wifi_connection
+        from spider_gd.app import prepare_public_wifi_connection, prepare_wifi_connection
         from spider_gd.infrastructure.hardware_lease import (
             HardwareBusyError,
             hardware_operation,
@@ -3909,21 +5168,63 @@ def create_app(
         from spider_gd.infrastructure.network import DualNicClosure
 
         def _apply_rules():
+            from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+            hw_provider = resolve_hardware_provider(service._ctx)
+            rules = service._ctx.state_store.list_route_rules()
+            if hw_provider.is_virtual:
+                enabled_rules = [
+                    r for r in rules
+                    if r.get("enabled", True) and str(r.get("domain_pattern", "")).strip()
+                ]
+                return {
+                    "status": "ok",
+                    "applied": len(enabled_rules),
+                    "message": "纯软件模式（虚拟硬件），双网卡校验已模拟通过",
+                    "details": [
+                        f"OK 纯软件模式跳过真实系统路由写入（共 {len(enabled_rules)} 条规则）"
+                    ],
+                    "results": [
+                        {
+                            "domain": str(r.get("domain_pattern") or ""),
+                            "interface_name": str(r.get("interface_name") or "virtual-wlan"),
+                            "status": "ok",
+                            "expected_ssid": str(r.get("expected_ssid") or ""),
+                            "current_ssid": hw_provider.current_ssid(),
+                            "resolved_ips": ["127.0.0.1"],
+                            "stale_ips": [],
+                            "gateway": "127.0.0.1",
+                            "private_ok": True,
+                            "public_ok": True,
+                            "routes_ok": True,
+                            "error": "",
+                        }
+                        for r in enabled_rules
+                    ],
+                }
+
+            pub_ok, pub_msg, pub_details = prepare_public_wifi_connection(service._ctx)
             wifi_ok, wifi_message, wifi_details = prepare_wifi_connection(service._ctx)
+            combined_wifi_details = [*pub_details, *wifi_details]
+            if not pub_ok and not pub_details:
+                combined_wifi_details.insert(0, f"WARN 办公 WiFi: {pub_msg}")
             if not wifi_ok:
                 return {
                     "status": "error",
                     "applied": 0,
                     "message": wifi_message,
-                    "details": wifi_details,
+                    "details": combined_wifi_details,
                     "results": [],
                 }
-            rules = service._ctx.state_store.list_route_rules()
             cache_dir = Path(service._ctx.settings.storage.data_dir) / "network" / "dns_cache"
-            closure = DualNicClosure(cache_dir=cache_dir)
+            public_iface = str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
+            closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
+            if public_iface:
+                closure_kwargs["public_iface"] = public_iface
+            closure = DualNicClosure(**closure_kwargs)
             report = closure.apply_rules(rules)
-            details = [*wifi_details, *report.details]
-            message = f"{wifi_message}；{report.message}" if wifi_details else report.message
+            details = [*combined_wifi_details, *report.details]
+            message = f"{wifi_message}；{report.message}" if combined_wifi_details else report.message
             return {
                 "status": report.status,
                 "applied": report.applied,
@@ -3950,7 +5251,27 @@ def create_app(
 
         try:
             with hardware_operation():
-                return await run_hardware_blocking(_apply_rules)
+                res = await run_hardware_blocking(_apply_rules)
+            detail_lines = list(res.get("details") or [])
+            for item in res.get("results") or []:
+                detail_lines.append(
+                    f"[{item.get('status', '')}] {item.get('domain', '')} "
+                    f"网卡={item.get('interface_name', '')} "
+                    f"路由={'通过' if item.get('routes_ok') else '失败'} "
+                    f"专网={'通过' if item.get('private_ok') else '失败'} "
+                    f"外网={'通过' if item.get('public_ok') else '失败'}"
+                    + (f" ({item.get('error')})" if item.get("error") else "")
+                )
+            _record_action_log(
+                exec_prefix="net",
+                name="双网卡分流应用与闭环校验",
+                log_type="network_route",
+                target_id="route_rules_apply",
+                status="success" if res.get("status") == "ok" else "failed",
+                reason=str(res.get("message") or ""),
+                detail_lines=detail_lines,
+            )
+            return res
         except HardwareBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -4189,8 +5510,10 @@ def create_app(
         if not relative_path:
             relative_path = "/upload/publicData"
 
+        from spider_gd.app import prepare_public_wifi_connection
         from spider_gd.gateway.workshop_uploader import upload_file_to_cloud
 
+        await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
         result = await upload_file_to_cloud(
             upload_base,
             upload_token,
@@ -4198,12 +5521,40 @@ def create_app(
             relative_path=relative_path,
         )
         if result.ok:
+            _record_action_log(
+                exec_prefix="up",
+                name=f"单文件上传：{local_path.name}",
+                log_type="data_upload",
+                target_id=str(local_path),
+                status="success",
+                reason=result.message or f"已上传到 {relative_path}",
+                detail_lines=[
+                    f"本地文件: {local_path}",
+                    f"上传地址: {upload_base}",
+                    f"目标路径: {relative_path}",
+                    f"远端 URL: {result.remote_url or '-'}",
+                ],
+            )
             return {
                 "status": "ok",
                 "message": result.message,
                 "remote_url": result.remote_url,
                 "remote": result.response or {},
             }
+        _record_action_log(
+            exec_prefix="up",
+            name=f"单文件上传：{local_path.name}",
+            log_type="data_upload",
+            target_id=str(local_path),
+            status="failed",
+            reason=result.message or "上传失败",
+            detail_lines=[
+                f"本地文件: {local_path}",
+                f"上传地址: {upload_base}",
+                f"目标路径: {relative_path}",
+                f"错误: {result.message}",
+            ],
+        )
         return {
             "status": "error",
             "message": result.message,
@@ -4235,13 +5586,22 @@ def create_app(
 
     @app.post("/api/upload-profiles/test-upload")
     async def test_upload_profile(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """向接口上传一个小测试文件，不切换 WiFi。"""
+        """向接口上传一个小测试文件，默认沿用双网卡配置的外网（网线或办公 WiFi）。"""
+        from spider_gd.app import prepare_public_wifi_connection
         from spider_gd.gateway.data_upload_flow import run_test_upload
 
         try:
+            await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
             return await run_test_upload(service._ctx.state_store, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _upload_wifi_interface_name() -> str:
+        net_type = str(service._ctx.state_store.get_setting("publicNetworkType") or "ethernet").strip().lower()
+        pub_iface = str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
+        if net_type == "wifi" and pub_iface:
+            return pub_iface
+        return str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
 
     @app.post("/api/upload-profiles/test-wifi")
     async def test_upload_wifi(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -4249,7 +5609,7 @@ def create_app(
         from spider_gd.gateway.data_upload_flow import run_test_wifi
         from spider_gd.infrastructure.hardware_lease import HardwareBusyError, run_hardware_blocking
 
-        interface_name = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "")
+        interface_name = _upload_wifi_interface_name()
         try:
             return await run_hardware_blocking(
                 run_test_wifi,
@@ -4266,6 +5626,7 @@ def create_app(
     @app.post("/api/data-upload/stream")
     async def stream_data_upload(payload: dict[str, Any] = Body(...)):
         """按选定配置上传文件或文件夹，用 SSE 推送整体进度和每个文件的状态。"""
+        from spider_gd.app import prepare_public_wifi_connection
         from spider_gd.gateway.data_upload_flow import iter_upload_events
 
         profile_id = str(payload.get("profileId") or payload.get("profile_id") or "").strip()
@@ -4277,9 +5638,10 @@ def create_app(
         paths = [str(item) for item in raw_paths if str(item).strip()]
         exec_id = str(payload.get("execId") or payload.get("exec_id") or "").strip()
         log_name = str(payload.get("name") or "数据上传").strip() or "数据上传"
-        interface_name = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "")
+        interface_name = _upload_wifi_interface_name()
 
         async def _generate():
+            await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
             async for event in iter_upload_events(
                 service._ctx.state_store,
                 profile_id=profile_id,
@@ -4409,8 +5771,31 @@ def create_app(
         from task_runner import apply_catchup_storage, build_catchup_config, catchup_download_dir
 
         try:
+            task_rows = service._ctx.state_store.list_task_configs()
+        except Exception:
+            logger.exception("读取任务配置失败，补数将不沿用任务存储路径")
+            task_rows = []
+        resolved_login = (body.login or "").strip()
+        if not resolved_login:
+            # 首页右键「重采」等入口未显式传登录流程时，自动从匹配任务或工作流库补齐默认登录流程
+            ind_set = {str(x).strip() for x in (body.indicators or []) if str(x).strip()}
+            for row in task_rows:
+                row_login = str(row.get("login") or "").strip()
+                if not row_login:
+                    continue
+                row_inds = {str(x).strip() for x in (row.get("indicators") or []) if str(x).strip()}
+                if ind_set & row_inds:
+                    resolved_login = row_login
+                    break
+            if not resolved_login:
+                for wf in service._ctx.state_store.list_workflow_configs():
+                    if str(wf.get("type") or "").strip().lower() == "login":
+                        resolved_login = str(wf.get("id") or wf.get("name") or "").strip()
+                        if resolved_login:
+                            break
+        try:
             cfg = build_catchup_config(
-                login=body.login,
+                login=resolved_login,
                 indicators=body.indicators,
                 target_dates=body.target_dates,
                 target_months=body.target_months,
@@ -4422,11 +5807,6 @@ def create_app(
             cfg["auto_upload"] = bool(body.auto_upload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        try:
-            task_rows = service._ctx.state_store.list_task_configs()
-        except Exception:
-            logger.exception("读取任务配置失败，补数将不沿用任务存储路径")
-            task_rows = []
         cfg = apply_catchup_storage(
             cfg,
             task_rows,
@@ -4471,8 +5851,17 @@ def create_app(
         if sb.is_running:
             return {"status": "ok", "message": "浏览器已在运行", "browser": sb.status()}
         try:
-            domain = service._ctx.settings.platform.domain
-            url = f"https://{domain}/portal/#/home"
+            site_url = str(service._ctx.state_store.get_setting("siteUrl") or "").strip()
+            if site_url:
+                if "://" not in site_url:
+                    site_url = f"https://{site_url}"
+                from urllib.parse import urlparse
+
+                parsed_site = urlparse(site_url)
+                url = site_url if parsed_site.path not in {"", "/"} or parsed_site.fragment else f"{site_url.rstrip('/')}/portal/#/home"
+            else:
+                domain = service._ctx.settings.platform.domain
+                url = f"https://{domain}/portal/#/home"
             if sb._config["mode"] != "managed":
                 from spider_gd.core.crawler.shared_browser import default_profile_dir
                 sb.configure(mode="managed", profile_dir=str(default_profile_dir()))
@@ -4494,12 +5883,43 @@ def create_app(
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
+    def _next_scheduled_run_info() -> dict[str, str] | None:
+        sched = getattr(service._ctx, "scheduler", None)
+        inner = getattr(sched, "_scheduler", None)
+        if inner is None:
+            return None
+        try:
+            jobs = inner.get_jobs()
+        except Exception:
+            return None
+        earliest = None
+        for job in jobs:
+            nrt = getattr(job, "next_run_time", None)
+            if nrt is None:
+                continue
+            if earliest is None or nrt < earliest[0]:
+                earliest = (nrt, str(getattr(job, "id", "") or ""))
+        if earliest is None:
+            return None
+        nrt, job_id = earliest
+        return {
+            "job_id": job_id,
+            "next_run_at": nrt.strftime("%Y-%m-%d %H:%M"),
+            "next_run_hhmm": nrt.strftime("%H:%M"),
+        }
+
     @app.get("/api/browser/status")
     async def shared_browser_status() -> dict[str, Any]:
-        """查询共享浏览器状态。"""
+        """查询共享浏览器状态（含瑞数熔断、PIN 防锁卡状态与下次计划时间）。"""
         from spider_gd.core.crawler.shared_browser import get_shared_browser
+        from spider_gd.core.pin_guard import list_tripped_pins
+        from spider_gd.core.ruishu_guard import get_ruishu_fuse
 
-        return get_shared_browser().status()
+        data = get_shared_browser().status()
+        data["ruishu_fuse"] = get_ruishu_fuse(service._ctx.state_store)
+        data["pin_guards"] = list_tripped_pins(service._ctx.state_store)
+        data["next_run"] = _next_scheduled_run_info()
+        return data
 
     @app.post("/api/browser/connect")
     async def connect_browser(body: BrowserConnectionRequest):
@@ -4553,6 +5973,16 @@ def create_app(
         from spider_gd.core.crawler.shared_browser import get_shared_browser
         return await get_shared_browser().check_auth()
 
+    @app.post("/api/browser/pause")
+    async def pause_browser_run(body: BrowserRunControlRequest):
+        """运行中请求手动暂停，任务将在下一个安全步骤挂起等待人工接管。"""
+        from spider_gd.core.crawler.shared_browser import get_shared_browser
+        try:
+            get_shared_browser().request_pause(body.run_id, body.reason)
+            return {"status": "ok"}
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
     @app.post("/api/browser/resume")
     async def resume_browser_run(body: BrowserRunControlRequest):
         from spider_gd.core.crawler.shared_browser import get_shared_browser
@@ -4579,6 +6009,43 @@ def create_app(
             return {"status": "ok"}
         except ValueError as exc:
             return {"status": "error", "message": str(exc)}
+
+    @app.get("/api/security/guards")
+    async def get_security_guards() -> dict[str, Any]:
+        """返回当前生效的瑞数反爬熔断与 U-Key PIN 防锁卡保护状态。"""
+        from spider_gd.core.pin_guard import list_tripped_pins
+        from spider_gd.core.ruishu_guard import get_ruishu_fuse
+
+        return {
+            "ruishu_fuse": get_ruishu_fuse(service._ctx.state_store),
+            "pin_guards": list_tripped_pins(service._ctx.state_store),
+        }
+
+    @app.post("/api/security/ruishu-guard/clear")
+    async def clear_ruishu_fuse_endpoint(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """人工排查修复后解除瑞数熔断；可选同时清空浏览器 Cookie 并刷新。"""
+        from spider_gd.core.crawler.shared_browser import get_shared_browser
+        from spider_gd.core.ruishu_guard import clear_ruishu_guard
+
+        body = payload or {}
+        clear_ruishu_guard(service._ctx.state_store)
+        reset_result: dict[str, Any] | None = None
+        if body.get("reset_cookies"):
+            sb = get_shared_browser()
+            if sb.is_running and not sb._execution_lock.locked():
+                with contextlib.suppress(Exception):
+                    reset_result = await sb.reset_cookies_and_reload()
+        return {"status": "ok", "reset": reset_result}
+
+    @app.post("/api/security/pin-guard/clear")
+    async def clear_pin_guard_endpoint(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """人工核对密码后解除单个或全部场站的 U-Key 防锁卡保护。"""
+        from spider_gd.core.pin_guard import clear_pin_guard
+
+        body = payload or {}
+        station_key = str(body.get("station_key") or "").strip()
+        clear_pin_guard(service._ctx.state_store, station_key)
+        return {"status": "ok", "station_key": station_key}
 
     # ---- 步骤级播放 ----
 

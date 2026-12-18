@@ -38,23 +38,29 @@ async def send_dingtalk(
     secret: str = "",
     title: str = "spider-gd 告警",
     client: httpx.AsyncClient | None = None,
+    retry_attempts: int = 1,
+    retry_delay_sec: float = 0.0,
 ) -> bool:
     """向钉钉群机器人发送 Markdown 消息，返回是否成功。"""
-    url = build_dingtalk_signed_url(webhook, secret) if secret else webhook
     payload = {
         "msgtype": "markdown",
         "markdown": {"title": title, "text": message},
     }
+    attempts = _attempt_count(retry_attempts)
     owns = client is None
     client = client or httpx.AsyncClient(timeout=10)
     try:
-        resp = await client.post(url, json=payload)
-        ok = resp.status_code == 200 and resp.json().get("errcode", 0) == 0
-        if not ok:
-            logger.warning("钉钉发送失败：HTTP {} {}", resp.status_code, resp.text[:200])
-        return ok
-    except Exception as exc:
-        logger.warning("钉钉发送异常：{}", exc)
+        for attempt in range(1, attempts + 1):
+            url = build_dingtalk_signed_url(webhook, secret) if secret else webhook
+            try:
+                resp = await client.post(url, json=payload)
+                ok = resp.status_code == 200 and resp.json().get("errcode", 0) == 0
+                if ok:
+                    return True
+                logger.warning("钉钉发送失败 ({}/{}): HTTP {} {}", attempt, attempts, resp.status_code, resp.text[:200])
+            except Exception as exc:
+                logger.warning("钉钉发送异常 ({}/{}): {}", attempt, attempts, exc)
+            await _sleep_before_retry(attempt, attempts, retry_delay_sec)
         return False
     finally:
         if owns:

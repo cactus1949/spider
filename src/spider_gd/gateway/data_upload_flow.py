@@ -9,6 +9,8 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 from spider_gd.gateway.data_uploader import (
@@ -80,6 +82,85 @@ def replace_profiles(store: object, incoming: list[object]) -> list[dict[str, An
     return public_profiles(save_profiles(store, incoming))
 
 
+def filter_routine_upload_paths(
+    paths: list[str],
+    *,
+    waterlines: dict[str, dict[str, Any]] | None = None,
+    recent_days: int = 7,
+    today: date | None = None,
+) -> tuple[list[str], list[str]]:
+    """按各指标自身水位线（兼容 D-2 / D-1 / D+1 / 月度）区分日常近期产物与历史补旧产物。
+
+    Returns:
+        (routine_paths, historical_paths)
+    """
+    from spider_gd.core.overview_matrix import _extract_date_from_text, _indicator_keywords, _shift_month
+
+    ref = today or date.today()
+    days_win = max(1, int(recent_days or 7))
+    wl_items: list[tuple[list[str], dict[str, Any]]] = []
+    for ind_key, wl in (waterlines or {}).items():
+        if isinstance(wl, dict) and wl.get("cutoff"):
+            wl_items.append((_indicator_keywords(str(ind_key)), wl))
+
+    default_day_cutoff = ref - timedelta(days=1)
+    c_y, c_m = _shift_month(ref, -1)
+    default_month_cutoff = f"{c_y:04d}-{c_m:02d}"
+
+    routine: list[str] = []
+    historical: list[str] = []
+    for raw_path in paths:
+        p = Path(raw_path)
+        d_str, m_str = _extract_date_from_text(p.name)
+        if not d_str and not m_str:
+            d_str, m_str = _extract_date_from_text(str(p))
+        if not d_str and not m_str:
+            # 无日期后缀的汇总/通用文件默认视作日常产物放行
+            routine.append(raw_path)
+            continue
+
+        # 匹配该文件所属指标的水位线（若命中多个则取更早水位以防误伤延迟发布指标如 D-2）
+        name_l = p.name.lower()
+        path_l = str(p).lower()
+        matched_wls: list[dict[str, Any]] = []
+        for kws, wl in wl_items:
+            if any(kw and (kw in name_l or kw in path_l) for kw in kws):
+                matched_wls.append(wl)
+
+        if d_str:
+            try:
+                file_day = date.fromisoformat(d_str)
+            except ValueError:
+                routine.append(raw_path)
+                continue
+            day_cutoffs: list[date] = []
+            for wl in matched_wls:
+                if str(wl.get("date_kind") or "day") != "month":
+                    try:
+                        day_cutoffs.append(date.fromisoformat(str(wl["cutoff"])))
+                    except ValueError:
+                        pass
+            cutoff_d = min(day_cutoffs) if day_cutoffs else default_day_cutoff
+            min_routine_d = cutoff_d - timedelta(days=days_win - 1)
+            if file_day >= min_routine_d:
+                routine.append(raw_path)
+            else:
+                historical.append(raw_path)
+        else:
+            month_cutoffs = [
+                str(wl["cutoff"])[:7]
+                for wl in matched_wls
+                if str(wl.get("date_kind") or "") == "month" and len(str(wl.get("cutoff") or "")) >= 7
+            ]
+            cutoff_ym = min(month_cutoffs) if month_cutoffs else default_month_cutoff
+            if m_str >= cutoff_ym:
+                routine.append(raw_path)
+            else:
+                historical.append(raw_path)
+
+    return routine, historical
+
+
 async def maybe_upload_after_run(
     store: object,
     *,
@@ -94,6 +175,10 @@ async def maybe_upload_after_run(
     client: object | None = None,
     retry_delay_sec: float = 0.5,
     hardware_lease: HardwareLease | None = None,
+    indicator_waterlines: dict[str, dict[str, Any]] | None = None,
+    skip_historical: bool | None = None,
+    recent_days: int | None = None,
+    today: date | None = None,
 ) -> dict[str, Any] | None:
     """采集跑完后，按任务上的上传配置处理本次产物。
 
@@ -162,6 +247,35 @@ async def maybe_upload_after_run(
         offer = _offer(profile.id, exec_id, [], True, True, "本次没有新的产物", profile.name)
         _emit_offer(store, exec_id, offer, on_event)
         return offer
+
+    from spider_gd.core.runtime_ops import load_runtime_ops_config
+
+    ops = load_runtime_ops_config(store)
+    do_skip_hist = ops.auto_upload_skip_historical if skip_historical is None else bool(skip_historical)
+    win_days = ops.auto_upload_recent_days if recent_days is None else int(recent_days)
+    historical_skipped: list[str] = []
+    if do_skip_hist:
+        paths, historical_skipped = filter_routine_upload_paths(
+            paths,
+            waterlines=indicator_waterlines,
+            recent_days=win_days,
+            today=today,
+        )
+        if historical_skipped and paths:
+            _log(
+                store,
+                exec_id,
+                f"⏭️ 自动上传仅推送近期日常产物 {len(paths)} 个，已跳过 {len(historical_skipped)} 个历史补旧文件（保留本地，可在数据总览按需手动补传）",
+            )
+        elif historical_skipped and not paths:
+            msg = f"本次仅补采历史旧数据（{len(historical_skipped)} 个已留存本地），按策略不自动上传，可在数据总览按需手动补传"
+            _log(store, exec_id, f"⏭️ {msg}")
+            offer = _offer(profile.id, exec_id, [], True, True, msg, profile.name)
+            offer["historical_skipped"] = len(historical_skipped)
+            offer["historical_paths"] = historical_skipped
+            _emit_offer(store, exec_id, offer, on_event)
+            return offer
+
     result = await _upload_profile_paths(
         store,
         profile,
@@ -185,6 +299,9 @@ async def maybe_upload_after_run(
         result.message,
         profile.name,
     )
+    if historical_skipped:
+        offer["historical_skipped"] = len(historical_skipped)
+        offer["historical_paths"] = historical_skipped
     _emit_offer(store, exec_id, offer, on_event)
     return offer
 

@@ -16,7 +16,10 @@ async def _with_lab(base_url, tmp_path, steps):
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            try:
+                browser = await p.chromium.launch(headless=True)
+            except Exception:
+                browser = await p.chromium.launch(channel="chrome", headless=True)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(viewport={"width": 1024, "height": 768})
@@ -92,7 +95,10 @@ async def test_hover_opens_submenu_with_moves_only(workflow_mock_server, tmp_pat
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            try:
+                browser = await p.chromium.launch(headless=True)
+            except Exception:
+                browser = await p.chromium.launch(channel="chrome", headless=True)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         page = await browser.new_page(viewport={"width": 1024, "height": 768})

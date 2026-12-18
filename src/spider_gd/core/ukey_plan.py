@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from spider_gd.core.station_profile import (
     StationProfile,
@@ -460,25 +461,68 @@ def prioritize_stations_for_any_one(
     return sorted(stations, key=_rank)
 
 
-def should_reuse_login(*, station_count: int, auth_state: str) -> bool:
-    """一次要跑多个场站时，不把当前页面当成已经登录。
+def prioritize_active_station(
+    stations: Sequence[dict[str, str]],
+    active_session: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """多站轮询前，若专用浏览器已登录其中某个场站，把该站排到首位优先复用，减少无谓重登。"""
+    items = list(stations)
+    if len(items) <= 1 or not isinstance(active_session, dict) or not active_session:
+        return items
+    cur_serial = str(active_session.get("ukey_serial") or "").strip().lower()
+    cur_ssid = str(active_session.get("wifi_ssid") or "").strip()
+    cur_name = str(active_session.get("station_name") or "").strip()
+    if not (cur_serial or cur_ssid or cur_name):
+        return items
 
-    Args:
-        station_count: 这次要执行的场站数。没有场站队列时为 1。
-        auth_state: ``check_auth`` 返回的状态。
+    def _matches(st: dict[str, str]) -> bool:
+        st_serial = str(st.get("device_id") or st.get("ukey_serial") or "").strip().lower()
+        st_ssid = str(st.get("wifi_ssid") or "").strip()
+        st_name = str(st.get("name") or "").strip()
+        compared = 0
+        if cur_serial and st_serial:
+            compared += 1
+            if cur_serial != st_serial:
+                return False
+        if cur_ssid and st_ssid:
+            compared += 1
+            if cur_ssid != st_ssid:
+                return False
+        if cur_name and st_name:
+            compared += 1
+            if cur_name != st_name:
+                return False
+        return compared > 0
 
-    Returns:
-        bool: 可以跳过登录流程时为 True。
+    for idx, st in enumerate(items):
+        if isinstance(st, dict) and _matches(st):
+            if idx == 0:
+                return items
+            return [st, *items[:idx], *items[idx + 1:]]
+    return items
 
-    Examples:
-        >>> should_reuse_login(station_count=2, auth_state="authenticated")
-        False
-        >>> should_reuse_login(station_count=1, auth_state="authenticated")
-        True
+
+def should_reuse_login(
+    *,
+    station_count: int,
+    auth_state: str,
+    station_matched: bool | None = None,
+) -> bool:
+    """判断能否直接复用当前浏览器的登录态。
+
+    - ``station_matched is True``：已确认当前会话正是目标场站（同 U-Key / WiFi），即使多站任务首站也可直接复用。
+    - ``station_matched is False``：当前会话明确属于其他场站，哪怕单站也必须清会话重登。
+    - ``station_matched is None``：未记录活跃场站时沿用保守策略（单站看 ``auth_state``，多站不盲复）。
     """
+    if auth_state != "authenticated":
+        return False
+    if station_matched is True:
+        return True
+    if station_matched is False:
+        return False
     if station_count > 1:
         return False
-    return auth_state == "authenticated"
+    return True
 
 
 def login_page_can_be_skipped(force_login: bool, auth_state: str) -> bool:
@@ -560,14 +604,28 @@ def collect_runtime_plan(
         TaskUKeyPlan: 执行计划。
     """
     present: list[str] = []
+    bound_ids = {
+        str(getattr(st, "device_id", "") or "").strip().lower()
+        for st in stations
+        if str(getattr(st, "device_id", "") or "").strip()
+    }
     try:
         from spider_gd.infrastructure.network.usb_devices import list_usb_devices
 
-        present = [
-            device_id
-            for item in list_usb_devices() if item.ukey_candidate
-            for device_id in (item.device_id, *item.member_ids)
-        ]
+        for item in list_usb_devices():
+            item_ids = (item.device_id, *item.member_ids)
+            vp = f"{item.vid}:{item.pid}".lower() if item.vid and item.pid else ""
+            explicitly_bound = bool(bound_ids) and (
+                (vp and vp in bound_ids)
+                or any(
+                    b in str(cand).lower() or str(cand).lower() == b
+                    for cand in item_ids
+                    for b in bound_ids
+                    if b and not b.startswith("virtual-")
+                )
+            )
+            if item.ukey_candidate or explicitly_bound:
+                present.extend(item_ids)
     except Exception:
         present = []
     certs: list[KnownCert] = []

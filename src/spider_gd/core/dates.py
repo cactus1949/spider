@@ -129,7 +129,7 @@ def weeks_of_month(month_day: date) -> list[date]:
     return weeks
 
 
-def normalize_target_months(values) -> list[date]:
+def normalize_target_months(values, *, reverse: bool = False) -> list[date]:
     """月份入参。接受 YYYY-MM 或任意该月中的一天，结果都落到当月 1 日。"""
     if values is None:
         return []
@@ -155,12 +155,12 @@ def normalize_target_months(values) -> list[date]:
         if current not in seen:
             seen.add(current)
             parsed.append(current)
-    parsed.sort()
+    parsed.sort(reverse=reverse)
     return parsed
 
 
-def normalize_target_dates(values) -> list[date]:
-    """去重并按从早到晚排列。空值跳过，非法日期直接报错。"""
+def normalize_target_dates(values, *, reverse: bool = False) -> list[date]:
+    """去重并按日期排序（默认从早到晚，reverse=True 按最新优先）。空值跳过，非法日期直接报错。"""
     if values is None:
         return []
     if isinstance(values, (str, date)):
@@ -181,11 +181,13 @@ def normalize_target_dates(values) -> list[date]:
         if current not in seen:
             seen.add(current)
             parsed.append(current)
-    parsed.sort()
+    parsed.sort(reverse=reverse)
     return parsed
 
 
-def _normalize_named_periods(raw, normalizer, *, keep_empty: bool = False) -> dict[str, list[date]]:
+def _normalize_named_periods(
+    raw, normalizer, *, keep_empty: bool = False, reverse: bool = False
+) -> dict[str, list[date]]:
     if isinstance(raw, str):
         if not raw.strip():
             return {}
@@ -200,25 +202,25 @@ def _normalize_named_periods(raw, normalizer, *, keep_empty: bool = False) -> di
         name = str(key).strip()
         if not name:
             continue
-        periods = normalizer(value or [])
+        periods = normalizer(value or [], reverse=reverse)
         if periods or keep_empty:
             named[name] = periods
     return named
 
 
-def normalize_output_dates(raw) -> dict[str, list[date]]:
+def normalize_output_dates(raw, *, reverse: bool = False) -> dict[str, list[date]]:
     """补数据时单个导出另选的日期，键是 ``指标::输出key``。空列表表示「不补」。"""
-    return _normalize_named_periods(raw, normalize_target_dates, keep_empty=True)
+    return _normalize_named_periods(raw, normalize_target_dates, keep_empty=True, reverse=reverse)
 
 
-def normalize_indicator_dates(raw) -> dict[str, list[date]]:
+def normalize_indicator_dates(raw, *, reverse: bool = False) -> dict[str, list[date]]:
     """补数据时每个指标自己的日期。空表示这个指标没单独指定。"""
-    return _normalize_named_periods(raw, normalize_target_dates)
+    return _normalize_named_periods(raw, normalize_target_dates, reverse=reverse)
 
 
-def normalize_indicator_months(raw) -> dict[str, list[date]]:
+def normalize_indicator_months(raw, *, reverse: bool = False) -> dict[str, list[date]]:
     """补数据时每个指标自己的月份。结果落到每月 1 日。"""
-    return _normalize_named_periods(raw, normalize_target_months)
+    return _normalize_named_periods(raw, normalize_target_months, reverse=reverse)
 
 
 def normalize_indicator_windows(raw) -> dict[str, tuple[int, int]]:
@@ -507,6 +509,8 @@ def plan_repeat_rounds(
     prefix: str,
     default_dates: list[date],
     output_dates: dict[str, list[date]] | None,
+    *,
+    reverse: bool = False,
 ) -> list[tuple[date, list[int]]]:
     """一个日期循环里各导出可以有自己的日期，返回每天要跑的步骤下标。
 
@@ -526,12 +530,13 @@ def plan_repeat_rounds(
         if output_dates and f"{prefix}.{index}" in output_dates
     }
     if not own:
-        return [(current, everything) for current in default_dates]
+        ordered_defaults = sorted(default_dates, reverse=True) if reverse else list(default_dates)
+        return [(current, everything) for current in ordered_defaults]
 
     def dates_for(index: int) -> list[date]:
         return own.get(index, default_dates)
 
-    days = sorted({current for index in outputs for current in dates_for(index)})
+    days = sorted({current for index in outputs for current in dates_for(index)}, reverse=reverse)
     rounds: list[tuple[date, list[int]]] = []
     for current in days:
         wanted = {index for index in outputs if current in dates_for(index)}

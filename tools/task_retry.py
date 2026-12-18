@@ -18,6 +18,7 @@ class FailureKind(str, Enum):
     RETRYABLE = "retryable"
     LOCAL = "local"
     GATEWAY_400 = "gateway_400"
+    AUTH_EXPIRED = "auth_expired"
     FATAL = "fatal"
 
 
@@ -55,6 +56,11 @@ def classify_failure(reason: str) -> FailureKind:
         return FailureKind.GATEWAY_400
     if "http 400" in lowered or "status 400" in lowered or "status=400" in lowered:
         return FailureKind.GATEWAY_400
+    auth_expired_marks = (
+        "登录态已过期", "会话已失效", "HTTP 401", "http 401", "status=401", "status 401",
+    )
+    if any(mark in text for mark in auth_expired_marks):
+        return FailureKind.AUTH_EXPIRED
     fatal_marks = (
         "证书", "U-Key", "UKey", "ukey", "PIN", "pin错误",
         "登录失败", "登录工作流", "未配置登录",

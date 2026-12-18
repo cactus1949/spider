@@ -47,6 +47,7 @@ class AppContext:
     endpoints: list[EndpointConfig]
     control: object | None = None
     delivery_overrides: dict[str, str] | None = None
+    hardware_provider: Any = None
     _delivery_retry_lock: asyncio.Lock | None = None
     _delivery_retry_lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -152,13 +153,66 @@ def _delivery_alert_channels(
             return _float_setting(str(env_overrides[key] or ""), default)
         return default
 
+    def _build_email_channel() -> dict[str, object] | None:
+        smtp_host = text("deliveryEmailSmtpHost", settings.delivery.email_smtp_host)
+        to_addrs = text("deliveryEmailTo", settings.delivery.email_to)
+        username = text("deliveryEmailUsername", settings.delivery.email_username)
+        from_addr = text("deliveryEmailFrom", settings.delivery.email_from) or username
+        if not smtp_host or not to_addrs or not from_addr:
+            return None
+        return {
+            "type": "smtp_email",
+            "smtp_host": smtp_host,
+            "smtp_port": number("deliveryEmailSmtpPort", settings.delivery.email_smtp_port),
+            "smtp_security": text("deliveryEmailSmtpSecurity", settings.delivery.email_smtp_security) or "auto",
+            "username": username,
+            "password": text("deliveryEmailPassword", settings.delivery.email_password),
+            "from_addr": from_addr,
+            "to_addrs": to_addrs,
+        }
+
+    def _build_wecom_channel() -> dict[str, object] | None:
+        webhook = text("deliveryWecomWebhook", settings.delivery.wecom_webhook)
+        return {"type": "wecom_webhook", "url": webhook} if webhook else None
+
+    def _build_dingtalk_channel() -> dict[str, object] | None:
+        webhook = text("deliveryDingtalkWebhook", settings.delivery.dingtalk_webhook)
+        if not webhook:
+            return None
+        return {
+            "type": "dingtalk_webhook",
+            "url": webhook,
+            "secret": text("deliveryDingtalkSecret", settings.delivery.dingtalk_secret),
+        }
+
+    # 多通道共存开关：邮箱 / 企业微信 / 钉钉可任意组合同时开启推送
+    multi_keys = ("notifyEmailEnabled", "notifyWecomEnabled", "notifyDingtalkEnabled")
+    if any(key in app_settings for key in multi_keys):
+        channels: list[dict[str, object]] = []
+        if flag("notifyEmailEnabled", False):
+            ch = _build_email_channel()
+            if ch:
+                channels.append(ch)
+        if flag("notifyWecomEnabled", False):
+            ch = _build_wecom_channel()
+            if ch:
+                channels.append(ch)
+        if flag("notifyDingtalkEnabled", False):
+            ch = _build_dingtalk_channel()
+            if ch:
+                channels.append(ch)
+        return channels
+
     if not flag("deliveryEnabled", settings.delivery.enabled):
         return []
 
     backend = text("deliveryBackend", settings.delivery.backend).lower().replace("-", "_")
     if backend == "wecom_webhook":
-        webhook = text("deliveryWecomWebhook", settings.delivery.wecom_webhook)
-        return [{"type": "wecom_webhook", "url": webhook}] if webhook else []
+        ch = _build_wecom_channel()
+        return [ch] if ch else []
+    if backend == "dingtalk_webhook":
+        ch = _build_dingtalk_channel()
+        return [ch] if ch else []
     if backend == "serverchan":
         send_key = text("deliveryServerchanSendKey", settings.delivery.serverchan_send_key)
         if not send_key:
@@ -178,6 +232,9 @@ def _delivery_alert_channels(
             "token": token,
             "channel": text("deliveryPushplusChannel", settings.delivery.pushplus_channel),
         }]
+    if backend == "smtp_email":
+        ch = _build_email_channel()
+        return [ch] if ch else []
     if backend == "desktop_wechat":
         target = text("deliveryDesktopWechatTarget", settings.delivery.desktop_wechat_target)
         if not target:
@@ -217,11 +274,88 @@ def _delivery_alert_channels(
     return []
 
 
-def ensure_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
-    """有路由规则时，运行一次动态双网卡闭环预检。"""
+def _has_configured_multi_stations(ctx: AppContext) -> bool:
+    """是否已启用多场站且至少配置了 1 个带随身 WiFi 的场站档案。"""
+    if not _bool_setting(_read_state_setting(ctx, "multiStationEnabled") or "", False):
+        return False
+    raw = (_read_state_setting(ctx, "stationProfiles") or "").strip()
+    if not raw:
+        return False
+    try:
+        from spider_gd.core.station_profile import parse_station_profiles
+
+        return any(st.wifi_ssid.strip() for st in parse_station_profiles(raw))
+    except Exception:
+        return False
+
+
+def resolve_upload_wifi_interface(ctx: AppContext) -> str:
+    """上传通道应使用的无线网卡：办公外网为办公 WiFi 时优先使用办公无线网卡，避免切换专网卡。"""
+    net_type = (_read_state_setting(ctx, "publicNetworkType") or "ethernet").strip().lower()
+    pub_iface = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    if net_type == "wifi" and pub_iface:
+        return pub_iface
+    return (_read_state_setting(ctx, "wifiInterfaceName") or "").strip()
+
+
+def refresh_dual_nic_routes_only(
+    ctx: AppContext, *, active_ssid: str = ""
+) -> tuple[bool, str, list[str]]:
+    """切完场站随身 WiFi 后，仅刷新双网卡 /32 静态路由以适配新网关。"""
+    from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    provider = resolve_hardware_provider(ctx)
+    if provider.is_virtual:
+        return True, "纯软件模式跳过路由刷新", []
+
+    rules = ctx.state_store.list_route_rules()
+    enabled = [
+        dict(r)
+        for r in rules
+        if r.get("enabled", True)
+        and str(r.get("domain_pattern", "")).strip()
+        and str(r.get("interface_name", "")).strip()
+    ]
+    if not enabled:
+        return True, "未配置专网路由规则", []
+
+    if active_ssid.strip():
+        for rule in enabled:
+            rule["expected_ssid"] = active_ssid.strip()
+
+    from spider_gd.infrastructure.network import DualNicClosure
+    from spider_gd.infrastructure.network.wifi_connector import wait_for_interface_ip_ready
+
+    first_iface = str(enabled[0].get("interface_name") or "").strip()
+    if first_iface:
+        ip_ready = wait_for_interface_ip_ready(first_iface, timeout_sec=8.0)
+        if not ip_ready:
+            msg = f"专网卡 {first_iface} 未获取到有效 IPv4 地址（DHCP 超时），暂停写入路由"
+            logger.warning("{}", msg)
+            return False, msg, [f"ERR DHCP: {msg}"]
+
+    cache_dir = Path(ctx.settings.storage.data_dir) / "network" / "dns_cache"
+    public_iface = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
+    if public_iface:
+        closure_kwargs["public_iface"] = public_iface
+    report = DualNicClosure(**closure_kwargs).apply_rules(enabled)
+    return report.status in {"ok", "degraded"}, report.message, report.details
+
+
+def _ensure_real_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
+    """物理硬件模式：有路由规则时，运行一次动态双网卡闭环预检。"""
+    # 办公室网络为办公 WiFi 时，先尝试在办公无线网卡上拉起办公 WiFi（失败不阻断本地采集）
+    pub_ok, pub_msg, pub_details = prepare_public_wifi_connection(ctx)
+    extra_pub_details = pub_details if pub_details else ([] if pub_ok else [f"WARN 办公 WiFi: {pub_msg}"])
+
+    if _has_configured_multi_stations(ctx):
+        return True, "多场站模式由任务逐站连 WiFi 后自动刷新路由", extra_pub_details
+
     wifi_ok, wifi_message, wifi_details = prepare_wifi_connection(ctx)
+    all_wifi_details = [*extra_pub_details, *wifi_details]
     if not wifi_ok:
-        return False, wifi_message, wifi_details
+        return False, wifi_message, all_wifi_details
 
     rules = ctx.state_store.list_route_rules()
     enabled = [
@@ -231,17 +365,31 @@ def ensure_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
         and str(r.get("interface_name", "")).strip()
     ]
     if not enabled:
-        if wifi_details:
-            return True, f"{wifi_message}；未配置专网路由规则，跳过双网卡预检", wifi_details
+        if all_wifi_details:
+            return True, f"{wifi_message}；未配置专网路由规则，跳过双网卡预检", all_wifi_details
         return True, "未配置专网路由规则，跳过双网卡预检", []
 
     from spider_gd.infrastructure.network import DualNicClosure
 
     cache_dir = Path(ctx.settings.storage.data_dir) / "network" / "dns_cache"
-    report = DualNicClosure(cache_dir=cache_dir).apply_rules(enabled)
-    details = [*wifi_details, *report.details]
-    message = f"{wifi_message}；{report.message}" if wifi_details else report.message
+    public_iface = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    closure_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
+    if public_iface:
+        closure_kwargs["public_iface"] = public_iface
+    report = DualNicClosure(**closure_kwargs).apply_rules(enabled)
+    details = [*all_wifi_details, *report.details]
+    message = f"{wifi_message}；{report.message}" if all_wifi_details else report.message
     return report.status in {"ok", "degraded"}, message, details
+
+
+def ensure_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
+    """按当前硬件适配模式执行双网卡预检（纯软件模式自动跳过）。"""
+    from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    provider = resolve_hardware_provider(ctx)
+    if provider.is_virtual:
+        return provider.ensure_dual_nic(ctx)
+    return _ensure_real_dual_nic_ready(ctx)
 
 
 def network_preflight_label(message: str, details: list[str] | None = None) -> str:
@@ -295,14 +443,12 @@ def _float_setting(value: str, default: float) -> float:
 
 
 def build_workbench_client(ctx: AppContext, *, require_enabled: bool = True):
-    """按当前应用设置构造 WifiRack 工作台客户端。未启用时返回 None。"""
-    from spider_gd.infrastructure.network import WorkbenchClient, workbench_config_from_store
+    """按当前硬件适配模式构造工作台客户端（纯软件模式返回虚拟工作台，未启用返回 None）。"""
+    from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
 
-    state_store = getattr(ctx, "state_store", None)
-    cfg = workbench_config_from_store(state_store)
-    if require_enabled and not cfg.enabled:
-        return None
-    return WorkbenchClient(cfg)
+    return resolve_hardware_provider(ctx).build_workbench_client(
+        ctx, require_enabled=require_enabled
+    )
 
 
 def order_station_queue_for_mode(
@@ -311,11 +457,14 @@ def order_station_queue_for_mode(
     *,
     wifi_interface_name: str = "",
     workbench_client: Any = None,
+    hardware_provider: Any = None,
 ) -> list[dict[str, str]]:
     """公有数据模式下优先排当前已连/已在线的场站，减少切网与唤醒耗时。"""
     from spider_gd.core.ukey_plan import normalize_station_mode, prioritize_stations_for_any_one
 
     if normalize_station_mode(station_mode) != "any_one" or len(station_queue) <= 1:
+        return station_queue
+    if hardware_provider is not None and getattr(hardware_provider, "is_virtual", False):
         return station_queue
     current_ssid = ""
     online_ssids: set[str] = set()
@@ -348,7 +497,7 @@ def order_station_queue_for_mode(
     )
 
 
-def prepare_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
+def _prepare_real_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
     enabled = _bool_setting(_read_state_setting(ctx, "wifiAutoConnectEnabled") or "", False)
     if not enabled:
         return True, "未启用自动连接 WiFi", []
@@ -368,6 +517,48 @@ def prepare_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
     from spider_gd.infrastructure.network import WifiConnectOptions, WifiConnector
 
     connector = WifiConnector()
+    if not ssid and _has_configured_multi_stations(ctx):
+        # 多场站模式下未单独填默认 SSID：优先复用当前已连的场站随身 WiFi，
+        # 否则选取当前附近可见的第一个场站随身 WiFi（启用工作台时支持按需唤醒第一个场站）
+        from spider_gd.core.station_profile import parse_station_profiles
+
+        stations = [
+            st for st in parse_station_profiles(_read_state_setting(ctx, "stationProfiles") or "")
+            if st.wifi_ssid.strip()
+        ]
+        if stations:
+            cur = ""
+            try:
+                cur = connector.current_ssid(interface_name) if interface_name else connector.current_ssid()
+            except Exception:
+                cur = ""
+            matched_cur = next((st for st in stations if st.wifi_ssid.strip() == cur), None)
+            if matched_cur is not None:
+                msg = f"当前已连接场站随身 WiFi: {cur}"
+                return True, msg, [msg]
+            visible: set[str] = set()
+            try:
+                nets = (
+                    connector.list_networks(interface_name)
+                    if interface_name
+                    else connector.list_networks()
+                )
+                visible = {item.ssid.strip() for item in nets if item.ssid.strip()}
+            except Exception:
+                visible = set()
+            chosen = next((st for st in stations if st.wifi_ssid.strip() in visible), None)
+            if chosen is None and build_workbench_client(ctx) is not None:
+                chosen = stations[0]
+            if chosen is not None:
+                ssid = chosen.wifi_ssid.strip()
+                password = chosen.wifi_password or ""
+            else:
+                names = " / ".join(st.wifi_ssid.strip() for st in stations[:4])
+                msg = f"未搜到已配置场站的随身 WiFi（{names}），请确认至少一台随身 WiFi 已开机"
+                if fail_on_error:
+                    return False, msg, [f"ERR WiFi: {msg}"]
+                return True, f"{msg}；设置为允许继续", [f"WARN WiFi: {msg}"]
+
     wake_details: list[str] = []
     workbench = build_workbench_client(ctx)
     if workbench is not None and ssid:
@@ -407,6 +598,59 @@ def prepare_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
     if fail_on_error:
         return False, message, details
     return True, f"{message}；设置为允许任务继续", details
+
+
+def prepare_public_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
+    """当办公室外网采用无线方式（publicNetworkType=wifi）时，在办公无线网卡上自动连接办公 WiFi。"""
+    from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    provider = resolve_hardware_provider(ctx)
+    if provider.is_virtual:
+        return True, "纯软件模式，跳过办公 WiFi 准备", []
+
+    net_type = (_read_state_setting(ctx, "publicNetworkType") or "ethernet").strip().lower()
+    if net_type != "wifi":
+        return True, "办公室外网为网线方式，无需连 WiFi", []
+
+    ssid = (_read_state_setting(ctx, "publicWifiSsid") or "").strip()
+    if not ssid:
+        return True, "未指定办公 WiFi 名称", []
+
+    password = _read_state_setting(ctx, "publicWifiPassword") or ""
+    interface_name = (_read_state_setting(ctx, "publicInterfaceName") or "").strip()
+    timeout_sec = max(
+        1,
+        _int_setting(_read_state_setting(ctx, "wifiConnectTimeoutSec") or "", 30),
+    )
+
+    from spider_gd.infrastructure.network import WifiConnectOptions, WifiConnector
+
+    result = WifiConnector().prepare(
+        WifiConnectOptions(
+            ssid=ssid,
+            password=password,
+            interface_name=interface_name,
+            timeout_sec=timeout_sec,
+        )
+    )
+    details = list(result.details)
+    if result.current_ssid:
+        details.append(f"办公网卡当前 WiFi: {result.current_ssid}")
+    if result.ok:
+        return True, result.message or f"办公 WiFi 已连接 ({ssid})", details
+    msg = result.message or result.error or f"办公 WiFi 连接失败 ({ssid})"
+    details.append(f"WARN 办公 WiFi: {msg}")
+    return False, msg, details
+
+
+def prepare_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
+    """按当前硬件适配模式准备 WiFi（纯软件模式自动跳过）。"""
+    from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    provider = resolve_hardware_provider(ctx)
+    if provider.is_virtual:
+        return provider.prepare_wifi(ctx)
+    return _prepare_real_wifi_connection(ctx)
 
 
 def _delivery_zip_identity(zip_path: str | Path) -> str:
@@ -466,6 +710,9 @@ def _delivery_identity(ctx: AppContext, settings: DeliverySettings | None = None
     ]
     if backend == "wecom_webhook":
         parts.append(f"wecom_webhook={settings.wecom_webhook.strip()}")
+    elif backend == "dingtalk_webhook":
+        parts.append(f"dingtalk_webhook={settings.dingtalk_webhook.strip()}")
+        parts.append(f"dingtalk_secret_set={int(bool(settings.dingtalk_secret.strip()))}")
     elif backend == "serverchan":
         parts.extend([
             f"serverchan_send_key={settings.serverchan_send_key.strip()}",
@@ -476,6 +723,16 @@ def _delivery_identity(ctx: AppContext, settings: DeliverySettings | None = None
         parts.extend([
             f"pushplus_token={settings.pushplus_token.strip()}",
             f"pushplus_channel={settings.pushplus_channel.strip()}",
+        ])
+    elif backend == "smtp_email":
+        parts.extend([
+            f"email_smtp_host={settings.email_smtp_host.strip()}",
+            f"email_smtp_port={int(settings.email_smtp_port)}",
+            f"email_smtp_security={settings.email_smtp_security.strip().lower()}",
+            f"email_username={settings.email_username.strip()}",
+            f"email_from={settings.email_from.strip()}",
+            f"email_to={settings.email_to.strip()}",
+            f"email_file_max_mb={max(1, settings.email_file_max_mb)}",
         ])
     elif backend == "desktop_wechat":
         parts.extend([
@@ -496,8 +753,10 @@ def _delivery_success_note(ctx: AppContext, item: dict | None = None) -> str:
     backend = settings.backend.strip().lower().replace("-", "_")
     channel = {
         "wecom_webhook": "企业微信群机器人",
+        "dingtalk_webhook": "钉钉群机器人",
         "serverchan": "Server酱个人微信",
         "pushplus": "PushPlus个人微信",
+        "smtp_email": "电子邮件(SMTP)",
         "desktop_wechat": "本机微信 PoC",
     }.get(backend, settings.backend)
     remote_url = ""
@@ -509,7 +768,7 @@ def _delivery_success_note(ctx: AppContext, item: dict | None = None) -> str:
     if remote_url:
         parts.append("远程下载链接")
     elif file_sent:
-        parts.append("企业微信文件直发")
+        parts.append("邮件附件发送" if backend == "smtp_email" else "企业微信文件直发")
     elif settings.send_file:
         parts.append("未单独发送文件")
     if settings.send_message or remote_url:
@@ -959,11 +1218,21 @@ def _effective_delivery_settings(ctx: AppContext) -> DeliverySettings:
         env_file=env_file_path,
         backend=text("deliveryBackend", base.backend),
         wecom_webhook=text("deliveryWecomWebhook", base.wecom_webhook),
+        dingtalk_webhook=text("deliveryDingtalkWebhook", base.dingtalk_webhook),
+        dingtalk_secret=text("deliveryDingtalkSecret", base.dingtalk_secret),
         serverchan_send_key=text("deliveryServerchanSendKey", base.serverchan_send_key),
         serverchan_channel=text("deliveryServerchanChannel", base.serverchan_channel),
         serverchan_openid=text("deliveryServerchanOpenid", base.serverchan_openid),
         pushplus_token=text("deliveryPushplusToken", base.pushplus_token),
         pushplus_channel=text("deliveryPushplusChannel", base.pushplus_channel),
+        email_smtp_host=text("deliveryEmailSmtpHost", base.email_smtp_host),
+        email_smtp_port=number("deliveryEmailSmtpPort", base.email_smtp_port),
+        email_smtp_security=text("deliveryEmailSmtpSecurity", base.email_smtp_security) or "auto",
+        email_username=text("deliveryEmailUsername", base.email_username),
+        email_password=text("deliveryEmailPassword", base.email_password),
+        email_from=text("deliveryEmailFrom", base.email_from),
+        email_to=text("deliveryEmailTo", base.email_to),
+        email_file_max_mb=max(1, number("deliveryEmailFileMaxMb", base.email_file_max_mb)),
         desktop_wechat_target=text(
             "deliveryDesktopWechatTarget",
             base.desktop_wechat_target,
@@ -1016,6 +1285,20 @@ def _effective_delivery_settings(ctx: AppContext) -> DeliverySettings:
         retry_attempts=max(1, number("deliveryRetryAttempts", base.retry_attempts)),
         retry_delay_sec=max(0.0, decimal("deliveryRetryDelaySec", base.retry_delay_sec)),
         title=text("deliveryTitle", base.title),
+    )
+
+
+def _smtp_email_config(settings: DeliverySettings):
+    from spider_gd.gateway.alert.email_sender import SmtpEmailConfig
+
+    return SmtpEmailConfig(
+        smtp_host=settings.email_smtp_host.strip(),
+        smtp_port=int(settings.email_smtp_port),
+        smtp_security=settings.email_smtp_security.strip() or "auto",
+        username=settings.email_username.strip(),
+        password=settings.email_password,
+        from_addr=settings.email_from.strip(),
+        to_addrs=settings.email_to.strip(),
     )
 
 
@@ -1088,14 +1371,22 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
         summary: dict[str, object],
     ) -> None:
         backend = settings.backend.strip().lower().replace("-", "_")
-        if backend not in {"wecom_webhook", "serverchan", "pushplus", "desktop_wechat"}:
+        if backend not in {"wecom_webhook", "dingtalk_webhook", "serverchan", "pushplus", "smtp_email", "desktop_wechat"}:
             raise RuntimeError(f"不支持的产物发送后端: {settings.backend}")
         if backend == "wecom_webhook" and not settings.wecom_webhook.strip():
             raise RuntimeError("delivery.wecom_webhook 未配置")
+        if backend == "dingtalk_webhook" and not settings.dingtalk_webhook.strip():
+            raise RuntimeError("delivery.dingtalk_webhook 未配置")
         if backend == "serverchan" and not settings.serverchan_send_key.strip():
             raise RuntimeError("delivery.serverchan_send_key 未配置")
         if backend == "pushplus" and not settings.pushplus_token.strip():
             raise RuntimeError("delivery.pushplus_token 未配置")
+        if backend == "smtp_email":
+            from spider_gd.gateway.alert.email_sender import validate_smtp_email_config
+
+            email_errors = validate_smtp_email_config(_smtp_email_config(settings))
+            if email_errors:
+                raise RuntimeError("；".join(email_errors))
         if backend == "desktop_wechat" and not settings.desktop_wechat_target.strip():
             raise RuntimeError("delivery.desktop_wechat_target 未配置")
         if not settings.send_message and not settings.send_file:
@@ -1103,6 +1394,7 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
             return
 
         from spider_gd.gateway.alert.webhook_sender import (
+            send_dingtalk,
             send_pushplus,
             send_serverchan,
             send_wecom,
@@ -1136,11 +1428,15 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
             zip_size = zip_size or file_size
             if not zip_sha256:
                 zip_sha256 = _file_sha256(zip_file)
-        direct_limit = min(
-            max(1, settings.wecom_file_max_mb) * 1024 * 1024,
-            _WECOM_ROBOT_FILE_MAX_BYTES,
+        direct_limit = (
+            max(1, settings.email_file_max_mb) * 1024 * 1024
+            if backend == "smtp_email"
+            else min(
+                max(1, settings.wecom_file_max_mb) * 1024 * 1024,
+                _WECOM_ROBOT_FILE_MAX_BYTES,
+            )
         )
-        link_only_backend = backend in {"serverchan", "pushplus"}
+        link_only_backend = backend in {"serverchan", "pushplus", "dingtalk_webhook"}
         desktop_direct_backend = backend == "desktop_wechat"
         exceeds_wecom_file_limit = (
             backend == "wecom_webhook"
@@ -1162,6 +1458,11 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
         should_send_wecom_file = (
             settings.send_file
             and backend == "wecom_webhook"
+            and not should_upload_remote
+        )
+        should_send_email_file = (
+            settings.send_file
+            and backend == "smtp_email"
             and not should_upload_remote
         )
         should_send_desktop_file = (
@@ -1241,6 +1542,13 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
                 raise RuntimeError(f"待发送文件不存在: {zip_path}")
             else:
                 file_note = "附件：已通过企业微信机器人文件消息发送"
+        elif should_send_email_file:
+            if file_sent:
+                file_note = "附件：已在前一次发送中送达"
+            elif not file_exists:
+                raise RuntimeError(f"待发送文件不存在: {zip_path}")
+            else:
+                file_note = "附件：已随邮件附件发送"
         elif should_send_desktop_file:
             if file_sent:
                 file_note = "附件：已在前一次发送中送达"
@@ -1281,7 +1589,12 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
                 if callable(marker_file_sent):
                     marker_file_sent(task_id)
 
-        if settings.send_message or remote_url or (should_send_desktop_file and not file_sent):
+        if (
+            settings.send_message
+            or remote_url
+            or (should_send_desktop_file and not file_sent)
+            or (should_send_email_file and not file_sent)
+        ):
             zip_meta_lines = []
             if zip_size:
                 zip_meta_lines.append(f"大小：{zip_size} bytes")
@@ -1311,6 +1624,15 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
                     retry_attempts=settings.retry_attempts,
                     retry_delay_sec=settings.retry_delay_sec,
                 )
+            elif backend == "dingtalk_webhook":
+                ok = await send_dingtalk(
+                    settings.dingtalk_webhook,
+                    message,
+                    secret=settings.dingtalk_secret,
+                    title=settings.title,
+                    retry_attempts=settings.retry_attempts,
+                    retry_delay_sec=settings.retry_delay_sec,
+                )
             elif backend == "serverchan":
                 ok = await send_serverchan(
                     settings.serverchan_send_key,
@@ -1330,6 +1652,33 @@ def _build_delivery_hook(ctx: AppContext, *, hardware_lease=None):
                     retry_attempts=settings.retry_attempts,
                     retry_delay_sec=settings.retry_delay_sec,
                 )
+            elif backend == "smtp_email":
+                from spider_gd.gateway.alert.email_sender import send_email_detailed
+
+                email_attachment = str(zip_file) if (should_send_email_file and not file_sent) else None
+                email_body = (
+                    message.replace("`", "")
+                    if (settings.send_message or remote_url)
+                    else f"任务 {task_id} 采集产物见附件：{zip_file.name}"
+                )
+                ok, email_err = await send_email_detailed(
+                    _smtp_email_config(settings),
+                    email_body,
+                    title=settings.title or "spider-gd 采集完成",
+                    attachment_path=email_attachment,
+                    retry_attempts=settings.retry_attempts,
+                    retry_delay_sec=settings.retry_delay_sec,
+                )
+                if not ok:
+                    raise RuntimeError(email_err or "任务产物邮件发送失败")
+                if email_attachment:
+                    marker_file_sent = getattr(
+                        getattr(ctx, "state_store", None),
+                        "mark_delivery_outbox_file_sent",
+                        None,
+                    )
+                    if callable(marker_file_sent):
+                        marker_file_sent(task_id)
             else:
                 result = await _send_desktop_wechat_delivery(
                     settings,
@@ -1488,6 +1837,19 @@ async def send_delivery_test_message(ctx: AppContext) -> bool:
             retry_attempts=settings.retry_attempts,
             retry_delay_sec=settings.retry_delay_sec,
         )
+    if backend == "dingtalk_webhook":
+        if not settings.dingtalk_webhook.strip():
+            raise RuntimeError("delivery.dingtalk_webhook 未配置")
+        from spider_gd.gateway.alert.webhook_sender import send_dingtalk
+
+        return await send_dingtalk(
+            settings.dingtalk_webhook,
+            "delivery-test",
+            secret=settings.dingtalk_secret,
+            title=settings.title,
+            retry_attempts=settings.retry_attempts,
+            retry_delay_sec=settings.retry_delay_sec,
+        )
     if backend == "serverchan":
         if not settings.serverchan_send_key.strip():
             raise RuntimeError("delivery.serverchan_send_key 未配置")
@@ -1515,6 +1877,26 @@ async def send_delivery_test_message(ctx: AppContext) -> bool:
             retry_attempts=settings.retry_attempts,
             retry_delay_sec=settings.retry_delay_sec,
         )
+    if backend == "smtp_email":
+        from spider_gd.gateway.alert.email_sender import (
+            send_email_detailed,
+            validate_smtp_email_config,
+        )
+
+        cfg = _smtp_email_config(settings)
+        errs = validate_smtp_email_config(cfg)
+        if errs:
+            raise RuntimeError("；".join(errs))
+        ok, err = await send_email_detailed(
+            cfg,
+            "这是一条来自广东电力数据采集系统的 SMTP 邮件测试消息。",
+            title=settings.title or "spider-gd 邮件测试",
+            retry_attempts=settings.retry_attempts,
+            retry_delay_sec=settings.retry_delay_sec,
+        )
+        if not ok:
+            raise RuntimeError(err or "测试邮件发送失败")
+        return True
     if backend == "desktop_wechat":
         if not settings.desktop_wechat_target.strip():
             raise RuntimeError("delivery.desktop_wechat_target 未配置")
@@ -1767,6 +2149,20 @@ def _requeue_recoverable_failed_deliveries(ctx: AppContext, *, limit: int) -> in
 
 def _delivery_retry_job(ctx: AppContext):
     async def _handler(_payload: dict[str, object]) -> None:
+        lister = getattr(ctx.state_store, "list_delivery_outbox", None)
+        has_work = False
+        if callable(lister):
+            try:
+                has_work = bool(lister(status="pending", limit=1) or lister(status="failed", limit=1))
+            except Exception:
+                has_work = True
+        if has_work:
+            try:
+                from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
+
+                await run_hardware_blocking(prepare_public_wifi_connection, ctx)
+            except Exception as exc:
+                logger.debug("补发前重连办公 WiFi 跳过: {}", exc)
         result = await retry_pending_deliveries(ctx, include_recoverable_failed=True)
         retried = int(result.get("retried", 0))
         sent = int(result.get("sent", 0))
@@ -2225,8 +2621,14 @@ def build_delivery_test_plan(
         "env_file_loaded": bool(settings.env_file.strip()),
         "env_file": settings.env_file.strip(),
         "wecom_webhook_configured": bool(settings.wecom_webhook.strip()),
+        "dingtalk_webhook_configured": bool(settings.dingtalk_webhook.strip()),
         "serverchan_configured": bool(settings.serverchan_send_key.strip()),
         "pushplus_configured": bool(settings.pushplus_token.strip()),
+        "smtp_email_configured": bool(
+            settings.email_smtp_host.strip()
+            and settings.email_to.strip()
+            and (settings.email_from.strip() or settings.email_username.strip())
+        ),
         "desktop_wechat_configured": bool(settings.desktop_wechat_target.strip()),
         "desktop_wechat_backend": settings.desktop_wechat_backend,
         "desktop_wechat_select_mode": settings.desktop_wechat_select_mode,
@@ -2248,14 +2650,20 @@ def build_delivery_test_plan(
     file_delivery = settings.file_delivery.strip().lower().replace("-", "_")
     if not settings.enabled:
         errors.append("delivery.enabled 未开启")
-    if backend not in {"wecom_webhook", "serverchan", "pushplus", "desktop_wechat"}:
+    if backend not in {"wecom_webhook", "dingtalk_webhook", "serverchan", "pushplus", "smtp_email", "desktop_wechat"}:
         errors.append(f"不支持的 delivery.backend: {settings.backend}")
     if backend == "wecom_webhook" and not settings.wecom_webhook.strip():
         errors.append("delivery.wecom_webhook 未配置")
+    if backend == "dingtalk_webhook" and not settings.dingtalk_webhook.strip():
+        errors.append("delivery.dingtalk_webhook 未配置")
     if backend == "serverchan" and not settings.serverchan_send_key.strip():
         errors.append("delivery.serverchan_send_key 未配置")
     if backend == "pushplus" and not settings.pushplus_token.strip():
         errors.append("delivery.pushplus_token 未配置")
+    if backend == "smtp_email":
+        from spider_gd.gateway.alert.email_sender import validate_smtp_email_config
+
+        errors.extend(validate_smtp_email_config(_smtp_email_config(settings)))
     if backend == "desktop_wechat" and not settings.desktop_wechat_target.strip():
         errors.append("delivery.desktop_wechat_target 未配置")
     if file_delivery not in {"auto", "wecom_file", "remote_link"}:
@@ -2293,11 +2701,15 @@ def build_delivery_test_plan(
             errors.append(f"不支持发送文件夹: {path}")
         else:
             size = path.stat().st_size
-            limit = min(
-                max(1, settings.wecom_file_max_mb) * 1024 * 1024,
-                _WECOM_ROBOT_FILE_MAX_BYTES,
+            limit = (
+                max(1, settings.email_file_max_mb) * 1024 * 1024
+                if backend == "smtp_email"
+                else min(
+                    max(1, settings.wecom_file_max_mb) * 1024 * 1024,
+                    _WECOM_ROBOT_FILE_MAX_BYTES,
+                )
             )
-            link_only_backend = backend in {"serverchan", "pushplus"}
+            link_only_backend = backend in {"serverchan", "pushplus", "dingtalk_webhook"}
             desktop_direct_backend = backend == "desktop_wechat"
             exceeds_wecom_file_limit = (
                 backend == "wecom_webhook"
@@ -2330,6 +2742,8 @@ def build_delivery_test_plan(
                     action = "远程上传后发送个人微信下载链接"
                 elif backend == "desktop_wechat" and not use_remote:
                     action = "本机微信直接发送文件"
+                elif backend == "smtp_email" and not use_remote:
+                    action = "SMTP 邮件附件直发"
                 else:
                     action = "远程上传后发送下载链接" if use_remote else "企业微信文件直发"
             else:
@@ -2636,6 +3050,9 @@ def _default_crawl_job(ctx: AppContext):
     return _handler
 
 
+_SCHEDULED_LEASE_WAIT_TIMEOUT_S = 1800.0
+
+
 def _task_runner_job(ctx: AppContext, task_id: str):
     """构造任务执行 handler：从 SQLite 读取任务配置，按 TaskRunner 流程执行。"""
 
@@ -2644,6 +3061,15 @@ def _task_runner_job(ctx: AppContext, task_id: str):
         import uuid as _uuid
 
         logger.info("⏰ 定时触发: {} at {}", task_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+        # 内置公有/私有任务在无人值守触发前自动同步最新指标列表
+        from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS, ensure_builtin_tasks
+
+        if task_id in BUILTIN_TASK_IDS:
+            try:
+                ensure_builtin_tasks(ctx.state_store)
+            except Exception as exc:
+                logger.warning("定时任务 {} 同步内置指标失败: {}", task_id, exc)
 
         # 从 SQLite 读取任务配置
         cfg = ctx.state_store.get_task_config(task_id)
@@ -2657,6 +3083,81 @@ def _task_runner_job(ctx: AppContext, task_id: str):
         if not cfg.get("indicators"):
             logger.warning("定时任务 {} 没有配置指标，跳过", task_id)
             return
+
+        # 读取热生效运维参数（补缺策略 / 夜间维护静默时段 / 硬件排队超时 / 401 重登次数）
+        from spider_gd.core.runtime_ops import (
+            check_maintenance_window,
+            load_runtime_ops_config,
+        )
+
+        ops_cfg = load_runtime_ops_config(ctx.state_store)
+        mw_setting_explicit = (_read_state_setting(ctx, "maintenanceWindowEnabled") or "").strip().lower()
+        enforce_maintenance = bool(ops_cfg.maintenance_window_enabled) and (
+            bool(cfg.get("auto_fill_gaps")) or mw_setting_explicit in {"1", "true", "yes", "on"}
+        )
+        if enforce_maintenance:
+            mw_state = check_maintenance_window(ops_cfg, include_lead=True)
+            if mw_state["blocked"]:
+                now_skip = _time.strftime("%Y-%m-%d %H:%M:%S")
+                exec_mw_id = f"sch_{_uuid.uuid4().hex[:12]}"
+                mw_msg = f"🌙 {mw_state['reason']}，本次定时采集已跳过，维护结束后自动续传"
+                logger.info("定时任务 {}: {}", cfg.get("name", task_id), mw_msg)
+                ctx.state_store.create_execution_log(
+                    ExecutionLogRecord(
+                        exec_id=exec_mw_id,
+                        name=cfg.get("name", task_id),
+                        type="scheduled_auto",
+                        target_id=task_id,
+                        status="success",
+                        reason=mw_msg,
+                        detail_log=mw_msg,
+                        created_at=now_skip,
+                        updated_at=now_skip,
+                    )
+                )
+                return
+
+        # 保留期全量补缺模式：先扫描本地完整度，已 100% 填满则直接跳过，否则只补缺口（T0 优先 + T1 倒序限额）
+        if cfg.get("auto_fill_gaps"):
+            from spider_gd.core.builtin_tasks import prepare_gap_fill_task_config
+
+            dl_root_check = (
+                _read_state_setting(ctx, "downloadDir")
+                or cfg.get("download_dir")
+                or ctx.settings.storage.data_dir
+            )
+            cfg, gap_plan = prepare_gap_fill_task_config(
+                ctx.state_store,
+                cfg,
+                default_download_dir=str(dl_root_check),
+            )
+            if gap_plan.get("total_gaps", 0) <= 0:
+                now_done = _time.strftime("%Y-%m-%d %H:%M:%S")
+                exec_skip_id = f"sch_{_uuid.uuid4().hex[:12]}"
+                cd_note = (
+                    f"，冷却/无数据跳过 {gap_plan.get('cooldown_skipped', 0)} 格"
+                    if gap_plan.get("cooldown_skipped", 0) > 0
+                    else ""
+                )
+                summary_msg = (
+                    f"保留期内全量数据已完整到位"
+                    f"（{gap_plan.get('ok_cells', 0)}/{gap_plan.get('total_cells', 0)}{cd_note}），本次跳过采集"
+                )
+                logger.info("✅ 定时任务 {}: {}", cfg.get("name", task_id), summary_msg)
+                ctx.state_store.create_execution_log(
+                    ExecutionLogRecord(
+                        exec_id=exec_skip_id,
+                        name=cfg.get("name", task_id),
+                        type="scheduled_auto",
+                        target_id=task_id,
+                        status="success",
+                        reason=summary_msg,
+                        detail_log=summary_msg,
+                        created_at=now_done,
+                        updated_at=now_done,
+                    )
+                )
+                return
 
         # 创建执行日志记录
         now_ts = _time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2682,15 +3183,20 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                 updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"),
             )
 
+        lease_timeout_s = (
+            _SCHEDULED_LEASE_WAIT_TIMEOUT_S
+            if _SCHEDULED_LEASE_WAIT_TIMEOUT_S != 1800.0
+            else float(ops_cfg.scheduled_lease_timeout_minutes) * 60.0
+        )
         hardware_lease = await acquire_hardware_lease_async(
             priority=1,
-            timeout_seconds=1800.0,
+            timeout_seconds=lease_timeout_s,
             on_wait=_on_auto_wait,
         )
         if hardware_lease is None:
             ctx.state_store.update_execution_log(
                 exec_id, status="failed",
-                reason="等待共享硬件租约超时（30 分钟），本次自动任务跳过",
+                reason=f"等待共享硬件租约超时（{int(round(lease_timeout_s / 60.0))} 分钟），本次自动任务跳过",
                 updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"),
             )
             return
@@ -2700,14 +3206,18 @@ def _task_runner_job(ctx: AppContext, task_id: str):
             reason="",
             updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"),
         )
+        from spider_gd.infrastructure.windows.keep_awake import keep_system_awake
+
         try:
-            await _owned_operation(cfg, exec_id, task_name, hardware_lease)
+            with keep_system_awake():
+                await _owned_operation(cfg, exec_id, task_name, hardware_lease, ops_cfg, enforce_maintenance)
         finally:
             hardware_lease.close()
 
-    async def _owned_operation(cfg, exec_id, task_name, hardware_lease):
+    async def _owned_operation(cfg, exec_id, task_name, hardware_lease, ops_cfg, enforce_maintenance):
         import time as _time
 
+        from spider_gd.core.runtime_ops import make_run_budget_guard
         from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
 
         def _fmt_event(data: dict) -> str:
@@ -2842,6 +3352,21 @@ def _task_runner_job(ctx: AppContext, task_id: str):
             "custom_filenames": cfg.get("custom_filenames") or {},
             "ukey_station_ids": cfg.get("ukey_station_ids") or [],
             "station_mode": cfg.get("station_mode", "all"),
+            "builtin_role": cfg.get("builtin_role", ""),
+            "indicator_dates": cfg.get("indicator_dates") or {},
+            "indicator_months": cfg.get("indicator_months") or {},
+            "t0_indicator_dates": cfg.get("t0_indicator_dates") or {},
+            "t1_indicator_dates": cfg.get("t1_indicator_dates") or {},
+            "t0_indicator_months": cfg.get("t0_indicator_months") or {},
+            "t1_indicator_months": cfg.get("t1_indicator_months") or {},
+            "station_indicator_dates": cfg.get("station_indicator_dates") or {},
+            "station_indicator_months": cfg.get("station_indicator_months") or {},
+            "station_t0_indicator_dates": cfg.get("station_t0_indicator_dates") or {},
+            "station_t1_indicator_dates": cfg.get("station_t1_indicator_dates") or {},
+            "station_t0_indicator_months": cfg.get("station_t0_indicator_months") or {},
+            "station_t1_indicator_months": cfg.get("station_t1_indicator_months") or {},
+            "date_order": cfg.get("date_order") or ops_cfg.gap_date_order,
+            "auth_401_max_relogin": ops_cfg.auth_401_max_relogin,
         }
 
         # 使用任务配置的下载目录，否则用系统默认；任务可自定义日期分层模板
@@ -2850,11 +3375,13 @@ def _task_runner_job(ctx: AppContext, task_id: str):
             or cfg.get("download_dir")
             or ctx.settings.storage.data_dir
         )
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+        hw_provider = resolve_hardware_provider(ctx)
+        wifi_iface = (_read_state_setting(ctx, "wifiInterfaceName") or "").strip()
         wifi_name = ""
         try:
-            from spider_gd.infrastructure.network import WifiConnector
-
-            wifi_name = WifiConnector().current_ssid()
+            wifi_name = hw_provider.current_ssid(wifi_iface)
         except Exception:
             wifi_name = ""
         if not wifi_name:
@@ -2984,16 +3511,25 @@ def _task_runner_job(ctx: AppContext, task_id: str):
         selected_ids = configured_ukey_ids(task_cfg)
         station_mode = configured_station_mode(task_cfg)
         workbench_client = build_workbench_client(ctx)
-        wifi_iface = (_read_state_setting(ctx, "wifiInterfaceName") or "").strip()
+        task_cfg["_scope_station_dir"] = bool(saved_profiles) and station_mode != "any_one"
         if saved_profiles or selected_ids:
-            ukey_plan = await run_hardware_blocking(
-                collect_runtime_plan,
-                saved_profiles,
-                selected_ids=selected_ids,
-                mode="scheduled",
-                fallback_cert_password=cert_password,
-                station_mode=station_mode,
-            )
+            if hw_provider.is_virtual:
+                ukey_plan = hw_provider.plan_stations(
+                    saved_profiles,
+                    selected_ids=selected_ids,
+                    mode="scheduled",
+                    fallback_cert_password=cert_password,
+                    station_mode=station_mode,
+                )
+            else:
+                ukey_plan = await run_hardware_blocking(
+                    collect_runtime_plan,
+                    saved_profiles,
+                    selected_ids=selected_ids,
+                    mode="scheduled",
+                    fallback_cert_password=cert_password,
+                    station_mode=station_mode,
+                )
             report = format_station_report(ukey_plan.skipped)
             if report:
                 try:
@@ -3014,6 +3550,7 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                 station_mode,
                 wifi_interface_name=wifi_iface,
                 workbench_client=workbench_client,
+                hardware_provider=hw_provider,
             )
             task_cfg["_skipped_stations"] = [
                 {"name": item.name, "status": item.status, "reason": item.reason}
@@ -3024,6 +3561,38 @@ def _task_runner_job(ctx: AppContext, task_id: str):
 
         task_cfg["_exec_id"] = exec_id
         remember_run_plan(ctx.state_store, exec_id, task_cfg)
+        from spider_gd.gateway.diagnostics_bundle import auto_generate_ruishu_diagnostics_zip
+
+        _run_started_mono = _time.monotonic()
+        _budget_guard = make_run_budget_guard(
+            ops_cfg,
+            started_monotonic=_run_started_mono,
+            check_maintenance=enforce_maintenance,
+        )
+
+        def _record_no_data(scope_id: str, indicator_id: str, period: str, reason: str) -> None:
+            if not indicator_id or not period:
+                return
+            age_days = 0
+            try:
+                from datetime import date as _d_cls
+
+                p_date = _d_cls.fromisoformat(period) if len(period) == 10 else _d_cls.fromisoformat(f"{period}-01")
+                age_days = max(0, (_d_cls.today() - p_date).days)
+            except Exception:
+                age_days = 0
+            ctx.state_store.record_gap_cooldown(
+                scope_id,
+                indicator_id,
+                period,
+                kind="no_data",
+                reason=reason,
+                age_days=age_days,
+                recent_cooldown_hours=ops_cfg.gap_no_data_recent_cooldown_hours,
+                confirm_age_days=ops_cfg.gap_no_data_confirm_age_days,
+                confirm_attempts=ops_cfg.gap_no_data_confirm_attempts,
+            )
+
         runner = TaskRunner(task_cfg, download_dir=dl_dir, headless=False, minimized=True,
                            workflow_loader=_db_wf_loader,
                            cert_password=cert_password,
@@ -3034,7 +3603,12 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                            exec_id=exec_id,
                            slot_store=ctx.state_store,
                            workbench_client=workbench_client,
-                           wifi_interface_name=wifi_iface)
+                           wifi_interface_name=wifi_iface,
+                           hardware_provider=hw_provider,
+                           route_refresher=lambda ssid: refresh_dual_nic_routes_only(ctx, active_ssid=ssid),
+                           on_ruishu_triggered=lambda info: auto_generate_ruishu_diagnostics_zip(ctx, **info),
+                           budget_guard=_budget_guard,
+                           on_no_data=_record_no_data)
 
         errors: list[str] = []
         pause_alerts: set[str] = set()
@@ -3051,6 +3625,16 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                     if ctx.alert is not None:
                         asyncio.create_task(ctx.alert.send_alert(AlertLevel.ERROR,
                             f"定时任务 {task_name} 已暂停：{reason}", event_type="error"))
+            elif event == "ruishu_fuse_tripped":
+                msg = data.get("message") or data.get("reason") or "触发瑞数反爬 HTTP 400 熔断"
+                ctx.state_store.update_execution_log(exec_id, status="failed", reason=msg[:200],
+                    updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"))
+                if msg not in pause_alerts:
+                    pause_alerts.add(msg)
+                    import asyncio
+                    if ctx.alert is not None:
+                        asyncio.create_task(ctx.alert.send_alert(AlertLevel.ERROR,
+                            f"【紧急熔断】定时任务 {task_name} 触发瑞数反爬 HTTP 400：{msg}", event_type="error"))
             elif event == "resumed":
                 ctx.state_store.update_execution_log(exec_id, status="running", reason="",
                     updated_at=_time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -3082,6 +3666,10 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                 final_status = "failed"
                 final_reason = "; ".join(errors[:5])
                 logger.warning("⚠️ 定时任务 {} 部分失败: {}", task_id, final_reason)
+            elif getattr(runner, "_budget_stopped_reason", ""):
+                final_status = "success"
+                final_reason = str(runner._budget_stopped_reason)[:200]
+                logger.info("⏸️ 定时任务 {} 安全点优雅收尾: {}", task_id, final_reason)
             else:
                 logger.info("✅ 定时任务完成: {}", task_id)
         except Exception as e:
@@ -3120,6 +3708,9 @@ def _task_runner_job(ctx: AppContext, task_id: str):
             try:
                 from spider_gd.gateway.data_upload_flow import maybe_upload_after_run
 
+                if bool(cfg.get("auto_upload")) and str(cfg.get("upload_profile_id") or "").strip():
+                    with contextlib.suppress(Exception):
+                        await run_hardware_blocking(prepare_public_wifi_connection, ctx)
                 await maybe_upload_after_run(
                     ctx.state_store,
                     profile_id=str(cfg.get("upload_profile_id") or ""),
@@ -3127,8 +3718,9 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                     exec_id=exec_id,
                     download_dir=str(dl_dir),
                     before=download_snapshot,
-                    interface_name=str(ctx.state_store.get_setting("wifiInterfaceName") or ""),
+                    interface_name=resolve_upload_wifi_interface(ctx),
                     hardware_lease=hardware_lease,
+                    indicator_waterlines=cfg.get("indicator_waterlines") or None,
                 )
             except Exception as upload_exc:
                 logger.warning("定时任务自动上传失败但不影响任务结果：{}", upload_exc)
@@ -3183,7 +3775,13 @@ def _load_task_config_from_yaml(task_name: str) -> dict | None:
 
 
 def _load_task_configs(ctx: AppContext) -> list[dict]:
-    """从 SQLite 读取所有启用定时调度的任务配置。"""
+    """从 SQLite 读取所有启用定时调度的任务配置（先确保内置公有/私有任务已就绪）。"""
+    try:
+        from spider_gd.core.builtin_tasks import ensure_builtin_tasks
+
+        ensure_builtin_tasks(ctx.state_store)
+    except Exception as exc:
+        logger.warning("初始化内置任务跳过: {}", exc)
     try:
         all_configs = ctx.state_store.list_task_configs()
     except Exception:
@@ -3217,12 +3815,12 @@ def _load_task_configs_from_yaml(tasks_directory: str = "") -> list[dict]:
     return tasks
 
 
-def _repeat_to_cron(task: dict) -> str | None:
+def _repeat_to_cron(task: dict, override_time: str = "") -> str | None:
     """把任务的 repeat/time/weekdays 转换为 cron 表达式。"""
     import re as _re
 
     repeat = task.get("repeat", "")
-    time_str = task.get("time", "")
+    time_str = override_time or task.get("time", "")
     if not repeat or not time_str:
         return None
 
@@ -3244,6 +3842,22 @@ def _repeat_to_cron(task: dict) -> str | None:
         return f"{minute} {hour} * * {days}"
 
     return None
+
+
+def _task_schedule_crons(task: dict) -> list[tuple[str, str]]:
+    """返回任务全部定时槽位 ``[(job_id, cron), ...]``（主时段 + 补缺重试时段）。"""
+    from spider_gd.core.builtin_tasks import normalize_retry_times
+
+    task_id = str(task.get("id") or task.get("name") or "?")
+    primary = _repeat_to_cron(task)
+    if not primary:
+        return []
+    slots: list[tuple[str, str]] = [(f"task_{task_id}", primary)]
+    for rt in normalize_retry_times(task.get("retry_times"), str(task.get("time") or "")):
+        retry_cron = _repeat_to_cron(task, override_time=rt)
+        if retry_cron:
+            slots.append((f"task_{task_id}__retry_{rt.replace(':', '')}", retry_cron))
+    return slots
 
 
 def _default_backfill_job(ctx: AppContext):
@@ -3348,6 +3962,12 @@ def _alert_outbox_retry_job(ctx: AppContext):
         if not callable(retry):
             return
         try:
+            from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
+
+            outbox_count = getattr(ctx.alert, "outbox_size", None)
+            if not callable(outbox_count) or outbox_count() > 0:
+                with contextlib.suppress(Exception):
+                    await run_hardware_blocking(prepare_public_wifi_connection, ctx)
             sent = await retry()
             if sent:
                 logger.info("告警 outbox 已补发 {} 条", sent)
@@ -3380,10 +4000,12 @@ def _task_schedule_signature(tasks: list[dict]) -> tuple:
     rows = []
     for task in tasks:
         task_id = str(task.get("id") or task.get("name") or "")
+        slots = _task_schedule_crons(task)
+        cron_sig = ";".join(cron for _, cron in slots) if slots else (_repeat_to_cron(task) or "")
         rows.append((
             task_id,
             str(task.get("name") or task_id),
-            _repeat_to_cron(task) or "",
+            cron_sig,
         ))
     return tuple(sorted(rows))
 
@@ -3463,21 +4085,21 @@ async def register_jobs(
     if task_configs:
         logger.info("扫描到 {} 个启用的定时任务", len(task_configs))
     for task in task_configs:
-        cron = _repeat_to_cron(task)
-        if not cron:
+        slots = _task_schedule_crons(task)
+        if not slots:
             logger.warning("任务 {} 无法生成 cron，跳过", task.get("name", "?"))
             continue
         task_id = task.get("id", task.get("name", "?"))
-        job_id = f"task_{task_id}"
-        spec = JobSpec(
-            job_id=job_id,
-            cron=cron,
-            handler_name=f"task:{task.get('name', task_id)}",
-            payload={"task_id": task_id},
-        )
         handler = _task_runner_job(ctx, task_id)
-        job_ids.append(await ctx.scheduler.add_job(spec, handler))
-        logger.info("  注册: {} → cron={}", task.get("name", task_id), cron)
+        for job_id, cron in slots:
+            spec = JobSpec(
+                job_id=job_id,
+                cron=cron,
+                handler_name=f"task:{task.get('name', task_id)}",
+                payload={"task_id": task_id},
+            )
+            job_ids.append(await ctx.scheduler.add_job(spec, handler))
+            logger.info("  注册: {} ({}) → cron={}", task.get("name", task_id), job_id, cron)
 
     # 2. YAML 配置的 crawl_cron
     for i, cron in enumerate(ctx.settings.schedule.crawl_cron):
@@ -3598,6 +4220,10 @@ def run_app(settings: AppSettings) -> int:
     ctx = assemble(settings)
 
     async def _main() -> None:
+        try:
+            ctx.state_store.recover_interrupted_execution_logs()
+        except Exception as exc:
+            logger.warning("启动恢复异常中断执行日志失败：{}", exc)
         if runtime_release()["channel"] == "stable":
             try:
                 retry_result = await retry_pending_deliveries(

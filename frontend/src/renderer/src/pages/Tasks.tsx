@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Card,
   Button,
@@ -8,6 +9,7 @@ import {
   Space,
   Empty,
   Modal,
+  Popconfirm,
   Form,
   Select,
   TimePicker,
@@ -29,7 +31,9 @@ import {
   ReloadOutlined,
   ImportOutlined,
   ExportOutlined,
-  FolderOutlined
+  FolderOutlined,
+  AppstoreOutlined,
+  ExclamationCircleOutlined
 } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { api, settingsStore, type WorkflowInfo, type WorkflowGroup, type WorkflowOutput } from '../services/api'
@@ -44,6 +48,7 @@ import { workflowPath } from '../components/workflowTree'
 import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
 import TaskUploadFields from '../components/TaskUploadFields'
 import CatchupModal from '../components/CatchupModal'
+import { formatPeriodSummary, type PeriodKind } from '../components/catchupDates'
 import { TASK_EDITOR_STEPS } from '../components/taskEditorSteps'
 import { OutputName, OutputPanel } from '../components/OutputPanel'
 import DateWindowSlider, {
@@ -86,9 +91,48 @@ interface AutoTask {
   indicatorRetry?: number
   ukeyStationIds?: string[]
   stationMode?: 'all' | 'any_one'
+  builtinRole?: 'public' | 'private' | ''
+  retentionDays?: number
+  retryTimes?: string[]
+  autoFillGaps?: boolean
+  syncAllIndicators?: boolean
   enabled: boolean
   remark?: string
   createdAt: number
+}
+
+interface BuiltinFillStatus {
+  task_id: string
+  role: string
+  retention_days: number
+  start_date: string
+  end_date: string
+  total_cells: number
+  ok_cells: number
+  missing_cells: number
+  incomplete_cells: number
+  total_gaps: number
+  fill_rate_pct: number
+  indicators_with_gaps: string[]
+  needed_station_ids: string[]
+}
+
+function parseRetryTimesInput(raw: string | undefined, primaryTime: string): string[] {
+  if (!raw?.trim()) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，;\s]+/)) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(part.trim())
+    if (!m) continue
+    const hh = Number(m[1])
+    const mm = Number(m[2])
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) continue
+    const norm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+    if (norm === primaryTime || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(norm)
+  }
+  return out.sort()
 }
 
 function parseWindows(raw: unknown): Record<string, { start: number; end: number }> {
@@ -117,7 +161,7 @@ function describeStorage(template: string | undefined): string {
   if (value === '{SSID}/{YYYY-MM}') return 'WiFi + 月'
   if (value === '{SSID}/{YYYY-MM}/{YYYY-MM-DD}') return 'WiFi + 月 + 日'
   if (value === LEGACY_PATH_TEMPLATE) return '只按日期（旧）'
-  return '自定义日期'
+  return value
 }
 
 function describeTaskDateLines(task: AutoTask, workflowList: WorkflowInfo[], groups: WorkflowGroup[]): string[] {
@@ -165,6 +209,10 @@ interface FormValues {
   indicatorRetry?: number
   ukeyStationIds?: string[]
   stationMode?: 'all' | 'any_one'
+  retentionDays?: number
+  retryTimesText?: string
+  autoFillGaps?: boolean
+  syncAllIndicators?: boolean
 }
 
 async function loadTasksFromApi(): Promise<AutoTask[]> {
@@ -192,6 +240,11 @@ async function loadTasksFromApi(): Promise<AutoTask[]> {
         indicatorRetry: Number(c.indicator_retry ?? 3),
         ukeyStationIds: Array.isArray(c.ukey_station_ids) ? c.ukey_station_ids.map(String) : [],
         stationMode: c.station_mode === 'any_one' ? 'any_one' : 'all',
+        builtinRole: c.builtin_role === 'public' || c.builtin_role === 'private' ? c.builtin_role : '',
+        retentionDays: Number(c.retention_days ?? 0),
+        retryTimes: Array.isArray(c.retry_times) ? c.retry_times.map(String) : [],
+        autoFillGaps: Boolean(c.auto_fill_gaps),
+        syncAllIndicators: Boolean(c.sync_all_indicators),
         downloadDir: c.download_dir_custom ? (c.download_dir || '') : '',
         enabled: c.enabled ?? true,
         remark: c.remark || '',
@@ -207,40 +260,37 @@ async function loadTasksFromApi(): Promise<AutoTask[]> {
 
 async function saveTaskConfigs(tasks: AutoTask[]): Promise<void> {
   for (const t of tasks) {
-    try {
-      await api.saveTaskConfig(t.id, {
-        name: t.name,
-        login: t.login || '',
-        indicators: t.indicators,
-        repeat: t.repeat,
-        time: t.time,
-        weekdays: t.weekdays || [],
-        backfill_days: t.backfillDays,
-        cover_days: t.coverDays,
-        indicator_windows: t.indicatorWindows || {},
-        output_windows: t.outputWindows || {},
-        path_template: t.pathTemplate || '',
-        path_folders: t.pathFolders || [],
-        path_structure: t.pathStructure || '',
-        custom_filenames: t.customFilenames || {},
-        upload_profile_id: t.uploadProfileId || '',
-        auto_upload: Boolean(t.autoUpload),
-        indicator_retry: t.indicatorRetry ?? 3,
-        ukey_station_ids: t.ukeyStationIds || [],
-        station_mode: t.stationMode || 'all',
-        enabled: t.enabled,
-        remark: t.remark || '',
-        download_dir: t.downloadDir || '',
-        download_dir_custom: Boolean(t.downloadDir?.trim())
-      })
-    } catch { /* ignore */ }
+    await api.saveTaskConfig(t.id, {
+      name: t.name,
+      login: t.login || '',
+      indicators: t.indicators,
+      repeat: t.repeat,
+      time: t.time,
+      weekdays: t.weekdays || [],
+      backfill_days: t.backfillDays,
+      cover_days: t.coverDays,
+      indicator_windows: t.indicatorWindows || {},
+      output_windows: t.outputWindows || {},
+      path_template: t.pathTemplate || '',
+      path_folders: t.pathFolders || [],
+      path_structure: t.pathStructure || '',
+      custom_filenames: t.customFilenames || {},
+      upload_profile_id: t.uploadProfileId || '',
+      auto_upload: Boolean(t.autoUpload),
+      indicator_retry: t.indicatorRetry ?? 3,
+      ukey_station_ids: t.ukeyStationIds || [],
+      station_mode: t.stationMode || 'all',
+      builtin_role: t.builtinRole || '',
+      retention_days: t.retentionDays ?? 0,
+      retry_times: t.retryTimes || [],
+      auto_fill_gaps: Boolean(t.autoFillGaps),
+      sync_all_indicators: Boolean(t.syncAllIndicators),
+      enabled: t.enabled,
+      remark: t.remark || '',
+      download_dir: t.downloadDir || '',
+      download_dir_custom: Boolean(t.downloadDir?.trim())
+    })
   }
-}
-
-async function deleteTaskConfig(id: string): Promise<void> {
-  try {
-    await api.deleteTaskConfig(id)
-  } catch { /* ignore */ }
 }
 
 function parseCustomFilenames(raw: unknown): CustomFileNames {
@@ -287,34 +337,41 @@ function formatWeekdays(days: number[] | undefined): string {
 }
 
 function formatSchedule(task: AutoTask): string {
-  if (task.repeat === 'daily') return `每天 ${task.time}`
-  return `每周 ${formatWeekdays(task.weekdays)} ${task.time}`
+  const base = task.repeat === 'daily'
+    ? `每天 ${task.time}`
+    : `每周 ${formatWeekdays(task.weekdays)} ${task.time}`
+  if (task.retryTimes && task.retryTimes.length > 0) {
+    return `${base}（缺口重试：${task.retryTimes.join(' / ')}）`
+  }
+  return base
 }
 
 function nextRun(task: AutoTask, now: Dayjs = dayjs()): Dayjs | null {
-  const [hh, mm] = task.time.split(':').map((s) => parseInt(s, 10))
-  if (Number.isNaN(hh) || Number.isNaN(mm)) return null
-
-  if (task.repeat === 'daily') {
-    let target = now.hour(hh).minute(mm).second(0).millisecond(0)
-    if (!target.isAfter(now)) target = target.add(1, 'day')
-    return target
-  }
-
-  const days = task.weekdays || []
-  if (days.length === 0) return null
-  for (let offset = 0; offset < 14; offset++) {
-    const candidate = now
-      .add(offset, 'day')
-      .hour(hh)
-      .minute(mm)
-      .second(0)
-      .millisecond(0)
-    if (days.includes(candidate.day()) && candidate.isAfter(now)) {
-      return candidate
+  const times = [task.time, ...(task.retryTimes || [])].filter(Boolean)
+  let earliest: Dayjs | null = null
+  for (const t of times) {
+    const [hh, mm] = t.split(':').map((s) => parseInt(s, 10))
+    if (Number.isNaN(hh) || Number.isNaN(mm)) continue
+    let candidate: Dayjs | null = null
+    if (task.repeat === 'daily') {
+      candidate = now.hour(hh).minute(mm).second(0).millisecond(0)
+      if (!candidate.isAfter(now)) candidate = candidate.add(1, 'day')
+    } else {
+      const days = task.weekdays || []
+      if (days.length === 0) continue
+      for (let offset = 0; offset < 14; offset++) {
+        const c = now.add(offset, 'day').hour(hh).minute(mm).second(0).millisecond(0)
+        if (days.includes(c.day()) && c.isAfter(now)) {
+          candidate = c
+          break
+        }
+      }
+    }
+    if (candidate && (!earliest || candidate.isBefore(earliest))) {
+      earliest = candidate
     }
   }
-  return null
+  return earliest
 }
 
 function defaultLoginOf(taskList: AutoTask[], workflowList: WorkflowInfo[]): string {
@@ -334,8 +391,10 @@ function summarizeForm(values: Partial<FormValues>): string {
 }
 
 export default function Tasks(): JSX.Element {
+  const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
   const [tasks, setTasks] = useState<AutoTask[]>([])
+  const [builtinStatus, setBuiltinStatus] = useState<Record<string, BuiltinFillStatus>>({})
   const [keyword, setKeyword] = useState('')
   const [stationOptions, setStationOptions] = useState<{ value: string; label: string }[]>([])
   useEffect(() => {
@@ -370,6 +429,7 @@ export default function Tasks(): JSX.Element {
   const timeWatch = Form.useWatch('time', form)
   const nameWatch = Form.useWatch('name', form)
   const indicatorsWatch = Form.useWatch('indicators', form)
+  const autoFillWatch = Form.useWatch('autoFillGaps', form)
   const selectedIndicators = useMemo(() => indicatorsWatch || [], [indicatorsWatch])
   const [windows, setWindows] = useState<Record<string, [number, number]>>({})
   const [outputWindows, setOutputWindows] = useState<Record<string, [number, number]>>({})
@@ -448,23 +508,40 @@ export default function Tasks(): JSX.Element {
     return () => clearInterval(t)
   }, [])
 
+  const refreshBuiltinStatus = useCallback(async () => {
+    try {
+      const res = await api.getBuiltinTaskStatus()
+      setBuiltinStatus(res.items || {})
+    } catch {
+      // ignore if backend not ready
+    }
+  }, [])
+
   useEffect(() => {
     const init = async () => {
       const remote = await loadTasksFromApi()
-      if (remote.length > 0) {
-        setTasks(remote)
-      }
+      setTasks(remote)
+      void refreshBuiltinStatus()
     }
-    init()
+    void init()
     api.listWorkflows().then(setWorkflows).catch(() => {})
     api.listWorkflowGroups().then(setGroups).catch(() => {})
-  }, [])
+  }, [refreshBuiltinStatus])
 
-  const persist = useCallback((next: AutoTask[], dirty: AutoTask[]) => {
+  const persist = useCallback(async (next: AutoTask[], dirty: AutoTask[]): Promise<boolean> => {
+    const prev = tasks
     setTasks(next)
-    // 只写改过的那一条。以前每次都把全部任务 PUT 一遍，后端就会把调度器拆装同样多遍。
-    if (dirty.length) saveTaskConfigs(dirty)
-  }, [])
+    if (!dirty.length) return true
+    try {
+      await saveTaskConfigs(dirty)
+      void refreshBuiltinStatus()
+      return true
+    } catch (err) {
+      setTasks(prev)
+      message.error('保存任务失败：' + (err instanceof Error ? err.message : String(err)))
+      return false
+    }
+  }, [tasks, message, refreshBuiltinStatus])
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
@@ -507,7 +584,11 @@ export default function Tasks(): JSX.Element {
       autoUpload: false,
       indicatorRetry: 3,
       ukeyStationIds: [],
-      stationMode: 'all'
+      stationMode: 'all',
+      retentionDays: 30,
+      retryTimesText: '',
+      autoFillGaps: false,
+      syncAllIndicators: false
     })
     setWindows({})
     setOutputWindows({})
@@ -536,7 +617,11 @@ export default function Tasks(): JSX.Element {
       autoUpload: Boolean(task.autoUpload),
       indicatorRetry: task.indicatorRetry ?? 3,
       ukeyStationIds: task.ukeyStationIds || [],
-      stationMode: task.stationMode || 'all'
+      stationMode: task.stationMode || 'all',
+      retentionDays: task.retentionDays || (task.builtinRole === 'private' ? 60 : 30),
+      retryTimesText: (task.retryTimes || []).join(', '),
+      autoFillGaps: Boolean(task.autoFillGaps),
+      syncAllIndicators: Boolean(task.syncAllIndicators)
     })
     const saved = Object.fromEntries(
       Object.entries(task.indicatorWindows || {}).map(([name, window]) => [name, [window.start, window.end] as [number, number]])
@@ -596,14 +681,15 @@ export default function Tasks(): JSX.Element {
           savedOutputWindows[key] = { start: span[0], end: span[1] }
         }
       }
+      const timeStr = values.time.format('HH:mm')
       const payload: AutoTask = {
         id: editing?.id || uid(),
         name: values.name.trim(),
         login: values.login || '',
-        indicators: values.indicators,
+        indicators: values.indicators || [],
         repeat: values.repeat,
         weekdays: values.repeat === 'weekly' ? values.weekdays : undefined,
-        time: values.time.format('HH:mm'),
+        time: timeStr,
         backfillDays: dayWindow ? (dayWindow.start < 0 ? -dayWindow.start : 0) : (editing?.backfillDays ?? 1),
         coverDays: dayWindow ? (dayWindow.end >= 0 ? dayWindow.end + 1 : 0) : (editing?.coverDays ?? 0),
         indicatorWindows,
@@ -619,6 +705,11 @@ export default function Tasks(): JSX.Element {
         indicatorRetry: Number(values.indicatorRetry ?? 3),
         ukeyStationIds: values.ukeyStationIds || [],
         stationMode: values.stationMode === 'any_one' ? 'any_one' : 'all',
+        builtinRole: editing?.builtinRole || '',
+        retentionDays: values.autoFillGaps ? Math.max(1, Number(values.retentionDays ?? 30)) : 0,
+        retryTimes: parseRetryTimesInput(values.retryTimesText, timeStr),
+        autoFillGaps: Boolean(values.autoFillGaps),
+        syncAllIndicators: Boolean(values.syncAllIndicators),
         enabled: values.enabled,
         remark: values.remark?.trim() || undefined,
         createdAt: editing?.createdAt || Date.now()
@@ -626,7 +717,8 @@ export default function Tasks(): JSX.Element {
       const next = editing
         ? tasks.map((t) => (t.id === editing.id ? payload : t))
         : [payload, ...tasks]
-      persist(next, [payload])
+      const savedOk = await persist(next, [payload])
+      if (!savedOk) return
 
       // 同时保存为后端 YAML 任务文件（含调度信息）
       try {
@@ -680,24 +772,69 @@ export default function Tasks(): JSX.Element {
       okText: '删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
-      onOk: () => {
-        persist(tasks.filter((t) => t.id !== task.id), [])
-        deleteTaskConfig(task.id)
-        message.success('已删除')
+      onOk: async () => {
+        try {
+          await api.deleteTaskConfig(task.id)
+          await persist(tasks.filter((t) => t.id !== task.id), [])
+          message.success('已删除')
+        } catch (err) {
+          message.error('删除任务失败：' + (err instanceof Error ? err.message : String(err)))
+          throw err
+        }
       }
     })
   }
 
   const toggleEnabled = (task: AutoTask, enabled: boolean): void => {
     const updated = { ...task, enabled }
-    persist(tasks.map((t) => (t.id === task.id ? updated : t)), [updated])
+    void persist(tasks.map((t) => (t.id === task.id ? updated : t)), [updated])
   }
 
-  const runNow = (task: AutoTask): void => {
-    // 用任务名作为 task 标识
+  const startTaskProgress = (task: AutoTask): void => {
     setTaskProgressName(task.id)
     setTaskProgressTitle(task.name)
     setTaskProgressOpen(true)
+  }
+
+  const runNow = async (task: AutoTask): Promise<void> => {
+    try {
+      const pre = await api.checkPreflight(task.id)
+      if (!pre.ok && pre.issues.length > 0) {
+        modal.confirm({
+          title: '运行前就绪检查提示',
+          width: 480,
+          okText: '仍要继续执行',
+          cancelText: '先去准备硬件/网络',
+          content: (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
+              {pre.issues.map((issue, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: 8,
+                    background: 'var(--app-warn-soft, #fffbe6)',
+                    border: '1px solid var(--app-warn-border, #ffe58f)',
+                    fontSize: 13
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: '#d97706', marginBottom: 2 }}>
+                    {issue.kind === 'wifi' ? '📶 ' : '🔑 '}
+                    {issue.title}
+                  </div>
+                  <div style={{ color: 'var(--app-text-secondary, #59606b)', fontSize: 12.5, lineHeight: 1.55 }}>{issue.detail}</div>
+                </div>
+              ))}
+            </div>
+          ),
+          onOk: () => startTaskProgress(task)
+        })
+        return
+      }
+    } catch {
+      // 检查接口不可用时不阻断用户执行
+    }
+    startTaskProgress(task)
   }
 
   // ---- 导入任务配置（多文件 JSON） ----
@@ -766,10 +903,11 @@ export default function Tasks(): JSX.Element {
           onSearch={setKeyword}
         />
         <Space>
-          <Tooltip title="重新加载本地任务">
+          <Tooltip title="重新加载本地任务与补缺进度">
             <Button icon={<ReloadOutlined />} onClick={async () => {
               const remote = await loadTasksFromApi()
-              if (remote.length > 0) setTasks(remote)
+              setTasks(remote)
+              void refreshBuiltinStatus()
             }} />
           </Tooltip>
           <Button icon={<ImportOutlined />} onClick={handleImportTaskConfigs}>
@@ -801,18 +939,70 @@ export default function Tasks(): JSX.Element {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 360px))',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
             gap: 16
           }}
         >
           {filtered.map((task) => {
             const next = task.enabled ? nextRun(task) : null
             const dateLines = describeTaskDateLines(task, workflows, groups)
+            const isBuiltin = Boolean(task.builtinRole)
+            const fillStat = builtinStatus[task.id]
+            const retentionDays = task.retentionDays || (task.builtinRole === 'private' ? 60 : 30)
+            const fillPct = fillStat && fillStat.total_cells > 0 ? fillStat.fill_rate_pct : 0
+            const fillFull = Boolean(fillStat && fillStat.total_gaps === 0 && fillStat.total_cells > 0)
+            const fillColor = fillFull
+              ? '#10B981'
+              : fillStat && fillStat.total_cells > 0
+                ? 'var(--app-primary, #1F5FFF)'
+                : 'var(--app-text-muted, #8c95a2)'
+            const fillTooltip = fillStat ? (
+              <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                <div style={{ fontWeight: 600, marginBottom: 2 }}>
+                  保留期 {fillStat.start_date.slice(5)} ～ {fillStat.end_date.slice(5)}（留 {retentionDays} 天）
+                </div>
+                {fillStat.total_cells === 0 ? (
+                  <div>导入指标工作流后自动纳入监测</div>
+                ) : (
+                  <>
+                    <div>
+                      到位率 <strong>{fillStat.fill_rate_pct}%</strong>
+                      {fillStat.total_gaps === 0 ? ' · 已全满' : ` · 缺 ${fillStat.total_gaps}`}
+                    </div>
+                    <div style={{ opacity: 0.85 }}>
+                      完整 {fillStat.ok_cells}/{fillStat.total_cells} · 缺失 {fillStat.missing_cells} · 空表/缺列 {fillStat.incomplete_cells}
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : null
             return (
               <Card
                 key={task.id}
-                styles={{ body: { padding: 18 } }}
-                style={{ borderRadius: 12 }}
+                styles={{
+                  body: {
+                    padding: task.autoFillGaps && fillStat ? '18px 18px 20px' : 18,
+                    height: '100%',
+                    display: 'flex',
+                    flexDirection: 'column'
+                  }
+                }}
+                style={{
+                  borderRadius: 12,
+                  height: '100%',
+                  position: 'relative',
+                  overflow: 'hidden',
+                  background: task.builtinRole === 'public'
+                    ? 'var(--app-primary-soft, #f8faff)'
+                    : task.builtinRole === 'private'
+                      ? 'var(--app-success-soft, #f6fbf8)'
+                      : 'var(--app-surface, #ffffff)',
+                  borderColor: task.builtinRole === 'public'
+                    ? 'var(--app-primary-border, #e4ecfb)'
+                    : task.builtinRole === 'private'
+                      ? 'var(--app-success-border, #e0efe6)'
+                      : undefined
+                }}
                 hoverable
               >
                 {/* 右上角操作 */}
@@ -828,37 +1018,86 @@ export default function Tasks(): JSX.Element {
                   <Tooltip title="编辑">
                     <Button
                       type="text"
-                      size="small"
                       icon={<EditOutlined />}
                       onClick={() => openEdit(task)}
                     />
                   </Tooltip>
-                  <Tooltip title="删除">
-                    <Button
-                      type="text"
-                      size="small"
-                      danger
-                      icon={<DeleteOutlined />}
-                      onClick={() => handleDelete(task)}
-                    />
-                  </Tooltip>
+                  {!isBuiltin && (
+                    <Tooltip title="删除">
+                      <Button
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        onClick={() => handleDelete(task)}
+                      />
+                    </Tooltip>
+                  )}
                 </div>
 
-                {/* 标题 */}
+                {/* 标题 + 内置标签 + 紧凑到位率数字 */}
                 <div
                   style={{
-                    fontSize: 16,
-                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'nowrap',
+                    minWidth: 0,
                     marginBottom: 12,
-                    paddingRight: 64,
-                    color: '#1A1D21'
+                    paddingRight: isBuiltin ? 38 : 72
                   }}
                 >
-                  {task.name}
+                  <Tooltip title={task.name}>
+                    <span
+                      style={{
+                        fontSize: 16,
+                        fontWeight: 600,
+                        color: 'var(--app-text, #1A1D21)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        minWidth: 0
+                      }}
+                    >
+                      {task.name}
+                    </span>
+                  </Tooltip>
+                  {isBuiltin && (
+                    <Tag color={task.builtinRole === 'public' ? 'blue' : 'green'} bordered={false} style={{ margin: 0, flexShrink: 0 }}>
+                      {task.builtinRole === 'public' ? '内置 · 公有' : '内置 · 私有'}
+                    </Tag>
+                  )}
+                  {task.autoFillGaps && (
+                    <Tag bordered={false} style={{ margin: 0, flexShrink: 0 }}>
+                      留 {retentionDays} 天
+                    </Tag>
+                  )}
+                  {task.autoFillGaps && fillStat && (
+                    <Tooltip title={fillTooltip}>
+                      <span
+                        className="task-card-fill-stat"
+                        style={{
+                          marginLeft: 'auto',
+                          flexShrink: 0,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          fontVariantNumeric: 'tabular-nums',
+                          color: fillColor,
+                          cursor: 'pointer'
+                        }}
+                        onClick={() => navigate('/')}
+                      >
+                        {fillStat.total_cells === 0
+                          ? '待配指标'
+                          : fillStat.total_gaps === 0
+                            ? '100%'
+                            : `${fillStat.fill_rate_pct}% · 缺 ${fillStat.total_gaps}`}
+                      </span>
+                    </Tooltip>
+                  )}
                 </div>
 
-                {/* 信息行 */}
-                <div style={{ fontSize: 13, color: '#5A6068', lineHeight: 1.9 }}>
+                {/* 信息行（全部单行不换行，超出省略号 + hover 完整提示） */}
+                <div style={{ fontSize: 13, color: '#5A6068', lineHeight: 1.9, display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 14 }}>
                   <InfoLine
                     icon={<CalendarOutlined />}
                     label="调度"
@@ -866,14 +1105,13 @@ export default function Tasks(): JSX.Element {
                   />
                   <InfoLine
                     icon={<ReloadOutlined />}
-                    label="日期"
-                    value={<Tooltip overlayStyle={{ maxWidth: 'min(80vw, 700px)' }} title={
+                    label={task.autoFillGaps ? '指标' : '日期'}
+                    value={task.autoFillGaps
+                      ? (task.indicators.length > 0 ? `${task.indicators.length} 项` : '未配置')
+                      : dateLines.join('；')}
+                    tooltip={!task.autoFillGaps ? (
                       <div>{dateLines.map((line, index) => <div key={index} style={{ whiteSpace: 'nowrap' }}>{line}</div>)}</div>
-                    }>
-                      <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {dateLines.join('；')}
-                      </span>
-                    </Tooltip>}
+                    ) : undefined}
                   />
                   <InfoLine
                     icon={<FolderOutlined />}
@@ -895,15 +1133,14 @@ export default function Tasks(): JSX.Element {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    marginTop: 16,
+                    marginTop: 'auto',
                     paddingTop: 12,
-                    borderTop: '1px solid #F0F1F2'
+                    borderTop: '1px solid var(--app-border-subtle, #F0F1F2)'
                   }}
                 >
                   <Space size={8}>
                     <Switch
                       checked={task.enabled}
-                      size="small"
                       onChange={(v) => toggleEnabled(task, v)}
                     />
                     <Badge
@@ -915,11 +1152,45 @@ export default function Tasks(): JSX.Element {
                       }
                     />
                   </Space>
-                  <Button type="primary" size="small" icon={<PlayCircleOutlined />}
-                    onClick={() => runNow(task)}>
-                    立即执行
-                  </Button>
+                  <Space size={6}>
+                    {isBuiltin && (
+                      <Button icon={<AppstoreOutlined />} onClick={() => navigate('/')}>
+                        到位图
+                      </Button>
+                    )}
+                    <Button
+                      type="primary"
+                      icon={<PlayCircleOutlined />}
+                      onClick={() => { void runNow(task) }}
+                    >
+                      {task.autoFillGaps ? '立即补缺' : '立即执行'}
+                    </Button>
+                  </Space>
                 </div>
+
+                {/* 底部贴边保留期完整度进度条（hover 展开详情，点击跳到位图） */}
+                {task.autoFillGaps && fillStat && (
+                  <Tooltip title={fillTooltip} placement="bottom">
+                    <div
+                      className="task-card-progress-hit"
+                      role="progressbar"
+                      aria-valuenow={Math.round(fillPct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      onClick={() => navigate('/')}
+                    >
+                      <div className="task-card-progress-track">
+                        <div
+                          className="task-card-progress-fill"
+                          style={{
+                            width: `${Math.max(fillPct, fillStat.total_cells > 0 ? 2 : 0)}%`,
+                            background: fillColor
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </Tooltip>
+                )}
               </Card>
             )
           })}
@@ -947,7 +1218,6 @@ export default function Tasks(): JSX.Element {
         ]}
       >
         <Steps
-          size="small"
           current={step}
           style={{ flexShrink: 0, margin: '8px 0 16px' }}
           onChange={(next) => {
@@ -1006,7 +1276,7 @@ export default function Tasks(): JSX.Element {
           <Form.Item
             label="采集指标"
             name="indicators"
-            rules={[
+            rules={editing?.builtinRole ? [] : [
               { required: true, message: '至少选择一个指标' },
               {
                 validator: (_, val: string[]) =>
@@ -1018,6 +1288,57 @@ export default function Tasks(): JSX.Element {
           >
             <IndicatorTreeSelect workflows={workflows} groups={groups} placeholder="选择采集指标" />
           </Form.Item>
+
+          {/* 保留期全量补缺 */}
+          <div
+            style={{
+              background: 'var(--app-surface-subtle, #fafbf9)',
+              border: '1px solid var(--app-border, #e7e8e3)',
+              borderRadius: 10,
+              padding: '10px 14px',
+              marginBottom: 14
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: autoFillWatch ? 10 : 0 }}>
+              <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--app-text, #1A1D21)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>保留期自动补缺</span>
+                <Tooltip title="自动扫描本地缺失、空表或缺列文件，在重试时段再次尝试，已完整到位的自动跳过">
+                  <ExclamationCircleOutlined style={{ color: '#98a2b3', fontSize: 13, cursor: 'help' }} />
+                </Tooltip>
+              </span>
+              <Form.Item name="autoFillGaps" valuePropName="checked" style={{ marginBottom: 0 }}>
+                <Switch checkedChildren="开" unCheckedChildren="关" />
+              </Form.Item>
+            </div>
+            {autoFillWatch && (
+              <div className="task-form-grid" style={{ marginTop: 8 }}>
+                <Form.Item
+                  label="保留天数"
+                  name="retentionDays"
+                  tooltip="保证最近 N 天内到期数据本地齐全"
+                >
+                  <InputNumber min={1} max={365} precision={0} addonAfter="天" style={{ width: '100%' }} />
+                </Form.Item>
+                <Form.Item
+                  label="重试时间点"
+                  name="retryTimesText"
+                  tooltip="逗号分隔，如 11:30, 15:00, 18:30, 21:30；已满自动跳过"
+                >
+                  <Input placeholder="11:30, 15:00, 18:30, 21:30" />
+                </Form.Item>
+                {editing?.builtinRole && (
+                  <Form.Item
+                    label="自动同步新指标"
+                    name="syncAllIndicators"
+                    tooltip="导入新的公有或私有指标工作流时自动纳入本任务"
+                    valuePropName="checked"
+                  >
+                    <Switch checkedChildren="开" unCheckedChildren="关" />
+                  </Form.Item>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="task-form-grid task-schedule-grid">
           <Form.Item label="执行时间" required style={{ marginBottom: 8 }}>
@@ -1194,13 +1515,22 @@ export default function Tasks(): JSX.Element {
         onCancel={() => setCatchupOpen(false)}
         tasks={tasks}
         onRun={(selection) => {
-          const groups = [
-            ...Object.values(selection.indicatorDates),
-            ...Object.values(selection.indicatorMonths)
-          ].filter((item) => item.length > 0)
-          const same = groups.length > 0 && groups.every((item) => item.join() === groups[0].join())
+          const periodEntries: { kind: PeriodKind; values: string[] }[] = [
+            ...Object.entries(selection.indicatorDates).map(([name, values]) => {
+              const wf = workflows.find((item) => item.name === name)
+              const kind: PeriodKind = wf?.date_kind === 'week' ? 'week' : 'day'
+              return { kind, values }
+            }),
+            ...Object.values(selection.indicatorMonths).map((values) => ({
+              kind: 'month' as PeriodKind,
+              values
+            }))
+          ].filter((entry) => entry.values.length > 0)
+          const same = periodEntries.length > 0 && periodEntries.every(
+            (entry) => entry.kind === periodEntries[0].kind && entry.values.join() === periodEntries[0].values.join()
+          )
           const title = same
-            ? (groups[0].length <= 4 ? groups[0].join('、') : `${groups[0][0]} … ${groups[0][groups[0].length - 1]}`)
+            ? formatPeriodSummary(periodEntries[0].values, periodEntries[0].kind, 2)
             : `${selection.indicators.length} 个指标分别补数`
           setCatchupTitle(`补数据：${title}`)
           setCatchupRun({
@@ -1231,7 +1561,10 @@ export default function Tasks(): JSX.Element {
         headless={false}
         minimized={false}
         isTask={true}
-        onClose={() => setTaskProgressOpen(false)}
+        onClose={() => {
+          setTaskProgressOpen(false)
+          void refreshBuiltinStatus()
+        }}
       />
       <ProgressModal
         open={catchupProgressOpen}
@@ -1242,7 +1575,10 @@ export default function Tasks(): JSX.Element {
         minimized={false}
         isTask={true}
         catchup={catchupRun}
-        onClose={() => setCatchupProgressOpen(false)}
+        onClose={() => {
+          setCatchupProgressOpen(false)
+          void refreshBuiltinStatus()
+        }}
       />
     </div>
   )
@@ -1289,7 +1625,6 @@ function OutputWindowList({ indicator, outputs, fallback, value, onChange }: Out
             {output.in_loop ? (
               <>
                 <Segmented
-                  size="small"
                   value={span ? 'own' : 'follow'}
                   options={[{ label: '跟随', value: 'follow' }, { label: '单独', value: 'own' }]}
                   onChange={(mode: string) => mode === 'own'
@@ -1330,7 +1665,15 @@ function OutputWindowList({ indicator, outputs, fallback, value, onChange }: Out
             <span className="task-output-label">{key.slice(prefix.length)}</span>
             <Tag color="red" bordered={false}>已失效</Tag>
           </div>
-          <Button type="link" danger size="small" style={{ justifySelf: 'start', paddingLeft: 0 }} onClick={() => remove(key)}>删除</Button>
+          <Popconfirm
+            title="确认删除此已失效导出项？"
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => remove(key)}
+          >
+            <Button type="link" danger style={{ justifySelf: 'start', paddingLeft: 0 }}>删除</Button>
+          </Popconfirm>
           <span className="task-output-follow">
             工作流里找不到这个导出，运行时按指标范围：{describeWindow(...value[key])}
           </span>
@@ -1344,14 +1687,35 @@ interface InfoLineProps {
   icon: React.ReactNode
   label: string
   value: React.ReactNode
+  tooltip?: React.ReactNode
 }
 
-function InfoLine({ icon, label, value }: InfoLineProps): JSX.Element {
+function InfoLine({ icon, label, value, tooltip }: InfoLineProps): JSX.Element {
+  const tipContent = tooltip ?? (typeof value === 'string' ? value : undefined)
+  const textNode = (
+    <span
+      style={{
+        color: 'var(--app-text, #1A1D21)',
+        minWidth: 0,
+        flex: 1,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        display: 'block'
+      }}
+    >
+      {value}
+    </span>
+  )
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
       <span style={{ color: '#8A8F95', fontSize: 12, flexShrink: 0 }}>{icon}</span>
       <span style={{ color: '#8A8F95', minWidth: 64, flexShrink: 0 }}>{label}</span>
-      <span style={{ color: '#1A1D21', minWidth: 0, flex: 1 }}>{value}</span>
+      {tipContent ? (
+        <Tooltip title={tipContent} overlayStyle={{ maxWidth: 'min(80vw, 700px)' }}>
+          {textNode}
+        </Tooltip>
+      ) : textNode}
     </div>
   )
 }

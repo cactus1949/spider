@@ -40,6 +40,13 @@ def _free_port() -> int:
     return port
 
 
+async def _launch_headless(playwright):
+    try:
+        return await playwright.chromium.launch(headless=True)
+    except Exception:
+        return await playwright.chromium.launch(channel="chrome", headless=True)
+
+
 @pytest.fixture(scope="module")
 def workflow_mock_server() -> str:
     import uvicorn
@@ -125,7 +132,7 @@ async def test_verified_workflow_runs_against_mocksite(
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(
@@ -197,7 +204,7 @@ async def test_pick_date_selects_specific_date_in_mock_picker_lab(
     target = "2026-06-15"
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(viewport={"width": 1024, "height": 768})
@@ -223,7 +230,7 @@ async def test_pick_date_ignores_hidden_other_picker_header(
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await _launch_headless(p)
         page = await browser.new_page(viewport={"width": 1024, "height": 768})
         runner = WorkflowRunner({"name": "结算结束日期", "steps": []}, download_dir=str(tmp_path))
         runner.pages = [page]
@@ -257,7 +264,7 @@ async def test_pick_date_rejects_calendar_success_when_input_stays_wrong(
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await _launch_headless(p)
         page = await browser.new_page(viewport={"width": 1024, "height": 768})
         runner = WorkflowRunner({"name": "结算结束日期", "steps": []}, download_dir=str(tmp_path))
         runner.pages = [page]
@@ -318,7 +325,7 @@ async def test_stale_document_gateway_400_recovers_with_fresh_tab(
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(
@@ -373,7 +380,7 @@ async def test_stale_document_reload_stays_400_new_document_is_200(
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(viewport={"width": 1280, "height": 800})
@@ -428,7 +435,7 @@ async def test_export_failure_uses_mocksite_api_fallback(
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(
@@ -485,7 +492,7 @@ async def test_reset_site_storage_clears_local_state_before_login(
 
     async with async_playwright() as p:
         try:
-            browser = await p.chromium.launch(headless=True)
+            browser = await _launch_headless(p)
         except Exception as exc:
             pytest.skip(f"Playwright Chromium 不可用: {exc}")
         context = await browser.new_context(viewport={"width": 1280, "height": 800})

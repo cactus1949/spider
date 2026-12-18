@@ -1,0 +1,19 @@
+name: 演练登录
+type: login
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/login?fixture=workflow
+  - action: wait
+    selector: ".captcha img"
+  - action: fill
+    selector: "#mock-pin"
+    value: "DEMO"
+  - action: fill
+    selector: "#mock-code"
+    value: "4826"
+  - action: click
+    selector: "#mock-login"
+  - action: wait
+    ms: 800
+  - action: wait
+    selector: "#market-date"

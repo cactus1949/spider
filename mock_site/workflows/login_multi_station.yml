@@ -1,0 +1,19 @@
+name: 多场站证书登录（按证书密码区分场站）
+type: login
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/login?fixture=workflow
+  - action: wait
+    selector: ".captcha img"
+  - action: fill
+    selector: "#mock-pin"
+    value: "${CERT_PASSWORD}"
+  - action: fill
+    selector: "#mock-code"
+    value: "4826"
+  - action: click
+    selector: "#mock-login"
+  - action: wait
+    ms: 800
+  - action: wait
+    selector: ".el-menu"

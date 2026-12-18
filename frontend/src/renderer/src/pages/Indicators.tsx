@@ -824,21 +824,21 @@ steps:
           else void handleMoveWorkflow(payload.id, id)
         } : undefined}
         style={{ display: 'flex', alignItems: 'center', minHeight: isGroup ? 40 : 36, paddingLeft: 8 + depth * 14,
-        paddingRight: 4, cursor: 'pointer', background: isGroup ? (dragOverGroup === id ? '#e6f4ff' : '#f5f7fa') : selected === id ? '#e6f4ff' : undefined,
-        borderBottom: isGroup ? '1px solid #e9edf2' : undefined,
-        boxShadow: isGroup && dragOverGroup === id ? 'inset 0 0 0 1px #1677ff' : undefined,
-        borderLeft: selected === id && !isGroup ? '3px solid #1677ff' : '3px solid transparent' }}>
+        paddingRight: 4, cursor: 'pointer', background: isGroup ? (dragOverGroup === id ? 'var(--app-primary-soft, #e6f4ff)' : 'var(--app-surface-subtle, #f5f7fa)') : selected === id ? 'var(--app-primary-soft, #e6f4ff)' : undefined,
+        borderBottom: isGroup ? '1px solid var(--app-border-subtle, #e9edf2)' : undefined,
+        boxShadow: isGroup && dragOverGroup === id ? 'inset 0 0 0 1px var(--app-primary, #1677ff)' : undefined,
+        borderLeft: selected === id && !isGroup ? '3px solid var(--app-primary, #1677ff)' : '3px solid transparent' }}>
         <span style={{ width: 17, flexShrink: 0 }}>{isGroup ? (expanded ? '▾' : '▸') : ''}</span>
-        {isGroup && <span style={{ color: '#667085', marginRight: 6, display: 'inline-flex' }}>{expanded ? <FolderOpenOutlined /> : <FolderOutlined />}</span>}
+        {isGroup && <span style={{ color: 'var(--app-text-secondary, #667085)', marginRight: 6, display: 'inline-flex' }}>{expanded ? <FolderOpenOutlined /> : <FolderOutlined />}</span>}
         {!isGroup && <Tag color={workflow?.type === 'login' ? 'orange' : 'blue'} style={{ margin: '0 6px 0 0', padding: '0 4px', fontSize: 10, lineHeight: '17px', flexShrink: 0 }}>{workflow?.type === 'login' ? '登录' : '指标'}</Tag>}
         <span title={node.title} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13,
-          fontWeight: isGroup ? 600 : 400, color: isGroup ? '#344054' : undefined }}>
+          fontWeight: isGroup || selected === id ? 600 : 400, color: isGroup || selected === id ? 'var(--app-text, #344054)' : undefined }}>
           {isGroup ? node.label : workflow?.label || id}
         </span>
-        {isGroup && <Button type="text" size="small" icon={<PlusOutlined />} title="在此分组下增加" onClick={(event) => { event.stopPropagation(); beginCreate(id) }} />}
-        <Button type="text" size="small" icon={<EditOutlined />} title="编辑" onClick={(event) => { event.stopPropagation(); beginEdit(id, isGroup) }} />
+        {isGroup && <Button type="text" icon={<PlusOutlined />} title="在此分组下增加" onClick={(event) => { event.stopPropagation(); beginCreate(id) }} />}
+        <Button type="text" icon={<EditOutlined />} title="编辑" onClick={(event) => { event.stopPropagation(); beginEdit(id, isGroup) }} />
         <Popconfirm title="确定删除？" onConfirm={(event) => { event?.stopPropagation(); if (isGroup) void handleDeleteGroup(id); else void handleDelete(id) }}>
-          <Button type="text" size="small" danger icon={<DeleteOutlined />} title="删除" onClick={(event) => event.stopPropagation()} />
+          <Button type="text" danger icon={<DeleteOutlined />} title="删除" onClick={(event) => event.stopPropagation()} />
         </Popconfirm>
       </div>
       {isGroup && expanded && node.children?.map((child) => renderNode(child, depth + 1))}
@@ -850,17 +850,16 @@ steps:
     <div style={{ display: 'flex', flex: 1, minHeight: 0, gap: 12, overflow: 'hidden', minWidth: 0 }}>
       {/* ====== 左侧：指标列表 ====== */}
       <Card
-        size="small"
         title={
           <Space>
             <FileTextOutlined />
             <span>指标配置</span>
-            <Tooltip title="刷新列表"><Button type="text" size="small" icon={<ReloadOutlined />} onClick={loadList} aria-label="刷新列表" /></Tooltip>
+            <Tooltip title="刷新列表"><Button type="text" icon={<ReloadOutlined />} onClick={loadList} aria-label="刷新列表" /></Tooltip>
           </Space>
         }
         extra={
           <Tooltip title="增加分组、指标或登录">
-            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => beginCreate(null)} aria-label="增加" />
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => beginCreate(null)} aria-label="增加" />
           </Tooltip>
         }
         style={{ width: 350, maxWidth: '40vw', flexShrink: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
@@ -869,7 +868,7 @@ steps:
         <div style={{ padding: 8 }}><Input.Search placeholder="搜索名称或分组路径" value={treeSearch} onChange={(event) => setTreeSearch(event.target.value)} allowClear /></div>
         <input ref={archiveInput} type="file" accept=".zip" style={{ display: 'none' }} onChange={(event) => { void importArchive(event.target.files?.[0]); event.target.value = '' }} />
         <div
-          style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: dragOverGroup === '__root__' ? '#f0f7ff' : undefined }}
+          style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: dragOverGroup === '__root__' ? 'var(--app-primary-soft, #f0f7ff)' : undefined }}
           onDragOver={(event) => {
             // 只响应空白区域：落在行/子容器上的事件不在此处理
             if (event.target !== event.currentTarget || !event.dataTransfer.types.includes(DRAG_MIME)) return
@@ -893,20 +892,19 @@ steps:
             <Empty description={treeSearch ? "没有匹配项目" : "暂无指标"} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 40 }} />
           ) : tree.map((node) => renderNode(node))}
         </div>
-        <div style={{ borderTop: '1px solid #f0f0f0', padding: '8px 12px', display: 'flex', gap: 8, flexShrink: 0 }}>
+        <div style={{ borderTop: '1px solid var(--app-border-subtle, #f0f0f0)', padding: '8px 12px', display: 'flex', gap: 8, flexShrink: 0 }}>
           <Dropdown menu={{ items: [
             { key: 'yaml', label: '导入 YAML', onClick: handleImport },
             { key: 'zip', label: '导入 ZIP', onClick: () => archiveInput.current?.click() }
           ] }}>
-            <Button size="small" icon={<ImportOutlined />}>导入</Button>
+            <Button icon={<ImportOutlined />}>导入</Button>
           </Dropdown>
-          <Button size="small" icon={<ExportOutlined />} onClick={handleExportAll}>导出全部</Button>
+          <Button icon={<ExportOutlined />} onClick={handleExportAll}>导出全部</Button>
         </div>
       </Card>
 
       {/* ====== 右侧：YAML 编辑区 ====== */}
       <Card
-        size="small"
         title={
           <Space>
             <CodeOutlined />
@@ -918,7 +916,7 @@ steps:
           selected && (
             <Space>
               <Text type="secondary" style={{ fontSize: 11 }}>Ctrl+S 保存</Text>
-              <Button type="primary" size="small" icon={<SaveOutlined />} disabled={!dirty} onClick={handleSave}>保存</Button>
+              <Button type="primary" icon={<SaveOutlined />} disabled={!dirty} onClick={handleSave}>保存</Button>
             </Space>
           )
         }
@@ -933,14 +931,14 @@ steps:
             <div style={{
               display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0,
               padding: '4px 8px',
-              background: browserRunning ? '#f6ffed' : '#fafafa',
-              borderRadius: 4, border: '1px solid #f0f0f0'
+              background: browserRunning ? 'var(--app-success-soft, #f6ffed)' : 'var(--app-surface-subtle, #fafafa)',
+              borderRadius: 4, border: `1px solid ${browserRunning ? 'var(--app-success-border, #b7eb8f)' : 'var(--app-border-subtle, #f0f0f0)'}`
             }}>
               <Tag color={browserRunning ? 'green' : 'default'}>{browserRunning ? '使用顶部已连接会话' : '请先在顶部连接浏览器'}</Tag>
               {browserRunning && browserUrl && (
                 <Text type="secondary" style={{ fontSize: 11, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{browserUrl}</Text>
               )}
-              <Button size="small" type="text" icon={stepView ? <EyeOutlined /> : <UnorderedListOutlined />}
+              <Button type="text" icon={stepView ? <EyeOutlined /> : <UnorderedListOutlined />}
                 onClick={() => {
                   if (stepView) commitAllExpanded()
                   setExpandedKeys(new Set())
@@ -950,7 +948,7 @@ steps:
               {stepView && (
                 <>
                   {playing ? (
-                    <Button size="small" type="text" danger
+                    <Button type="text" danger
                       icon={<PauseCircleOutlined />}
                       onClick={() => {
                         if (stepRunRef.current) cancelBrowserRun(stepRunRef.current, (error) => {
@@ -962,7 +960,7 @@ steps:
                       }}
                     >停止</Button>
                   ) : (
-                    <Button size="small" type="text" icon={<PlayCircleOutlined style={{ color: '#52c41a' }} />}
+                    <Button type="text" icon={<PlayCircleOutlined style={{ color: '#52c41a' }} />}
                       onClick={() => handlePlayStep(1, 'from_here')}>播放全部</Button>
                   )}
                 </>
@@ -975,7 +973,7 @@ steps:
               return (
                 <div className="indicator-profile-bar">
                   <span className="indicator-profile-label"><CalendarOutlined />日期范围</span>
-                  <Button size="small" loading={profileBusy} onClick={() => setProfileOpen(true)}>
+                  <Button loading={profileBusy} onClick={() => setProfileOpen(true)}>
                     {describeProfile(dateKind, windowSpan[0], windowSpan[1])}
                     <EditOutlined style={{ color: '#a0a6ad' }} />
                   </Button>
@@ -1005,8 +1003,8 @@ steps:
                     const active = playing && playingStep === i + 1
                     const result = stepResults[i + 1]
                     const expanded = expandedKeys.has(i)
-                    const bgColor = active ? '#e6f4ff' : result === 'done' ? '#f6ffed' : result === 'error' ? '#fff2f0' : expanded ? '#e6f4ff' : '#fafafa'
-                    const borderColor = active ? '#91caff' : result === 'done' ? '#b7eb8f' : result === 'error' ? '#ffccc7' : expanded ? '#1677ff' : '#f0f0f0'
+                    const bgColor = active ? 'var(--app-primary-soft, #e6f4ff)' : result === 'done' ? 'var(--app-success-soft, #f6ffed)' : result === 'error' ? 'var(--app-error-soft, #fff2f0)' : expanded ? 'var(--app-primary-soft, #e6f4ff)' : 'var(--app-surface-subtle, #fafafa)'
+                    const borderColor = active ? 'var(--app-primary-border, #91caff)' : result === 'done' ? 'var(--app-success-border, #b7eb8f)' : result === 'error' ? 'var(--app-error-border, #ffccc7)' : expanded ? 'var(--app-primary, #1677ff)' : 'var(--app-border-subtle, #f0f0f0)'
                     const c: Record<string, string> = { click: 'blue', export: 'red', pick_date: 'purple', repeat: 'geekblue', wait: 'orange', login: 'green', captcha: 'volcano', pause: 'gold' }
                     return (
                       <div key={i} style={{
@@ -1037,27 +1035,27 @@ steps:
                             title={disabledSteps.has(i + 1) ? '已禁用（全量执行时跳过）' : '已启用（点击禁用）'}>
                             {disabledSteps.has(i + 1)
                               ? <EyeInvisibleOutlined style={{ fontSize: 13, color: '#ccc' }} />
-                              : <EyeOutlined style={{ fontSize: 13, color: '#1677ff' }} />
+                              : <EyeOutlined style={{ fontSize: 13, color: 'var(--app-primary, #1677ff)' }} />
                             }
                           </span>
                           <span style={{ width: 18, fontSize: 11, color: '#999', textAlign: 'center', flexShrink: 0 }}>{i + 1}</span>
                           <Tag color={c[action] || 'default'} style={{ fontSize: 10, lineHeight: '16px', padding: '0 4px', margin: 0, flexShrink: 0 }}>{action}</Tag>
-                          <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+                          <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: 'var(--app-text, #333)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
                           <span style={{ fontSize: 10, color: '#bbb', flexShrink: 0, transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform .2s' }}>▶</span>
                           {!playing && (
                             <Space.Compact style={{ flexShrink: 0, marginLeft: 2 }}>
-                              <Button type="text" size="small" style={{ padding: '0 2px', height: 22 }}
-                                icon={<CaretRightOutlined style={{ fontSize: 11 }} />}
+                              <Button type="text"
+                                icon={<CaretRightOutlined />}
                                 onClick={(e) => { e.stopPropagation(); handlePlayStep(i + 1, 'single') }} title="执行此步" />
-                              <Button type="text" size="small" style={{ padding: '0 2px', height: 22 }}
-                                icon={<DoubleRightOutlined style={{ fontSize: 11 }} />}
+                              <Button type="text"
+                                icon={<DoubleRightOutlined />}
                                 onClick={(e) => { e.stopPropagation(); handlePlayStep(i + 1, 'to_here') }} title="执行到此" />
                             </Space.Compact>
                           )}
                         </div>
                         {/* 展开的 YAML 编辑区 */}
                         {expanded && (
-                          <div style={{ padding: '6px 8px', background: '#fff', borderTop: '1px solid #f0f0f0' }}>
+                          <div style={{ padding: '6px 8px', background: 'var(--app-surface, #fff)', borderTop: '1px solid var(--app-border-subtle, #f0f0f0)' }}>
                             <div style={{ marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
                               <span style={{ fontSize: 11, color: '#888' }}>动作:</span>
                               <select
@@ -1074,12 +1072,12 @@ steps:
                                   }
                                   setEditBuffers(p => ({ ...p, [i]: lines.join('\n') }))
                                 }}
-                                style={{ padding: '2px 6px', fontSize: 11, border: '1px solid #d9d9d9', borderRadius: 4 }}
+                                style={{ padding: '2px 6px', fontSize: 11, border: '1px solid var(--app-border, #d9d9d9)', background: 'var(--app-surface, #fff)', color: 'var(--app-text, #1a1d21)', borderRadius: 4 }}
                               >
                                 {ALL_ACTIONS.map(a => <option key={a} value={a}>{ACTION_LABELS[a] ? `${a} (${ACTION_LABELS[a]})` : a}</option>)}
                               </select>
                               <div style={{ flex: 1 }} />
-                              <Button type="primary" size="small" style={{ fontSize: 10, padding: '0 8px', height: 22 }}
+                              <Button type="primary"
                                 onClick={(e) => { e.stopPropagation(); handleToggleStep(i) }}>
                                 完成
                               </Button>
@@ -1088,7 +1086,6 @@ steps:
                               <div style={{ marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
                                 <span style={{ fontSize: 11, color: '#888', flexShrink: 0 }}>下载名:</span>
                                 <Input
-                                  size="small"
                                   allowClear
                                   value={readStepName(editBuffers[i] || '')}
                                   onChange={(e) => setEditBuffers(p => ({ ...p, [i]: writeStepName(p[i] || '', e.target.value) }))}
@@ -1120,7 +1117,7 @@ steps:
                 style={{
                   flex: 1, minHeight: 0,
                   fontFamily: '"JetBrains Mono", "Fira Code", "Consolas", monospace',
-                  fontSize: 13, lineHeight: 1.6, resize: 'none', border: 'none', background: '#fafafa', borderRadius: 4
+                  fontSize: 13, lineHeight: 1.6, resize: 'none', border: 'none', background: 'var(--app-surface-subtle, #fafafa)', borderRadius: 4
                 }}
                 placeholder="- action: click&#10;  selector: text=现货交易&#10;  expect: new_tab"
                 spellCheck={false}
@@ -1129,18 +1126,18 @@ steps:
 
             {/* 输出面板 */}
             {outputLines.length > 0 && (
-              <div style={{ flexShrink: 0, height: 140, display: 'flex', flexDirection: 'column', borderTop: '1px solid #f0f0f0', paddingTop: 4 }}>
+              <div style={{ flexShrink: 0, height: 140, display: 'flex', flexDirection: 'column', borderTop: '1px solid var(--app-border-subtle, #f0f0f0)', paddingTop: 4 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2, flexShrink: 0 }}>
                   <Text type="secondary" style={{ fontSize: 11 }}>输出 ({outputTotal} 行)</Text>
                   <Space size={4}>
-                    <Button type="text" size="small" style={{ fontSize: 11 }}
+                    <Button type="text" style={{ fontSize: 11 }}
                       icon={<CopyOutlined />}
                       onClick={() => {
                         const text = outputLines.join('\n')
                         navigator.clipboard.writeText(text).then(() => message.success('已复制'))
                           .catch(() => message.error('复制失败'))
                       }}>复制</Button>
-                    <Button type="text" size="small" style={{ fontSize: 11 }} onClick={() => { setOutputLines([]); setOutputTotal(0) }}>清空</Button>
+                    <Button type="text" style={{ fontSize: 11 }} onClick={() => { setOutputLines([]); setOutputTotal(0) }}>清空</Button>
                   </Space>
                 </div>
                 <div ref={outputRef} style={{

@@ -26,6 +26,7 @@ class ValidateReport:
     private_ok: bool
     latency_ms: int = -1
     routes_ok: bool = False
+    details: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:

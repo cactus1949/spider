@@ -31,10 +31,14 @@ _SECRET_KEYS = (
     "certPassword",
     "accountPassword",
     "wifiPassword",
+    "publicWifiPassword",
     "workshopUploadToken",
     "deliveryWecomWebhook",
+    "deliveryDingtalkWebhook",
+    "deliveryDingtalkSecret",
     "deliveryServerchanSendKey",
     "deliveryPushplusToken",
+    "deliveryEmailPassword",
     "deliveryRemoteUploadToken",
     "webhook",
     "alertWecomBackupWebhook",
@@ -617,6 +621,97 @@ def _strip_plaintext_secrets(dest: Path, secrets: list[str]) -> None:
         for name, blob in rewritten:
             target.writestr(name, blob)
     output.replace(dest)
+
+
+def auto_generate_ruishu_diagnostics_zip(
+    ctx: Any,
+    *,
+    task_name: str = "",
+    station: str = "",
+    indicator: str = "",
+    url: str = "",
+    reason: str = "",
+) -> tuple[str, str]:
+    """触发瑞数反爬 HTTP 400 时自动落盘现场报告、生成脱敏诊断包并触发全局熔断。
+
+    Returns:
+        tuple[str, str]: ``(zip_path, filename)``，打包失败时返回 ``("", "")``，绝不阻断熔断本身。
+    """
+    from loguru import logger
+    from spider_gd.config.user_home import bundled_workflows_dir, tasks_dir, user_home, user_workflows_dir
+    from spider_gd.core.ruishu_guard import trip_ruishu_guard
+
+    store = getattr(ctx, "state_store", None)
+    settings_obj = getattr(ctx, "settings", None)
+    data_dir = Path(getattr(getattr(settings_obj, "storage", None), "data_dir", ".") or ".")
+    log_dir = Path(getattr(getattr(settings_obj, "log", None), "file_dir", data_dir / "logs") or (data_dir / "logs"))
+    sqlite_path = str(getattr(getattr(settings_obj, "storage", None), "sqlite_path", "") or "")
+    all_settings = store.get_all_settings() if store is not None and hasattr(store, "get_all_settings") else {}
+    saved_download = str(all_settings.get("downloadDir") or "").strip()
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    zip_path_str = ""
+    filename = ""
+
+    # 1) 写入结构化瑞数触发快照（会被自动收进诊断包的 failures/ 目录）
+    try:
+        fail_dir = data_dir / "_failures"
+        validate_write_path(fail_dir, "瑞数现场目录")
+        fail_dir.mkdir(parents=True, exist_ok=True)
+        report_file = fail_dir / f"diagnostics_ruishu_{ts}.json"
+        report_doc = {
+            "event": "ruishu_anti_bot_400",
+            "triggered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "task_name": task_name,
+            "station": station,
+            "indicator": indicator,
+            "url": url,
+            "reason": reason,
+            "note": "触发瑞数反爬 HTTP 400 / 白屏，已立即熔断停机并保留此现场供排查修复。",
+        }
+        report_file.write_text(json.dumps(report_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("写入瑞数触发快照失败: {}", exc)
+
+    # 2) 自动打包脱敏诊断 zip
+    try:
+        out_dir, _note = diagnostic_output_dir("", saved_download, data_dir)
+        filename = f"diagnostics_ruishu_{ts}.zip"
+        dest = out_dir / filename
+        download_dirs = [data_dir]
+        if saved_download:
+            download_dirs.append(Path(saved_download))
+        build_diagnostics_zip(
+            dest,
+            settings=all_settings,
+            store=store,
+            log_dir=log_dir,
+            download_dirs=download_dirs,
+            workflow_dirs=[user_workflows_dir(), bundled_workflows_dir()],
+            tasks_dir=tasks_dir(),
+            install_path=str(Path.cwd()),
+            data_path=str(data_dir),
+            sqlite_path=sqlite_path,
+            user_home=str(user_home() or ""),
+        )
+        zip_path_str = str(dest)
+        logger.warning("瑞数反爬 400 诊断包已自动生成: {}", zip_path_str)
+    except Exception as exc:
+        logger.warning("自动生成瑞数诊断包失败: {}", exc)
+        zip_path_str, filename = "", ""
+
+    # 3) 无论打包是否成功，必须持久化瑞数全局熔断
+    trip_ruishu_guard(
+        store,
+        task_name=task_name,
+        station=station,
+        indicator=indicator,
+        url=url,
+        reason=reason,
+        diag_zip_path=zip_path_str,
+        diag_filename=filename,
+    )
+    return zip_path_str, filename
 
 
 def _example_archive_names() -> bool:

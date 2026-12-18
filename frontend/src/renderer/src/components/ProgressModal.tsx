@@ -1,11 +1,12 @@
 import { useEffect, useState, useRef } from 'react'
-import { Modal, Button, Space, Tag, Typography, Collapse } from 'antd'
+import { App as AntApp, Modal, Button, Space, Tag, Typography, Collapse } from 'antd'
 import {
   LoadingOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   PlayCircleOutlined,
   PauseCircleOutlined,
+  StopOutlined,
   ExclamationCircleOutlined
 } from '@ant-design/icons'
 import { backendUrl, settingsStore } from '../services/api'
@@ -41,6 +42,8 @@ export interface CatchupRun {
   ukeyStationIds?: string[]
   stationMode?: string
   waitForHardware?: boolean
+  /** 明确覆写任务存储结构（默认 true 兼容补数弹窗；首页右键重采传 false 沿用原任务存储布局） */
+  storageOverridden?: boolean
 }
 
 interface IndicatorRow {
@@ -98,9 +101,11 @@ export default function ProgressModal({
   onAutoFinish,
   onClose
 }: Props): JSX.Element {
+  const { modal } = AntApp.useApp()
   const [steps, setSteps] = useState<StepProgress[]>([])
   const [running, setRunning] = useState(false)
   const [needInput, setNeedInput] = useState(false)
+  const [pauseRequested, setPauseRequested] = useState(false)
   const [wifiPause, setWifiPause] = useState(false)
   const [pauseMessage, setPauseMessage] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -159,6 +164,7 @@ export default function ProgressModal({
     if (!continuing) setIndicators([])
     setRunning(true)
     setNeedInput(false)
+    setPauseRequested(false)
     setPauseMessage('')
     setError(null)
     abortedRef.current = false
@@ -210,15 +216,19 @@ export default function ProgressModal({
               upload_profile_id: catchup.uploadProfileId || '',
               auto_upload: Boolean(catchup.autoUpload),
               download_dir: catchup.downloadDir || '',
-              path_template: catchup.pathTemplate || '',
-              path_folders: catchup.pathFolders || [],
-              path_structure: catchup.pathStructure || '',
-              custom_filenames: catchup.customFilenames || {},
+              ...(catchup.storageOverridden === false
+                ? { storage_overridden: false }
+                : {
+                    path_template: catchup.pathTemplate || '',
+                    path_folders: catchup.pathFolders || [],
+                    path_structure: catchup.pathStructure || '',
+                    custom_filenames: catchup.customFilenames || {},
+                    // 对话框里看到的路径就是这次要用的，空结构也不再回退到任务
+                    storage_overridden: true
+                  }),
               ...(catchup.ukeyStationIds ? { ukey_station_ids: catchup.ukeyStationIds } : {}),
               ...(catchup.stationMode ? { station_mode: catchup.stationMode } : {}),
-              wait_for_hardware: Boolean(catchup.waitForHardware),
-              // 对话框里看到的路径就是这次要用的，空结构也不再回退到任务
-              storage_overridden: true
+              wait_for_hardware: Boolean(catchup.waitForHardware)
             }
           : Object.fromEntries(params)
         const res = await fetch(url, {
@@ -579,6 +589,24 @@ export default function ProgressModal({
         break
       }
 
+      case 'ruishu_fuse_tripped': {
+        const msg = (data.reason as string) || (data.message as string) || '触发瑞数反爬 400，已紧急熔断并导出诊断包'
+        const diagName = (data.diag_filename as string) || ''
+        const fullMsg = diagName ? `${msg}（诊断包已保存：${diagName}）` : msg
+        setNeedInput(false)
+        setPauseRequested(false)
+        setError(fullMsg)
+        setRunning(false)
+        terminalRef.current = true
+        queueResult({
+          title: '触发瑞数反爬 400（已熔断保护）',
+          status: 'error',
+          name: title || workflowName,
+          message: fullMsg
+        })
+        break
+      }
+
       case 'aborted': {
         const msg = (data.message as string) || '执行已中止'
         setNeedInput(false)
@@ -682,7 +710,7 @@ export default function ProgressModal({
     }
   }
 
-  const controlRun = async (action: 'resume' | 'cancel' | 'skip-station'): Promise<void> => {
+  const controlRun = async (action: 'pause' | 'resume' | 'cancel' | 'skip-station'): Promise<void> => {
     if (!runRef.current) return
     try {
       const res = await fetch(await backendUrl(`/api/browser/${action}`), {
@@ -690,14 +718,29 @@ export default function ProgressModal({
       })
       const result = await res.json()
       if (!res.ok || result.status === 'error') throw new Error(result.message || result.detail || '操作失败')
-      if (action === 'resume' || action === 'skip-station') {
+      if (action === 'pause') {
+        setPauseRequested(true)
+      } else if (action === 'resume' || action === 'skip-station') {
         setNeedInput(false)
+        setPauseRequested(false)
         setWifiPause(false)
       }
     } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
   }
+  const handlePause = (): void => { void controlRun('pause') }
   const handleContinue = (): void => { void controlRun('resume') }
-  const handleStop = (): void => { void controlRun('cancel') }
+  const handleStop = (): void => {
+    modal.confirm({
+      title: '确认立即停止当前采集任务？',
+      content: '停止将中断当前采集并释放浏览器与工作站硬件锁；已完成下载的数据文件会保留。确定要停止吗？',
+      okText: '确认停止',
+      cancelText: '继续运行',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        await controlRun('cancel')
+      }
+    })
+  }
 
   const retrySlots = (slots: string[]): void => {
     if (!execIdRef.current || running) return
@@ -732,8 +775,13 @@ export default function ProgressModal({
       onCancel={onClose}
       footer={
         <Space>
+          {running && !needInput && (
+            <Button onClick={handlePause} disabled={pauseRequested} icon={<PauseCircleOutlined />}>
+              {pauseRequested ? '正在安全点暂停…' : '暂停'}
+            </Button>
+          )}
           {running && (
-            <Button danger onClick={handleStop} icon={<PauseCircleOutlined />}>
+            <Button danger onClick={handleStop} icon={<StopOutlined />}>
               停止
             </Button>
           )}
@@ -757,7 +805,7 @@ export default function ProgressModal({
       {/* Error */}
       {error && (
         <div style={{
-          background: '#fff2f0', border: '1px solid #ffccc7', borderRadius: 6,
+          background: 'var(--app-error-soft, #fff2f0)', border: '1px solid var(--app-error-border, #ffccc7)', borderRadius: 6,
           padding: '10px 14px', marginBottom: 16
         }}>
           <Space>
@@ -770,10 +818,10 @@ export default function ProgressModal({
       {/* Login prompt */}
       {needInput && (
         <div style={{
-          background: '#e6f4ff', border: '1px solid #91caff', borderRadius: 6,
+          background: 'var(--app-primary-soft, #e6f4ff)', border: '1px solid var(--app-primary-border, #91caff)', borderRadius: 6,
           padding: '12px 16px', marginBottom: 16
         }}>
-          <Text strong style={{ color: '#1677ff' }}>
+          <Text strong style={{ color: 'var(--app-primary, #1677ff)' }}>
             ⏸️ {pauseMessage}
           </Text>
         </div>
@@ -782,7 +830,7 @@ export default function ProgressModal({
       {/* Step list */}
       {steps.length === 0 && running && (
         <div style={{ textAlign: 'center', padding: 40 }}>
-          <LoadingOutlined style={{ fontSize: 32, color: '#1677ff' }} />
+          <LoadingOutlined style={{ fontSize: 32, color: 'var(--app-primary, #1677ff)' }} />
           <div style={{ marginTop: 12, color: '#999' }}>正在启动浏览器...</div>
         </div>
       )}
@@ -806,8 +854,8 @@ export default function ProgressModal({
                 padding: '8px 10px',
                 borderRadius: 6,
                 marginBottom: 6,
-                background: row.status === 'running' ? '#e6f4ff' : '#fafafa',
-                outline: row.status === 'running' ? '1px solid #91caff' : 'none'
+                background: row.status === 'running' ? 'var(--app-primary-soft, #e6f4ff)' : 'var(--app-surface-subtle, #fafafa)',
+                outline: row.status === 'running' ? '1px solid var(--app-primary-border, #91caff)' : 'none'
               }}
             >
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -825,7 +873,7 @@ export default function ProgressModal({
                 {INDICATOR_STATUS_TEXT[row.status]}
               </Tag>
               {row.status === 'failed' && !running && (
-                <Button size="small" onClick={() => retrySlots(row.slots.filter(Boolean))}>重试</Button>
+                <Button onClick={() => retrySlots(row.slots.filter(Boolean))}>重试</Button>
               )}
             </div>
           ))}
@@ -848,7 +896,7 @@ export default function ProgressModal({
                 alignItems: 'flex-start',
                 gap: 10,
                 padding: '8px 0',
-                borderBottom: i < steps.length - 1 ? '1px solid #f5f5f5' : 'none',
+                borderBottom: i < steps.length - 1 ? '1px solid var(--app-border-subtle, #f5f5f5)' : 'none',
                 opacity: s.status === 'pending' ? 0.4 : 1
               }}
             >

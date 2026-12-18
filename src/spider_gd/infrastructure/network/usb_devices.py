@@ -28,7 +28,7 @@ _HEX_ID = re.compile(r"(?i)(?:VID_|0x)?([0-9A-F]{4})")
 _LOCATION_SERIAL = re.compile(r"^\d+&[0-9A-F]+&\d+&[0-9A-F]+$", re.IGNORECASE)
 _COMPOSITE_NAME = re.compile(r"复合设备|USB Composite Device", re.IGNORECASE)
 _SKIP_NAME = re.compile(
-    r"根集线器|主机控制器|Host Controller|Root Hub|集线器|USB Hub|Generic Hub|"
+    r"根集线器|主机控制器|Host Controller|Root Hub|集线器|USB(?:\d+(?:\.\d+)?)?\s*Hub|Generic Hub|"
     r"Bluetooth|蓝牙|Camera|摄像头|FaceTime|红外|Ambient Light|Fingerprint|指纹|"
     r"复合设备|USB Composite Device|USB 复合设备",
     re.IGNORECASE,
@@ -516,27 +516,111 @@ def _list_windows() -> list[UsbDevice]:
     raise RuntimeError("；".join(notes) or "没有枚举到 USB 设备")
 
 
+def parse_macos_ioreg_usb(raw: bytes | str) -> list[UsbDevice]:
+    """解析 macOS ``ioreg -p IOUSB -l -a`` 输出的 XML plist，兼容 Apple Silicon / macOS 26+。"""
+    import plistlib
+
+    if isinstance(raw, str):
+        data_bytes = raw.encode("utf-8", errors="ignore")
+    else:
+        data_bytes = raw or b""
+    if not data_bytes.strip():
+        return []
+    try:
+        parsed = plistlib.loads(data_bytes)
+    except Exception:
+        return []
+
+    found: list[UsbDevice] = []
+    seen: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, dict):
+            return
+        if "idVendor" in node and "idProduct" in node:
+            try:
+                vid = f"{int(node['idVendor']):04X}"
+                pid = f"{int(node['idProduct']):04X}"
+            except (TypeError, ValueError):
+                vid, pid = "", ""
+            name = str(
+                node.get("USB Product Name")
+                or node.get("kUSBProductString")
+                or node.get("IORegistryEntryName")
+                or ""
+            ).strip()
+            serial = str(
+                node.get("USB Serial Number")
+                or node.get("kUSBSerialNumberString")
+                or ""
+            ).strip()
+            loc_raw = node.get("locationID")
+            location = hex(loc_raw) if isinstance(loc_raw, int) else str(loc_raw or "").strip()
+            device_id = serial or location or f"{vid}:{pid}:{name}"
+            instance = f"USB\\VID_{vid}&PID_{pid}\\{serial or location}"
+            if name and vid and is_external_usb(name, instance) and device_id not in seen:
+                seen.add(device_id)
+                found.append(_device(device_id, name, vid, pid, serial))
+        children = node.get("IORegistryEntryChildren")
+        if isinstance(children, list):
+            walk(children)
+
+    walk(parsed)
+    return _with_unique_labels(_collapse_interfaces(found))
+
+
 def _list_macos() -> list[UsbDevice]:
-    """用 system_profiler 列出 USB 设备。
+    """列出 macOS 外部 USB 设备（优先 ioreg plist，兼容 macOS 12–26+，回退 system_profiler）。
 
     Returns:
         list[UsbDevice]: 解析后的设备。
 
     Raises:
-        RuntimeError: system_profiler 没有正常返回。
+        RuntimeError: 系统枚举全部失败。
 
     Examples:
         >>> callable(_list_macos)
         True
     """
-    result = run_capture(
-        ["system_profiler", "SPUSBDataType", "-json"],
-        timeout=25,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip() or f"退出码 {result.returncode}"
-        raise RuntimeError(f"读取 USB 设备失败：{detail}")
-    return parse_macos_usb(result.stdout)
+    # 1) 优先 ioreg -p IOUSB -l -a（Apple Silicon / macOS 26+ 中 SPUSBDataType 已为空，ioreg 更快更全）
+    try:
+        ioreg_res = subprocess.run(
+            ["ioreg", "-p", "IOUSB", "-l", "-a"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if ioreg_res.returncode == 0 and ioreg_res.stdout:
+            devices = parse_macos_ioreg_usb(ioreg_res.stdout)
+            if devices:
+                return devices
+    except Exception:
+        pass
+
+    # 2) 回退 system_profiler（先试新版 SPUSBHostDataType，再试旧版 SPUSBDataType）
+    last_err = ""
+    for data_type in ("SPUSBHostDataType", "SPUSBDataType"):
+        result = run_capture(
+            ["system_profiler", data_type, "-json"],
+            timeout=25,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            # 统一映射键名供 parse_macos_usb 复用
+            text = result.stdout
+            if data_type == "SPUSBHostDataType" and '"SPUSBHostDataType"' in text:
+                text = text.replace('"SPUSBHostDataType"', '"SPUSBDataType"', 1)
+            devices = parse_macos_usb(text)
+            if devices:
+                return devices
+        elif result.returncode != 0:
+            last_err = (result.stderr or result.stdout).strip() or f"退出码 {result.returncode}"
+    if last_err:
+        raise RuntimeError(f"读取 USB 设备失败：{last_err}")
+    return []
 
 
 def ukey_raw_text() -> dict[str, str]:

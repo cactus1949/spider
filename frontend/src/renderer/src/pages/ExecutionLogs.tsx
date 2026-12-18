@@ -21,8 +21,13 @@ const TYPE_LABELS: Record<string, { label: string; color: string }> = {
   scheduled_auto: { label: '定时自动', color: 'purple' },
   scheduled_manual: { label: '定时手动', color: 'cyan' },
   catchup: { label: '补数据', color: 'gold' },
-  data_upload: { label: '数据上传', color: 'green' }
+  data_upload: { label: '数据上传', color: 'green' },
+  overview_pack: { label: '打包导出', color: 'geekblue' },
+  network_route: { label: '双网卡校验', color: 'volcano' },
+  workbench: { label: '工作站联动', color: 'magenta' }
 }
+
+const RESUMABLE_TYPES = new Set(['scheduled_auto', 'scheduled_manual', 'catchup'])
 
 const STATUS_CONFIG: Record<string, { label: string; color: string }> = {
   running: { label: '执行中', color: 'processing' },
@@ -190,14 +195,20 @@ export default function ExecutionLogs(): JSX.Element {
       }
     },
     {
-      title: '原因',
+      title: '摘要 / 原因',
       dataIndex: 'reason',
       key: 'reason',
-      width: 200,
+      width: 220,
       ellipsis: true,
-      render: (r: string) => r ? (
+      render: (r: string, record: ExecutionLogItem) => r ? (
         <Tooltip title={r}>
-          <Text type="danger" ellipsis style={{ maxWidth: 180 }}>{r}</Text>
+          <Text
+            type={record.status === 'success' ? 'secondary' : 'danger'}
+            ellipsis
+            style={{ maxWidth: 200 }}
+          >
+            {r}
+          </Text>
         </Tooltip>
       ) : <Text type="secondary">-</Text>
     },
@@ -215,29 +226,27 @@ export default function ExecutionLogs(): JSX.Element {
       width: 168,
       fixed: 'right',
       render: (_, record) => {
-        const canResume = record.status !== 'success'
-          && record.type !== 'workflow'
-          && record.type !== 'data_upload'
+        const canResume = record.status !== 'success' && RESUMABLE_TYPES.has(record.type)
         return (
         <Space size={4}>
           {canResume && (
             <Tooltip title="从中断处继续">
-              <Button type="link" size="small" onClick={() => setResumeTarget(record)}>继续</Button>
+              <Button type="link" onClick={() => setResumeTarget(record)}>继续</Button>
             </Tooltip>
           )}
           <Tooltip title="查看详情">
-            <Button type="link" size="small" icon={<EyeOutlined />}
+            <Button type="link" icon={<EyeOutlined />}
               onClick={() => handleView(record.exec_id)} />
           </Tooltip>
           <Tooltip title="下载诊断包">
-            <Button type="link" size="small" icon={<DownloadOutlined />}
+            <Button type="link" icon={<DownloadOutlined />}
               loading={downloading === record.exec_id}
               onClick={() => handleDownload(record.exec_id)} />
           </Tooltip>
           <Popconfirm title="确定删除？" onConfirm={() => handleDelete(record.exec_id)}
             okText="删除" cancelText="取消">
             <Tooltip title="删除">
-              <Button type="link" size="small" danger icon={<DeleteOutlined />} />
+              <Button type="link" danger icon={<DeleteOutlined />} />
             </Tooltip>
           </Popconfirm>
         </Space>
@@ -267,11 +276,14 @@ export default function ExecutionLogs(): JSX.Element {
             value={filterType || undefined}
             onChange={(v) => { setFilterType(v || ''); }}
             options={[
-              { label: '指标播放', value: 'workflow' },
               { label: '定时自动', value: 'scheduled_auto' },
               { label: '定时手动', value: 'scheduled_manual' },
               { label: '补数据', value: 'catchup' },
-              { label: '数据上传', value: 'data_upload' }
+              { label: '指标播放', value: 'workflow' },
+              { label: '数据上传', value: 'data_upload' },
+              { label: '打包导出', value: 'overview_pack' },
+              { label: '双网卡校验', value: 'network_route' },
+              { label: '工作站联动', value: 'workbench' }
             ]}
           />
           <Select
@@ -291,7 +303,7 @@ export default function ExecutionLogs(): JSX.Element {
         </Space>
         <Space>
           {selectedIds.length > 0 && (
-            <Button type="link" size="small" onClick={() => setSelectedIds([])}>取消选择</Button>
+            <Button type="link" onClick={() => setSelectedIds([])}>取消选择</Button>
           )}
           <Popconfirm
             title={`删除选中的 ${selectedIds.length} 条日志？`}
@@ -328,7 +340,6 @@ export default function ExecutionLogs(): JSX.Element {
             columnWidth: 44
           }}
           loading={loading}
-          size="middle"
           pagination={false}
         />
         <Pagination
@@ -390,8 +401,8 @@ export default function ExecutionLogs(): JSX.Element {
               </div>
               {detail.reason && (
                 <div>
-                  <Text type="secondary">原因：</Text>
-                  <Text type="danger">{detail.reason}</Text>
+                  <Text type="secondary">{detail.status === 'success' ? '摘要：' : '原因：'}</Text>
+                  <Text type={detail.status === 'success' ? undefined : 'danger'}>{detail.reason}</Text>
                 </div>
               )}
               <div>
@@ -407,7 +418,7 @@ export default function ExecutionLogs(): JSX.Element {
                 <Text code>{detail.target_id}</Text>
               </div>
             </Space>
-            <div style={{ borderTop: '1px solid #f0f0f0', paddingTop: 12 }}>
+            <div style={{ borderTop: '1px solid var(--app-border-subtle, #f0f0f0)', paddingTop: 12 }}>
               <Text type="secondary" strong style={{ marginBottom: 8, display: 'block' }}>详细日志：</Text>
               <pre style={{
                 background: '#1a1d21', color: '#e6edf3',

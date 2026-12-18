@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS task_configs (
     upload_profile_id TEXT NOT NULL DEFAULT '',
     auto_upload INTEGER NOT NULL DEFAULT 0,
     indicator_retry INTEGER NOT NULL DEFAULT 3,
+    ukey_station_ids TEXT NOT NULL DEFAULT '[]',
+    station_mode TEXT NOT NULL DEFAULT 'all',
+    builtin_role TEXT NOT NULL DEFAULT '',
+    retention_days INTEGER NOT NULL DEFAULT 0,
+    retry_times TEXT NOT NULL DEFAULT '[]',
+    auto_fill_gaps INTEGER NOT NULL DEFAULT 0,
+    sync_all_indicators INTEGER NOT NULL DEFAULT 0,
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL
 );
@@ -174,6 +181,32 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     delivered_at  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_outbox_status ON delivery_outbox(status, updated_at);
+
+-- 本地文件完整度体检持久化缓存（按 path + mtime_ns + size 实时联动磁盘，重启无需重解析）
+CREATE TABLE IF NOT EXISTS file_inspect_cache (
+    path         TEXT PRIMARY KEY,
+    mtime_ns     INTEGER NOT NULL DEFAULT 0,
+    size         INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    inspect_json TEXT NOT NULL DEFAULT '[]',
+    updated_at   TEXT NOT NULL DEFAULT ''
+);
+
+-- 补缺冷却与确认无数据账本（防止对真无数据/反复空表的老日期死循环刷站）
+CREATE TABLE IF NOT EXISTS gap_cooldowns (
+    scope_id       TEXT NOT NULL,
+    indicator_id   TEXT NOT NULL,
+    period         TEXT NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'no_data',
+    attempts       INTEGER NOT NULL DEFAULT 1,
+    last_seen_at   TEXT NOT NULL DEFAULT '',
+    cooldown_until TEXT NOT NULL DEFAULT '',
+    confirmed      INTEGER NOT NULL DEFAULT 0,
+    reason         TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (scope_id, indicator_id, period)
+);
+CREATE INDEX IF NOT EXISTS idx_gap_cooldowns_confirmed ON gap_cooldowns(confirmed, cooldown_until);
 """
 
 
@@ -260,6 +293,11 @@ class TaskStateStore:
             ("indicator_retry", "INTEGER NOT NULL DEFAULT 3"),
             ("ukey_station_ids", "TEXT NOT NULL DEFAULT '[]'"),
             ("station_mode", "TEXT NOT NULL DEFAULT 'all'"),
+            ("builtin_role", "TEXT NOT NULL DEFAULT ''"),
+            ("retention_days", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_times", "TEXT NOT NULL DEFAULT '[]'"),
+            ("auto_fill_gaps", "INTEGER NOT NULL DEFAULT 0"),
+            ("sync_all_indicators", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col not in existing:
                 try:
@@ -310,9 +348,11 @@ class TaskStateStore:
     # ── 任务配置 CRUD ──
 
     def list_task_configs(self) -> list[dict]:
-        """返回所有任务配置。"""
+        """返回所有任务配置（内置公有/私有核心任务排在最前）。"""
         rows = self._conn.execute(
-            "SELECT * FROM task_configs ORDER BY created_at DESC"
+            "SELECT * FROM task_configs "
+            "ORDER BY CASE WHEN builtin_role='public' THEN 0 "
+            "WHEN builtin_role='private' THEN 1 ELSE 2 END, created_at DESC"
         ).fetchall()
         return [_task_config_row(r) for r in rows]
 
@@ -331,6 +371,14 @@ class TaskStateStore:
             validate_write_path(cfg["download_dir"], "任务下载目录")
         now = time.time()
         existing = self.get_task_config(cfg["id"])
+        builtin_role = str(cfg.get("builtin_role", existing.get("builtin_role", "") if existing else "") or "").strip()
+        retention_days = max(0, int(cfg.get("retention_days", existing.get("retention_days", 0) if existing else 0) or 0))
+        retry_times_json = _retry_times_json(
+            cfg.get("retry_times", existing.get("retry_times", []) if existing else []),
+            str(cfg.get("time", "09:00") or ""),
+        )
+        auto_fill_gaps = int(bool(cfg.get("auto_fill_gaps", existing.get("auto_fill_gaps", False) if existing else False)))
+        sync_all_indicators = int(bool(cfg.get("sync_all_indicators", existing.get("sync_all_indicators", False) if existing else False)))
         with self._write_lock:
             if existing:
                 windows_json = _indicator_windows_json(cfg.get("indicator_windows"))
@@ -344,7 +392,9 @@ class TaskStateStore:
                         output_windows=?, path_template=?, path_folders=?, path_structure=?,
                         custom_filenames=?,
                         upload_profile_id=?, auto_upload=?, indicator_retry=?,
-                        ukey_station_ids=?, station_mode=?, updated_at=?
+                        ukey_station_ids=?, station_mode=?,
+                        builtin_role=?, retention_days=?, retry_times=?,
+                        auto_fill_gaps=?, sync_all_indicators=?, updated_at=?
                     WHERE id=?""",
                     (
                         cfg["name"], cfg.get("login", ""),
@@ -362,6 +412,8 @@ class TaskStateStore:
                         _indicator_retry_value(cfg.get("indicator_retry", 3)),
                         _ukey_station_ids_json(cfg.get("ukey_station_ids")),
                         _station_mode_value(cfg.get("station_mode")),
+                        builtin_role, retention_days, retry_times_json,
+                        auto_fill_gaps, sync_all_indicators,
                         now, cfg["id"],
                     ),
                 )
@@ -376,9 +428,10 @@ class TaskStateStore:
                          indicator_windows, output_windows, path_template, path_folders, path_structure,
                          custom_filenames,
                          upload_profile_id, auto_upload, indicator_retry, ukey_station_ids, station_mode,
+                         builtin_role, retention_days, retry_times, auto_fill_gaps, sync_all_indicators,
                          created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, """
-                    "?, ?, ?, ?, ?, ?, ?, ?)""",
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         cfg["id"], cfg["name"], cfg.get("login", ""),
                         json.dumps(cfg.get("indicators", [])),
@@ -395,6 +448,8 @@ class TaskStateStore:
                         _indicator_retry_value(cfg.get("indicator_retry", 3)),
                         _ukey_station_ids_json(cfg.get("ukey_station_ids")),
                         _station_mode_value(cfg.get("station_mode")),
+                        builtin_role, retention_days, retry_times_json,
+                        auto_fill_gaps, sync_all_indicators,
                         now, now,
                     ),
                 )
@@ -793,6 +848,33 @@ class TaskStateStore:
         if deleted:
             logger.info("清理了 {} 条过期执行日志（{} 天前）", deleted, retention_days)
         return deleted
+
+    def recover_interrupted_execution_logs(self) -> int:
+        """服务重启时回收上次进程异常退出残留的 running/paused 执行日志，保留断点续传快照。"""
+        import time as _time
+
+        now_ts = _time.strftime("%Y-%m-%d %H:%M:%S")
+        note = "上次服务重启或异常退出，已自动结束运行态（可点击继续从中断处续跑）"
+        with self._write_lock:
+            rows = self._conn.execute(
+                "SELECT exec_id, reason, detail_log FROM execution_logs WHERE status IN ('running', 'paused')"
+            ).fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                reason = str(row["reason"] or "").strip()
+                new_reason = f"{reason}；{note}" if reason else note
+                detail = str(row["detail_log"] or "")
+                suffix = f"[{now_ts}] ⚠️ {note}"
+                new_detail = f"{detail}\n{suffix}" if detail else suffix
+                self._conn.execute(
+                    "UPDATE execution_logs SET status = 'failed', reason = ?, detail_log = ?, updated_at = ? "
+                    "WHERE exec_id = ?",
+                    (new_reason[:260], new_detail, now_ts, row["exec_id"]),
+                )
+            self._conn.commit()
+        logger.warning("启动恢复：已将 {} 条上次异常中断的执行日志标记为失败（保留续跑快照）", len(rows))
+        return len(rows)
 
     def save_resume_plan(self, exec_id: str, plan: dict) -> None:
         """保存这次执行的续跑快照，供「从中断处继续」还原当时的指标和日期。
@@ -1589,6 +1671,186 @@ class TaskStateStore:
             error_msg=row["error_msg"],
         )
 
+    # ── 文件完整度体检持久化缓存 ──
+
+    def get_file_inspect_cache(self, path: str, mtime_ns: int, size: int) -> dict | None:
+        import json
+
+        row = self._conn.execute(
+            "SELECT mtime_ns, size, status, summary, inspect_json FROM file_inspect_cache WHERE path=?",
+            (str(path),),
+        ).fetchone()
+        if row is None:
+            return None
+        if int(row["mtime_ns"]) != int(mtime_ns) or int(row["size"]) != int(size):
+            return None
+        try:
+            inspect = json.loads(row["inspect_json"] or "[]")
+            if not isinstance(inspect, list):
+                inspect = []
+        except Exception:
+            inspect = []
+        return {
+            "status": str(row["status"] or ""),
+            "summary": str(row["summary"] or ""),
+            "inspect": inspect,
+        }
+
+    def upsert_file_inspect_cache(
+        self,
+        path: str,
+        mtime_ns: int,
+        size: int,
+        status: str,
+        summary: str,
+        inspect: list[dict],
+    ) -> None:
+        import json
+        from datetime import datetime
+
+        now = datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps(inspect or [], ensure_ascii=False)
+        with self._write_lock:
+            self._conn.execute(
+                """INSERT INTO file_inspect_cache (path, mtime_ns, size, status, summary, inspect_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(path) DO UPDATE SET
+                     mtime_ns=excluded.mtime_ns,
+                     size=excluded.size,
+                     status=excluded.status,
+                     summary=excluded.summary,
+                     inspect_json=excluded.inspect_json,
+                     updated_at=excluded.updated_at""",
+                (str(path), int(mtime_ns), int(size), str(status), str(summary or ""), payload, now),
+            )
+            self._conn.commit()
+
+    def count_file_inspect_cache(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) AS n FROM file_inspect_cache").fetchone()
+        return int(row["n"]) if row else 0
+
+    def clear_file_inspect_cache(self) -> int:
+        with self._write_lock:
+            cur = self._conn.execute("DELETE FROM file_inspect_cache")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    # ── 补缺无数据/空表冷却账本 ──
+
+    def list_gap_cooldowns(self) -> list[dict]:
+        rows = self._conn.execute(
+            """SELECT scope_id, indicator_id, period, kind, attempts, last_seen_at,
+                      cooldown_until, confirmed, reason
+               FROM gap_cooldowns
+               ORDER BY confirmed DESC, period DESC, indicator_id ASC"""
+        ).fetchall()
+        return [
+            {
+                "scope_id": str(r["scope_id"]),
+                "indicator_id": str(r["indicator_id"]),
+                "period": str(r["period"]),
+                "kind": str(r["kind"]),
+                "attempts": int(r["attempts"]),
+                "last_seen_at": str(r["last_seen_at"]),
+                "cooldown_until": str(r["cooldown_until"]),
+                "confirmed": bool(r["confirmed"]),
+                "reason": str(r["reason"] or ""),
+            }
+            for r in rows
+        ]
+
+    def record_gap_cooldown(
+        self,
+        scope_id: str,
+        indicator_id: str,
+        period: str,
+        *,
+        kind: str = "no_data",
+        reason: str = "",
+        age_days: int = 0,
+        recent_cooldown_hours: int = 4,
+        confirm_age_days: int = 14,
+        confirm_attempts: int = 2,
+        now: object | None = None,
+    ) -> dict:
+        from datetime import datetime, timedelta
+
+        cur_dt = now if isinstance(now, datetime) else datetime.now()
+        scope_key = str(scope_id or "public").strip() or "public"
+        ind_key = str(indicator_id or "").strip()
+        period_key = str(period or "").strip()
+        if not ind_key or not period_key:
+            return {}
+
+        existing = self._conn.execute(
+            "SELECT attempts, confirmed FROM gap_cooldowns WHERE scope_id=? AND indicator_id=? AND period=?",
+            (scope_key, ind_key, period_key),
+        ).fetchone()
+        attempts = (int(existing["attempts"]) + 1) if existing else 1
+        was_confirmed = bool(existing["confirmed"]) if existing else False
+
+        is_old = age_days >= max(1, int(confirm_age_days))
+        confirmed = was_confirmed or (is_old and attempts >= max(1, int(confirm_attempts)))
+        if confirmed:
+            cooldown_until = ""
+        else:
+            # 指数退避：近期数据按 recent_cooldown_hours，老日期未确认前按 24h 冷却
+            hours = max(1, int(recent_cooldown_hours)) if not is_old else max(12, int(recent_cooldown_hours) * 4)
+            cooldown_until = (cur_dt + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+        now_iso = cur_dt.isoformat(timespec="seconds")
+        with self._write_lock:
+            self._conn.execute(
+                """INSERT INTO gap_cooldowns
+                     (scope_id, indicator_id, period, kind, attempts, last_seen_at, cooldown_until, confirmed, reason)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(scope_id, indicator_id, period) DO UPDATE SET
+                     kind=excluded.kind,
+                     attempts=excluded.attempts,
+                     last_seen_at=excluded.last_seen_at,
+                     cooldown_until=excluded.cooldown_until,
+                     confirmed=excluded.confirmed,
+                     reason=excluded.reason""",
+                (
+                    scope_key,
+                    ind_key,
+                    period_key,
+                    str(kind or "no_data"),
+                    attempts,
+                    now_iso,
+                    cooldown_until,
+                    1 if confirmed else 0,
+                    str(reason or "")[:300],
+                ),
+            )
+            self._conn.commit()
+        return {
+            "scope_id": scope_key,
+            "indicator_id": ind_key,
+            "period": period_key,
+            "kind": str(kind or "no_data"),
+            "attempts": attempts,
+            "last_seen_at": now_iso,
+            "cooldown_until": cooldown_until,
+            "confirmed": confirmed,
+            "reason": str(reason or "")[:300],
+        }
+
+    def clear_gap_cooldown(self, scope_id: str, indicator_id: str, period: str) -> bool:
+        with self._write_lock:
+            cur = self._conn.execute(
+                "DELETE FROM gap_cooldowns WHERE scope_id=? AND indicator_id=? AND period=?",
+                (str(scope_id), str(indicator_id), str(period)),
+            )
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    def clear_all_gap_cooldowns(self) -> int:
+        with self._write_lock:
+            cur = self._conn.execute("DELETE FROM gap_cooldowns")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
 
 # ── 辅助函数 ──
 
@@ -1619,8 +1881,25 @@ def _task_config_row(row: sqlite3.Row) -> dict:
         "indicator_retry": _indicator_retry_value(_col("indicator_retry", 3)),
         "ukey_station_ids": _parse_ukey_station_ids(_col("ukey_station_ids", "[]")),
         "station_mode": _station_mode_value(_col("station_mode", "all")),
+        "builtin_role": str(_col("builtin_role", "") or ""),
+        "retention_days": max(0, int(_col("retention_days", 0) or 0)),
+        "retry_times": _parse_retry_times(_col("retry_times", "[]"), str(_col("time", "") or "")),
+        "auto_fill_gaps": bool(_col("auto_fill_gaps", 0)),
+        "sync_all_indicators": bool(_col("sync_all_indicators", 0)),
         "created_at": _col("created_at", 0), "updated_at": _col("updated_at", 0),
     }
+
+
+def _parse_retry_times(raw: object, primary_time: str = "") -> list[str]:
+    from spider_gd.core.builtin_tasks import normalize_retry_times
+
+    return normalize_retry_times(raw, primary_time)
+
+
+def _retry_times_json(raw: object, primary_time: str = "") -> str:
+    import json
+
+    return json.dumps(_parse_retry_times(raw, primary_time), ensure_ascii=False)
 
 
 def _station_mode_value(raw: object) -> str:

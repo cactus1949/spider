@@ -73,6 +73,7 @@ class ControlService:
             await runner.close()  # type: ignore[attr-defined]
 
     async def health(self) -> dict[str, Any]:
+        from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
         from spider_gd.infrastructure.monitor.health_checker import (
             HealthChecker,
             disk_space_check,
@@ -80,10 +81,45 @@ class ControlService:
             ukey_check,
         )
         from spider_gd.infrastructure.monitor.status_reporter import build_status
+        from spider_gd.interfaces.monitor import HealthLevel, HealthReport
 
+        hw_provider = resolve_hardware_provider(self._ctx)
         checker = HealthChecker()
         checker.add_check("disk", disk_space_check(self._ctx.settings.storage.data_dir))
-        checker.add_check("ukey", ukey_check(self._ctx.settings.ukey.vid_pid))
+        if hw_provider.is_virtual:
+            async def _virtual_ukey() -> HealthReport:
+                return HealthReport(
+                    module="ukey",
+                    level=HealthLevel.OK,
+                    message="虚拟 U-Key 就绪（纯软件模式）",
+                    timestamp=datetime.now().isoformat(),
+                )
+            checker.add_check("ukey", _virtual_ukey)
+        elif (self._ctx.state_store.get_setting("loginMode") or "cert").strip().lower() != "cert":
+            async def _no_ukey_needed() -> HealthReport:
+                return HealthReport(
+                    module="ukey",
+                    level=HealthLevel.OK,
+                    message="账号密码登录模式，无需实体 U-Key",
+                    timestamp=datetime.now().isoformat(),
+                )
+            checker.add_check("ukey", _no_ukey_needed)
+        else:
+            bound_ids: set[str] = set()
+            try:
+                from spider_gd.core.station_profile import parse_station_profiles
+
+                raw_sp = str(self._ctx.state_store.get_setting("stationProfiles") or "")
+                for st in parse_station_profiles(raw_sp):
+                    did = str(getattr(st, "device_id", "") or "").strip()
+                    if did and not did.upper().startswith("VIRTUAL-"):
+                        bound_ids.add(did)
+            except Exception:
+                pass
+            checker.add_check(
+                "ukey",
+                ukey_check(self._ctx.settings.ukey.vid_pid, bound_device_ids=bound_ids or None),
+            )
         # 专网站点：优先用设置中的 siteUrl，回退 platform.domain
         site_url = self._ctx.state_store.get_setting("siteUrl") or ""
         if site_url:
@@ -101,12 +137,25 @@ class ControlService:
         overall = checker.overall_from(checks)
         return build_status(overall, checks)
 
-    async def test_alert(self) -> dict[str, Any]:
-        """发送一条测试告警，复用当前运行时告警网关。"""
+    async def test_alert(self, *, channel: str = "", recipient: str = "") -> dict[str, Any]:
+        """发送一条测试告警，复用当前运行时告警网关（走外网/办公网络；可指定单通道与单收件邮箱）。"""
+        try:
+            import asyncio
+            from spider_gd.app import prepare_public_wifi_connection
+
+            if getattr(self._ctx, "state_store", None) is not None:
+                await asyncio.to_thread(prepare_public_wifi_connection, self._ctx)
+        except Exception:
+            pass
+        kwargs: dict[str, Any] = {"event_type": "test"}
+        if channel:
+            kwargs["channel_filter"] = channel
+        if recipient:
+            kwargs["recipient_override"] = recipient
         result = await self._ctx.alert.send_alert(
             AlertLevel.INFO,
-            "这是一条测试告警，来自 spider-gd 采集系统",
-            event_type="test",
+            "这是一条测试通知，来自广东电力数据采集系统（通道验证正常）。",
+            **kwargs,
         )
         return {
             "sent": result.sent,

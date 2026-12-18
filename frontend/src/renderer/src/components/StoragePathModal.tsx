@@ -6,6 +6,7 @@ import {
   Checkbox,
   Input,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Switch,
@@ -1074,7 +1075,6 @@ export default function StoragePathModal({
         </Tooltip>
         <span className="sp-actions">
           <Button
-            size="small"
             type="link"
             className="sp-edit"
             onClick={(event) => {
@@ -1090,17 +1090,24 @@ export default function StoragePathModal({
           >
             编辑
           </Button>
-          <Tooltip title="移出结构">
-            <Button
-              size="small"
-              type="text"
-              icon={<CloseOutlined />}
-              onClick={(event) => {
-                event.stopPropagation()
-                handleDelete(node)
-              }}
-            />
-          </Tooltip>
+          <Popconfirm
+            title="确认将此文件移出目录结构？"
+            okText="移除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={(event) => {
+              event?.stopPropagation()
+              handleDelete(node)
+            }}
+          >
+            <Tooltip title="移出结构">
+              <Button
+                type="text"
+                icon={<CloseOutlined />}
+                onClick={(event) => event.stopPropagation()}
+              />
+            </Tooltip>
+          </Popconfirm>
         </span>
       </div>
     )
@@ -1150,7 +1157,6 @@ export default function StoragePathModal({
           {renderCheck(node)}
           {editingId === node.id ? (
             <Input
-              size="small"
               autoFocus
               value={draftName}
               style={{ width: 180 }}
@@ -1197,7 +1203,6 @@ export default function StoragePathModal({
             {node.kind === 'folder' && (
               <Tooltip title="改名">
                 <Button
-                  size="small"
                   type="text"
                   icon={<EditOutlined />}
                   onClick={(event) => {
@@ -1209,7 +1214,6 @@ export default function StoragePathModal({
             )}
             <Tooltip title="新建子文件夹">
               <Button
-                size="small"
                 type="text"
                 icon={<FolderAddOutlined />}
                 onClick={(event) => {
@@ -1218,17 +1222,26 @@ export default function StoragePathModal({
                 }}
               />
             </Tooltip>
-            <Tooltip title="删除">
-              <Button
-                size="small"
-                type="text"
-                icon={<CloseOutlined />}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  handleDelete(node)
-                }}
-              />
-            </Tooltip>
+            <Popconfirm
+              title={`确认删除「${node.kind === 'folder' ? node.name : node.kind === 'wifi' ? 'WiFi 名称' : node.token}」？`}
+              description={node.children.length > 0 ? '它下面的标签也会一起移除，之后可以重新从左边拖进来。' : undefined}
+              okText="删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={(event) => {
+                event?.stopPropagation()
+                setNodes((prev) => removeNode(prev, node.id))
+                if (selectedId === node.id || containsNode(node, selectedId)) setSelectedId(ROOT_ID)
+              }}
+            >
+              <Tooltip title="删除">
+                <Button
+                  type="text"
+                  icon={<CloseOutlined />}
+                  onClick={(event) => event.stopPropagation()}
+                />
+              </Tooltip>
+            </Popconfirm>
           </span>
         </div>
         <div className="sp-children">
@@ -1289,7 +1302,7 @@ export default function StoragePathModal({
             <div className="sp-section">
               <span>文件</span>
               {pending.length > 0 ? (
-                <Button type="link" size="small" onClick={addAllPending}>
+                <Button type="link" onClick={addAllPending}>
                   剩下 {pending.length} 个全部放入
                 </Button>
               ) : indicators.length > 0 && <span className="sp-section-done"><CheckOutlined /> 都已放入</span>}
@@ -1318,7 +1331,6 @@ export default function StoragePathModal({
               <div className="sp-batch">
                 <span className="sp-batch-count">已选 {batchIds.length} 项</span>
                 <Select
-                  size="small"
                   showSearch
                   value={null}
                   placeholder="移到文件夹…"
@@ -1328,9 +1340,17 @@ export default function StoragePathModal({
                   popupMatchSelectWidth={false}
                   onChange={(value: string) => moveChecked(value)}
                 />
-                <Button size="small" icon={<FolderAddOutlined />} onClick={wrapChecked}>放进新文件夹</Button>
-                <Button size="small" type="text" danger onClick={removeChecked}>移出结构</Button>
-                <Button size="small" type="text" className="sp-batch-cancel" onClick={() => setChecked([])}>取消</Button>
+                <Button icon={<FolderAddOutlined />} onClick={wrapChecked}>放进新文件夹</Button>
+                <Popconfirm
+                  title={`确认将已选的 ${batchIds.length} 项移出结构？`}
+                  okText="移除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={removeChecked}
+                >
+                  <Button type="text" danger>移出结构</Button>
+                </Popconfirm>
+                <Button type="text" className="sp-batch-cancel" onClick={() => setChecked([])}>取消</Button>
               </div>
             )}
             <div
@@ -1353,7 +1373,6 @@ export default function StoragePathModal({
                 <span className="sp-count">{fileCount} 个文件</span>
                 {batchIds.length === 0 && <span className="sp-root-tip">勾选或 Ctrl/⌘ 点击可多选，批量移动</span>}
                 <Button
-                  size="small"
                   type="text"
                   icon={<FolderAddOutlined />}
                   className="sp-root-add"
@@ -1383,7 +1402,17 @@ export default function StoragePathModal({
             type="error"
             showIcon
             message={`有 ${invalidIds.length} 个文件标签已失效（指标已移除或 save_as 已改名），运行时这些文件会落到基础目录。`}
-            action={<Button size="small" danger onClick={removeInvalid}>一键删除</Button>}
+            action={
+              <Popconfirm
+                title={`确认删除全部 ${invalidIds.length} 个已失效标签？`}
+                okText="删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={removeInvalid}
+              >
+                <Button danger>一键删除</Button>
+              </Popconfirm>
+            }
           />
         )}
         {outputIssues.duplicated.length > 0 && (

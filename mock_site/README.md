@@ -1,54 +1,24 @@
-# Mock 广东电力市场交易系统
+# Spider 唯一统一模拟站（广东交易中心 + 多场站故障演练 + 上传接收端）
 
-模拟 `pm.gd.csg.cn` 的极简站点，用于测试侦察工具（HAR 录制、流量分析、导出抓取等）。
+本目录是 `spider` 唯一的本地模拟测试服务（纯 Python FastAPI，直接复用 `spider/.venv`，零 Node 依赖、零外部 CDN）。
 
-## 启动
+## 一条命令启动
 
 ```bash
-cd mock_site
-pip install -r requirements.txt
-python main.py
+cd /Users/jayden/Desktop/YUNYAO/中广核/code/spider
+.venv/bin/python mock_site/main.py
+# 指定端口：PORT=18800 .venv/bin/python mock_site/main.py
 ```
 
-服务监听 `http://localhost:8000`。
+## 覆盖的全部测试场景
 
-## 测试账号
-
-| 字段   | 值          |
-| ------ | ----------- |
-| 用户名 | `admin`     |
-| 密码   | `admin123`  |
-| 验证码 | 任意 4 位数字（不校验值） |
-
-## 路由清单
-
-| 方法 | 路径               | 说明                                              |
-| ---- | ------------------ | ------------------------------------------------- |
-| GET  | `/`                | 根路径，自动跳转登录页或概览页                    |
-| GET  | `/login`           | 登录页面                                          |
-| POST | `/login`           | 登录提交（成功后写入多个 Cookie + 重定向并带 `HdKGccbL` 参数） |
-| GET  | `/captcha`         | PNG 验证码图（4 位数字）                          |
-| GET  | `/daily_overview`  | 日清算概览页（需登录），URL 携带 `HdKGccbL` 参数  |
-| POST | `/api/export`      | 导出 Excel（需 `Authorization: Bearer <token>`）  |
-| GET  | `/logout`          | 退出登录                                          |
-
-## 关键约定
-
-- **Session Cookie**：`VShPPFZUwMakO`（Starlette SessionMiddleware）
-- **附加 Cookie**：`SF_cookie_82`、`SF_cookie_159`、`acw_tc`、`X-Auth-Token`（仅做模拟，并不参与服务端鉴权）
-- **Bearer Token**：登录后写入 session，并通过 `localStorage.token` 暴露给前端 JS
-- **URL 参数**：登录跳转后 URL 必带 `?HdKGccbL=<随机串>`，用于侦察工具捕获
-- **导出 API**：表单参数 `pdate=YYYYMMDD`；header `X-Force-Expire: true` 可触发 412 模拟 token 过期
-
-## 使用 pandas 校验导出文件
-
-```python
-import pandas as pd
-df = pd.read_excel("daily_settlement_20260622.xlsx")
-print(df.head())
-```
-
-## 离线特性
-
-- 不引入任何 CDN（无 Vue/jQuery/Bootstrap 远程依赖）
-- 全部 CSS 内联，验证码用 Pillow 本地生成，Excel 用 openpyxl 本地生成
+| 入口 | 用途 |
+| --- | --- |
+| `GET /mock/console` | 演练控制台：切换 6 个虚拟场站（A–F / 拔出 UKey）、专网通断、验证码 500、查询 500、一次性网关 400、空表头 Excel、残缺 Excel、损坏 PDF、查询延迟 |
+| `GET /mock/portal/login` | PIN (`DEMO`) + 图形验证码登录（`?fixture=workflow` 固定 `4826`） |
+| `GET /mock/portal/public` | 公有市场数据查询与 Excel 导出（6 站一致，支持空表/残缺演练） |
+| `GET /mock/portal/private` | 场站私有数据查询与 Excel 导出（按当前场站隔离，拔 UKey/切站即刻失效） |
+| `GET /mock/portal/notice` | 运行日报 PDF 附件下载（支持正常 `%PDF-1.4` 与伪装 HTML 损坏 PDF 演练） |
+| `POST /guangdong/data/upload` | 内置本地上传接收端（兼容 `workshop_uploader`，支持 `GET /mock/uploads/{sha256}` 逐字节核对） |
+| `GET /portal/` `/pfxh/stc/check` `/pfjs/stc/check` `/pfxh/stc/stale` | 广东交易中心真实 DOM、Element/Antd 日期面板、半登录 `pfxh-token`、瑞数网关 400 自愈、412 重登、`api_fallback` 回归 |
+| `mock_site/workflows/*.yml` | 开箱即用的登录、公有 Excel、私有 Excel、运行日报 PDF 四份演练工作流模板 |

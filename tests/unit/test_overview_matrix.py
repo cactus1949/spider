@@ -201,6 +201,52 @@ def test_monthly_matrix_and_excel_preview(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_overview_matrix_clamps_min_2000_and_supports_far_future(tmp_path: Path) -> None:
+    store = TaskStateStore(tmp_path / "state_bounds.db")
+    dl = tmp_path / "downloads"
+    try:
+        store.save_settings({"downloadDir": str(dl)})
+        store.save_task_config({
+            "id": "t_pub",
+            "name": "公有",
+            "indicators": ["日前交易预测"],
+            "station_mode": "any_one",
+            "enabled": True,
+        })
+        # 早于 2000-01-01 的查询必须截断到 2000-01-01
+        past_res = build_overview_matrix(
+            store,
+            default_download_dir=str(dl),
+            start_date=date(1999, 12, 15),
+            end_date=date(2000, 1, 10),
+            month_start="1999-12",
+            month_end="2000-01",
+            today=date(2026, 12, 13),
+        )
+        assert past_res["start"] == "2000-01-01"
+        assert past_res["end"] == "2000-01-10"
+        assert past_res["months"] == ["2000-01"]
+
+        # 未来年份不设限
+        future_res = build_overview_matrix(
+            store,
+            default_download_dir=str(dl),
+            start_date=date(2040, 5, 1),
+            end_date=date(2040, 6, 30),
+            month_start="2040-05",
+            month_end="2040-06",
+            today=date(2026, 12, 13),
+        )
+        assert future_res["start"] == "2040-05-01"
+        assert future_res["end"] == "2040-06-30"
+        assert future_res["months"] == ["2040-05", "2040-06"]
+        row = future_res["data"]["public"]["rows"][0]
+        assert row["cells"]["2040-06-15"]["status"] == "future"
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_hardware_lease_queue_prioritizes_manual_over_auto() -> None:
     import asyncio

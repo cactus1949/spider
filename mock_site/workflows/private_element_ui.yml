@@ -1,0 +1,23 @@
+name: 场站私有结算单（ElementUI日历）
+scope: private
+requires_station: true
+date_kind: day
+date_window:
+  start: -1
+  end: -1
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/private
+  - action: wait
+    selector: ".el-date-editor input"
+  - action: pick_date
+    selector: ".el-date-editor input"
+    value: "{date}"
+    verify_value: true
+  - action: click
+    selector: "#market-query"
+  - action: wait
+    selector: "#market-export:not([disabled])"
+  - action: export
+    selector: "#market-export"
+    save_as: "场站私有结算单（ElementUI日历）_{date}.xlsx"

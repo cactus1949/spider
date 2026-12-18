@@ -152,12 +152,17 @@ def _pnp_record(
     }
 
 
-def _matches_ukey(info: dict[str, object], vid_pid: str) -> bool:
-    """判断这条设备是不是要找的 U-Key。
+def _matches_ukey(
+    info: dict[str, object],
+    vid_pid: str,
+    bound_device_ids: set[str] | None = None,
+) -> bool:
+    """判断这条设备是不是要找的 U-Key（或用户在场站配置里显式绑定的测试 USB 设备/U盘）。
 
     Args:
         info: :func:`_pnp_record` 的结果。
         vid_pid: ``"auto"`` 或形如 ``"096E:0317"`` 的编号。
+        bound_device_ids: 场站设置中显式绑定的 USB 设备 ID / 序列号 / VID:PID 集合（支持拿 U 盘冒充 U-Key 联调）。
 
     Returns:
         bool: 命中时为 True。驱动错误码不参与过滤。
@@ -171,6 +176,16 @@ def _matches_ukey(info: dict[str, object], vid_pid: str) -> bool:
         True
     """
     device_vp = str(info.get("vid_pid") or "")
+    did = str(info.get("device_id") or "")
+    if bound_device_ids:
+        did_l = did.lower()
+        vp_l = device_vp.lower()
+        for bound in bound_device_ids:
+            tok = str(bound or "").strip().lower()
+            if not tok or tok.startswith("virtual-"):
+                continue
+            if tok == vp_l or tok == did_l or tok in did_l:
+                return True
     if vid_pid and vid_pid != "auto":
         return device_vp == vid_pid.upper()
     if vid_pid != "auto":
@@ -186,7 +201,6 @@ def _matches_ukey(info: dict[str, object], vid_pid: str) -> bool:
         return True
     if "smartcardreader" in pnp:
         return True
-    did = str(info.get("device_id") or "")
     if did.startswith("HID\\"):
         peripheral = {"KEYBOARD", "MOUSE", "TOUCHPAD", "GAMEPAD", "JOYSTICK"}
         if not any(word in combined for word in peripheral):
@@ -214,7 +228,12 @@ def _driver_error_message(devices: list[dict[str, object]]) -> str:
     return "U-Key 已插入但驱动异常：" + "，".join(parts)
 
 
-def classify_ukey_devices(devices: list[dict[str, object]], vid_pid: str = "auto") -> HealthReport:
+def classify_ukey_devices(
+    devices: list[dict[str, object]],
+    vid_pid: str = "auto",
+    *,
+    bound_device_ids: set[str] | None = None,
+) -> HealthReport:
     """根据已经枚举好的设备给出 U-Key 健康结论。
 
     驱动错误码不是 0 的匹配项不再丢弃，会记成已插入但驱动异常。
@@ -222,6 +241,7 @@ def classify_ukey_devices(devices: list[dict[str, object]], vid_pid: str = "auto
     Args:
         devices: :func:`_pnp_record` 形式的设备列表。
         vid_pid: ``"auto"`` 或指定的 ``VID:PID``。
+        bound_device_ids: 场站设置里显式绑定的设备 ID 集合（支持 U 盘测试绑定）。
 
     Returns:
         HealthReport: 模块名固定为 ``ukey``。
@@ -235,7 +255,7 @@ def classify_ukey_devices(devices: list[dict[str, object]], vid_pid: str = "auto
         >>> report.level.value == "warn" and "code 28" in report.message
         True
     """
-    matched = [item for item in devices if _matches_ukey(item, vid_pid)]
+    matched = [item for item in devices if _matches_ukey(item, vid_pid, bound_device_ids)]
     healthy = [item for item in matched if _error_code(item.get("error_code")) == 0]
     broken = [item for item in matched if _error_code(item.get("error_code")) != 0]
     if broken and not healthy:
@@ -247,7 +267,12 @@ def classify_ukey_devices(devices: list[dict[str, object]], vid_pid: str = "auto
             metadata={"devices": matched},
         )
     if healthy:
-        device_str = ", ".join(str(item["vid_pid"]) for item in healthy)
+        device_labels = []
+        for item in healthy:
+            vp = str(item.get("vid_pid") or "")
+            nm = str(item.get("name") or "").strip()
+            device_labels.append(f"{vp} · {nm}" if nm and nm != vp else vp)
+        device_str = ", ".join(device_labels)
         message = f"U-Key 已连接（{device_str}）"
         if broken:
             message += "；" + _driver_error_message(broken)
@@ -436,19 +461,40 @@ class _UkeyUnavailableError(RuntimeError):
     """
 
 
+def _query_macos_usb_devices() -> list[dict[str, object]]:
+    """在 macOS 上通过 system_profiler SPUSBDataType 枚举带 VID/PID 的外接 USB 设备。"""
+    from spider_gd.infrastructure.network.usb_devices import list_usb_devices
+
+    devices: list[dict[str, object]] = []
+    for dev in list_usb_devices():
+        if not dev.vid or not dev.pid:
+            continue
+        dev_id = f"USB\\VID_{dev.vid.upper()}&PID_{dev.pid.upper()}\\{dev.serial or dev.device_id}"
+        info = _pnp_record(dev_id, dev.name, dev.name, "USB", 0)
+        if info is not None:
+            devices.append(info)
+    return devices
+
+
 def _load_ukey_devices() -> list[dict[str, object]]:
-    """优先 WMI；导入或查询失败时，在 Windows 上改走 PowerShell。
+    """优先 WMI（Windows）或 system_profiler（macOS）；Windows WMI 失败时改走 PowerShell。
 
     Returns:
         list[dict[str, object]]: 规范化设备。
 
     Raises:
-        _UkeyUnavailableError: 非 Windows，或 PowerShell 也失败。
+        _UkeyUnavailableError: 不支持的平台，或系统枚举失败。
 
     Examples:
         >>> callable(_load_ukey_devices)
         True
     """
+    if sys.platform == "darwin":
+        try:
+            return _query_macos_usb_devices()
+        except Exception as exc:
+            logger.warning("macOS USB/U-Key 枚举失败：{}", exc)
+            raise _UkeyUnavailableError(f"macOS USB 设备检测异常（{exc}）") from exc
     try:
         return _query_wmi_devices()
     except Exception as exc:
@@ -504,6 +550,7 @@ def ukey_check(
     *,
     query: DeviceQuery | None = None,
     timeout: float = _UKEY_QUERY_TIMEOUT,
+    bound_device_ids: set[str] | None = None,
 ) -> CheckFn:
     """构造 U-Key 接入状态检查项。
 
@@ -544,7 +591,7 @@ def ukey_check(
                 if not text.startswith("U-Key"):
                     text = f"U-Key 检测异常：{text}"
             return _ukey_unavailable(text)
-        return classify_ukey_devices(list(devices or []), vid_pid)
+        return classify_ukey_devices(list(devices or []), vid_pid, bound_device_ids=bound_device_ids)
 
     return _check
 

@@ -45,6 +45,28 @@ def wifi_wait_budget(unattended: bool) -> float:
     return 45.0 if unattended else 90.0
 
 
+def decode_ssid_name(raw: str) -> str:
+    """规范化 Wi-Fi SSID 名称，兼容 Windows/macOS 转义的中文十六进制字节串。"""
+    text = str(raw or "").strip()
+    if "\\x" not in text:
+        return text
+    try:
+        out = bytearray()
+        i = 0
+        while i < len(text):
+            if text[i:i + 2] == "\\x" and i + 4 <= len(text):
+                hex_part = text[i + 2:i + 4]
+                if all(ch in "0123456789abcdefABCDEF" for ch in hex_part):
+                    out.append(int(hex_part, 16))
+                    i += 4
+                    continue
+            out.extend(text[i].encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return text
+
+
 def wait_for_saved_ssid(
     ssid: str,
     *,
@@ -54,56 +76,42 @@ def wait_for_saved_ssid(
     clock: Callable[[], float],
     sleeper: Callable[[float], None],
     cancelled: Callable[[], bool] | None = None,
+    current_ssid: Callable[[], str] | None = None,
+    wake: Callable[[], bool] | None = None,
     initial_delay: float = 2.0,
     max_delay: float = 8.0,
 ) -> WifiWaitResult:
     """反复扫描并连接用户已经保存的热点。
 
-    不改路由，也不碰没保存过的网络。扫不到就睡一觉再扫，睡眠时间翻倍，但不超过 ``max_delay``。
-    到总时限还没有就停，不会一直等。
-
-    Args:
-        ssid: 场站里保存的热点名称。
-        visible: 返回当前扫到的热点名称。
-        connect: 用已保存的密码去连。连上返回 True。
-        timeout_sec: 整段等待的上限，单位秒。
-        clock: 返回单调时间。
-        sleeper: 睡眠函数。测试里可以只记账。
-        cancelled: 返回 True 时立刻停止。
-        initial_delay: 第一次没扫到之后等多久。
-        max_delay: 单次等待的上限。
-
-    Returns:
-        WifiWaitResult: 连上、超时或取消。
-
-    Examples:
-        >>> now = {"t": 0.0}
-        >>> def clock():
-        ...     return now["t"]
-        >>> def sleeper(seconds):
-        ...     now["t"] += seconds
-        >>> def visible():
-        ...     return ["YJ"] if now["t"] else []
-        >>> result = wait_for_saved_ssid(
-        ...     "YJ", visible=visible, connect=lambda: True, timeout_sec=30,
-        ...     clock=clock, sleeper=sleeper,
-        ... )
-        >>> result.ok and result.attempts == 2
-        True
+    先查是否已在目标 Wi-Fi，再扫描可见列表；仅在首次扫描未发现目标热点且提供了
+    ``wake`` 回调时触发一次工作台唤醒，避免在线设备被无谓按键。
     """
-    target = ssid.strip()
+    target = decode_ssid_name(ssid)
     if not target:
         return WifiWaitResult(False, "missing", "未配置 WiFi", 0)
+    if current_ssid is not None:
+        try:
+            if decode_ssid_name(current_ssid()) == target:
+                return WifiWaitResult(True, "connected", "", 0)
+        except Exception:
+            pass
     deadline = clock() + max(0.0, timeout_sec)
     delay = max(0.5, initial_delay)
     attempts = 0
+    wake_attempted = False
     while True:
         if cancelled and cancelled():
             return WifiWaitResult(False, "cancelled", "已取消", attempts)
         attempts += 1
-        names = {item.strip() for item in visible() if item and item.strip()}
+        names = {decode_ssid_name(item) for item in visible() if item and str(item).strip()}
         if target in names and connect():
             return WifiWaitResult(True, "connected", "", attempts)
+        if target not in names and wake is not None and not wake_attempted:
+            wake_attempted = True
+            try:
+                wake()
+            except Exception:
+                pass
         now = clock()
         if now >= deadline:
             return WifiWaitResult(

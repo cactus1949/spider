@@ -71,7 +71,10 @@ async def geometry_browser(geometry_site):
         interval=0,
     )
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        try:
+            browser = await pw.chromium.launch(headless=True)
+        except Exception:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
         try:
             page = await browser.new_page()
             await page.goto(url)

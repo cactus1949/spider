@@ -863,5 +863,16 @@ async def api_export(request: Request, pdate: str = Form(...)) -> Response:
     )
 
 
+# 挂载统一演练门户（多场站/故障注入/PDF/内置上传接收端）
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+from unified_portal import mount_unified_portal as _mount_unified_portal  # noqa: E402
+
+UNIFIED_PORTAL_STATE = _mount_unified_portal(app)
+
+
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    import os
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run(app, host="127.0.0.1", port=port, reload=False)

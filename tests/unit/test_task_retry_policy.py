@@ -145,27 +145,30 @@ async def test_retryable_failure_continues_to_next_indicator(monkeypatch, tmp_pa
 
 
 @pytest.mark.unit
-async def test_single_http_400_resets_once_then_second_stops(monkeypatch, tmp_path: Path):
+async def test_single_http_400_trips_ruishu_fuse_immediately(monkeypatch, tmp_path: Path):
+    """首次触发瑞数 HTTP 400 必须立即停机并触发全局熔断，禁止静默复位重试。"""
     _ScriptedRunner.reasons = ["网关形态 HTTP 400", ""]
     _ScriptedRunner.made = []
     monkeypatch.setattr(task_runner_module, "WorkflowRunner", _ScriptedRunner)
     session = _Session()
     events: list[dict] = []
-    await _runner(tmp_path, indicators=["a"]).run(events.append, session=session)
-    assert any(item["event"] == "task_done" for item in events)
-    assert not any(item["event"] == "task_error" for item in events)
-    assert len(session.page.gotos) == 1
+    triggered: list[dict] = []
 
-    _ScriptedRunner.reasons = ["HTTP 400 网关拦截", "HTTP 400 网关拦截"]
-    _ScriptedRunner.made = []
-    session = _Session()
-    events = []
-    await _runner(tmp_path, indicators=["a"]).run(events.append, session=session)
+    def _on_ruishu(info: dict) -> tuple[str, str]:
+        triggered.append(info)
+        return ("/tmp/diagnostics_ruishu_test.zip", "diagnostics_ruishu_test.zip")
+
+    runner = _runner(tmp_path, indicators=["a"])
+    runner._on_ruishu_triggered = _on_ruishu
+    await runner.run(events.append, session=session)
+    assert any(item["event"] == "ruishu_fuse_tripped" for item in events)
     errors = [item for item in events if item["event"] == "task_error"]
     assert errors
-    assert "再次" in errors[0]["error"]
+    assert "瑞数" in errors[0]["error"]
+    assert "diagnostics_ruishu_test.zip" in errors[0]["error"]
     assert "task_done" not in [item["event"] for item in events]
-    assert len(session.page.gotos) == 1
+    assert len(session.page.gotos) == 0
+    assert len(triggered) == 1
 
 
 @pytest.mark.unit

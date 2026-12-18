@@ -913,7 +913,10 @@ def test_header_wifi_uses_connected_network_even_with_saved_interface(client: Te
     result = client.get("/api/network/wifi/current")
 
     assert result.status_code == 200
-    assert result.json() == {"ssid": "Office WiFi", "error": ""}
+    body = result.json()
+    assert body["ssid"] == "Office WiFi"
+    assert body["connected"] is True
+    assert body["error"] == ""
 
 
 @pytest.mark.integration
@@ -1768,7 +1771,7 @@ def test_task_path_preview_and_persistence(client: TestClient, tmp_path):
     body = resp.json()
     assert body["error"] == ""
     assert body["relative"] == "2026-10/2026-10-30"
-    assert body["path"].endswith("2026-10/2026-10-30")
+    assert Path(body["path"]).parts[-2:] == ("2026-10", "2026-10-30")
 
     wifi = client.post(
         "/api/task-configs/preview-path",
@@ -1852,7 +1855,7 @@ def test_task_structure_preview_and_persistence(client: TestClient, tmp_path):
     assert body["base"].endswith("CSG-UKEY")
     by_indicator = {item["indicator"]: item for item in body["assignments"]}
     assert by_indicator["A"]["folder"] == "CSG-UKEY/披露文件"
-    assert by_indicator["A"]["path"].endswith("CSG-UKEY/披露文件")
+    assert Path(by_indicator["A"]["path"]).parts[-2:] == ("CSG-UKEY", "披露文件")
     assert by_indicator["B"]["folder"] == "CSG-UKEY/阳江"
     assert body["unassigned"] == []
     assert body["conflicts"] == []
