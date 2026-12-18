@@ -510,3 +510,80 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
             api_cli.post("/mock/api/reset")
     finally:
         ctx.state_store.close()
+
+
+@pytest.mark.integration
+async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
+    unified_mock_server: str,
+    tmp_path: Path,
+) -> None:
+    """真机 Chrome + 真 ddddocr 跑通官方完整链路：
+    门户首页(/mock/portal/home) → 点右上角「登 录」→ 切换「证书登录」Tab →
+    填场站 PIN (222222) → ddddocr 自动识别 130x48 EasyCaptcha 验证码 →
+    勾选协议 → 立即登录 → 进入工作台导航页(/mock/portal/workbench) →
+    点击「结算管理」进入场站私有页导出阳西光伏隔离数据。
+    """
+    pytest.importorskip("playwright")
+    from playwright.async_api import async_playwright
+
+    if str(_TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(_TOOLS_DIR))
+    from workflow_runner import WorkflowRunner
+
+    base = unified_mock_server
+    with httpx.Client(base_url=base, timeout=10.0) as api_cli:
+        api_cli.post("/mock/api/reset")
+        # 校验根路径跳首页、未登录访问工作台跳登录页、EasyCaptcha 尺寸为 130x48
+        r_root = api_cli.get("/", follow_redirects=False)
+        assert r_root.status_code == 302 and r_root.headers["location"] == "/mock/portal/home"
+        r_wb = api_cli.get("/mock/portal/workbench", follow_redirects=False)
+        assert r_wb.status_code == 302 and r_wb.headers["location"] == "/mock/portal/login"
+
+        cap = api_cli.get("/mock/api/captcha").json()
+        assert cap["image"].startswith("data:image/png;base64,")
+        import base64
+        import io
+        from PIL import Image
+        raw_png = base64.b64decode(cap["image"].split(",", 1)[1])
+        assert Image.open(io.BytesIO(raw_png)).size == (130, 48)
+
+        official_yml = (
+            (_MOCK_DIR / "workflows" / "login_official_flow.yml")
+            .read_text(encoding="utf-8")
+            .replace("http://127.0.0.1:8000", base)
+            .replace("${CERT_PASSWORD}", "222222")
+        )
+        out_dir = tmp_path / "official_flow_dl"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        async with async_playwright() as pw:
+            browser = await _launch_headless_browser(pw)
+            context = await browser.new_context(accept_downloads=True, viewport={"width": 1280, "height": 800})
+            page = await context.new_page()
+            try:
+                cfg = yaml.safe_load(official_yml)
+                runner = WorkflowRunner(cfg, download_dir=str(out_dir), headless=True)
+                await runner.run(lambda _e: None, browser=browser, context=context, pages=[page])
+                assert not runner.failed, runner.failure_reason
+                assert "/mock/portal/workbench" in page.url
+                body_text = await page.inner_text("body")
+                assert "阳西光伏" in body_text
+                assert "现货交易" in body_text
+                assert "结算管理" in body_text
+                assert "中长期交易" in body_text
+                assert "信息披露" in body_text
+
+                # 从工作台点击「结算管理」卡片进入私有数据页并查询验证归属 B 站
+                await page.locator(".wb-card-title:has-text('结算管理')").click()
+                await page.wait_for_url("**/mock/portal/private**")
+                await page.click("#market-query")
+                await page.wait_for_function(
+                    "() => document.getElementById('market-msg')?.textContent?.includes('阳西光伏')"
+                )
+                token = await page.evaluate("() => localStorage.getItem('pfxh-token')")
+                assert token and token.startswith("mock-token-B-")
+            finally:
+                await context.close()
+                await browser.close()
+
+        api_cli.post("/mock/api/reset")

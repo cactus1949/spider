@@ -244,12 +244,17 @@ def _require_login(request: Request) -> Optional[RedirectResponse]:
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request) -> Response:
-    return RedirectResponse(url="/mock/portal/login", status_code=302)
+    return RedirectResponse(url="/mock/portal/home", status_code=302)
 
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request) -> Response:
     return RedirectResponse(url="/mock/portal/login", status_code=302)
+
+
+@app.get("/workbench", response_class=HTMLResponse)
+async def workbench_redirect(request: Request) -> Response:
+    return RedirectResponse(url="/mock/portal/workbench", status_code=302)
 
 
 @app.get("/console", response_class=HTMLResponse)

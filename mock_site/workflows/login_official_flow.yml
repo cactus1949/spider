@@ -1,0 +1,35 @@
+name: 官方链路证书登录（首页→双Tab→EasyCaptcha自动识别→工作台）
+type: login
+needs_login: true
+start_from: main
+description: 完整复刻广东电力交易平台官方链路：门户首页 → 右上角「登 录」→ 切「证书登录」Tab → 填场站 PIN → ddddocr 自动识别 4 位 EasyCaptcha → 勾选协议 → 立即登录 → 进入工作台导航页
+require_storage_keys:
+  - pfxh-token
+steps:
+  - action: navigate
+    url: http://127.0.0.1:8000/mock/portal/home
+  - action: click
+    selector: "button:has-text('登 录')"
+  - action: wait
+    ms: 800
+  - action: click
+    selector: "text=证书登录"
+  - action: wait
+    ms: 300
+  - action: fill
+    selector: "input[placeholder*='证书密码'], input[placeholder*='PIN'], #mock-pin"
+    value: "${CERT_PASSWORD}"
+  - action: captcha
+    captcha_img: "img[src^='data:image']"
+    captcha_input: "#validateOnly_verifyCode"
+    retry: 5
+  - action: check
+    selector: "input[type='checkbox']:not(:checked), .ant-checkbox-input:not(:checked)"
+    optional: true
+  - action: click
+    selector: "button:has-text('立即登录')"
+  - action: wait
+    ms: 800
+  - action: wait
+    selector: "text=现货交易"
+    timeout: 10000

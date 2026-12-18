@@ -26,6 +26,7 @@ import base64
 import hashlib
 import io
 import json
+import random
 import secrets
 import tempfile
 import time
@@ -35,7 +36,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from openpyxl import Workbook
 from PIL import Image, ImageDraw, ImageFont
 
@@ -149,19 +150,152 @@ def _default_workbench_slots() -> list[dict[str, Any]]:
     ]
 
 
+_EASY_CAPTCHA_FONTS = (
+    "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "C:/Windows/Fonts/ariblk.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "C:/Windows/Fonts/comicbd.ttf",
+    "Arial.ttf",
+)
+
+_EASY_CAPTCHA_CHAR_PALETTE = (
+    (0, 132, 255),    # 亮蓝
+    (0, 102, 204),    # 钴蓝
+    (204, 51, 51),    # 猩红
+    (150, 98, 12),    # 暖棕
+    (148, 98, 160),   # 绛紫
+    (255, 98, 94),    # 珊瑚红
+    (22, 58, 107),    # 藏青
+    (26, 138, 122),   # 青绿
+    (242, 136, 12),   # 亮橙
+)
+
+_EASY_CAPTCHA_CURVE_PALETTE = (
+    (150, 98, 16),    # 棕金
+    (255, 102, 102),  # 珊瑚红
+    (22, 58, 107),    # 藏青
+    (42, 146, 58),    # 草绿
+    (245, 146, 14),   # 亮橙
+    (148, 94, 158),   # 淡紫
+)
+
+_EASY_CAPTCHA_OVAL_PALETTE = (
+    (208, 62, 62),
+    (42, 148, 134),
+    (240, 142, 20),
+    (36, 150, 212),
+    (46, 148, 66),
+)
+
+
+def _load_captcha_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in _EASY_CAPTCHA_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _quad_bezier_pts(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int = 40,
+) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        pts.append((
+            mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0],
+            mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1],
+        ))
+    return pts
+
+
 def _make_captcha_png_b64(code: str) -> str:
-    width, height = 120, 40
-    img = Image.new("RGB", (width, height), color=(246, 248, 252))
+    """生成与广东电力交易平台官方 EasyCaptcha (130x48) 一致的 3D 镂空彩字 + 双贝塞尔曲线 + 双空心圆验证码。"""
+    rng = random.Random(secrets.randbits(32))
+    scale = 3
+    out_w, out_h = 130, 48
+    w, h = out_w * scale, out_h * scale
+    img = Image.new("RGBA", (w, h), (255, 255, 255, 255))
     draw = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.truetype("Arial.ttf", 24)
-    except OSError:
-        font = ImageFont.load_default()
+
+    # 1) 底层平滑贝塞尔干扰线（类似 EasyCaptcha drawBesselLine）
+    c1 = rng.choice(_EASY_CAPTCHA_CURVE_PALETTE)
+    pts1 = _quad_bezier_pts(
+        (6 * scale, rng.randint(int(h * 0.25), int(h * 0.72))),
+        (rng.randint(int(w * 0.28), int(w * 0.72)), rng.randint(int(h * 0.48), int(h * 0.90))),
+        (w - 8 * scale, rng.randint(int(h * 0.25), int(h * 0.72))),
+    )
+    draw.line(pts1, fill=c1 + (235,), width=int(2.1 * scale), joint="curve")
+
+    # 2) 4 位 3D 立体阴影 + 彩色描边 + 白色镂空字符
+    font = _load_captcha_font(int(29 * scale))
+    margin_x = 10 * scale
+    step_x = (w - 2 * margin_x) // max(len(code), 1)
     for idx, ch in enumerate(code):
-        draw.text((14 + idx * 24, 7), ch, fill=(32, 64, 148), font=font)
-    draw.line([(8, 20), (112, 18)], fill=(150, 170, 210), width=1)
+        col = rng.choice(_EASY_CAPTCHA_CHAR_PALETTE)
+        tile_sz = 44 * scale
+        tile = Image.new("RGBA", (tile_sz, tile_sz), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tile)
+        bbox = td.textbbox((0, 0), ch, font=font, stroke_width=int(2.2 * scale))
+        gw, gh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        gx = (tile_sz - gw) // 2 - bbox[0]
+        gy = (tile_sz - gh) // 2 - bbox[1]
+
+        ext_dx = rng.choice((-1, 1)) * int(1.9 * scale)
+        ext_dy = int(1.8 * scale)
+        for ratio in (1.0, 0.55):
+            td.text(
+                (gx + int(ext_dx * ratio), gy + int(ext_dy * ratio)),
+                ch,
+                font=font,
+                fill=col + (255,),
+                stroke_width=int(2.0 * scale),
+                stroke_fill=col + (255,),
+            )
+        td.text(
+            (gx, gy),
+            ch,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=int(1.8 * scale),
+            stroke_fill=col + (255,),
+        )
+        tile = tile.rotate(rng.uniform(-12.0, 12.0), resample=Image.Resampling.BICUBIC, expand=False)
+        px = margin_x + idx * step_x + (step_x - tile_sz) // 2 + rng.randint(-1 * scale, 1 * scale)
+        py = (h - tile_sz) // 2 + rng.randint(-2 * scale, 2 * scale)
+        img.alpha_composite(tile, (px, py))
+
+    # 3) 表层平滑贝塞尔干扰线（与底层轻度交叉）
+    c2_choices = [c for c in _EASY_CAPTCHA_CURVE_PALETTE if c != c1] or list(_EASY_CAPTCHA_CURVE_PALETTE)
+    c2 = rng.choice(c2_choices)
+    pts2 = _quad_bezier_pts(
+        (8 * scale, rng.randint(int(h * 0.24), int(h * 0.72))),
+        (rng.randint(int(w * 0.26), int(w * 0.74)), rng.randint(int(h * 0.14), int(h * 0.82))),
+        (w - 6 * scale, rng.randint(int(h * 0.24), int(h * 0.72))),
+    )
+    draw.line(pts2, fill=c2 + (215,), width=int(1.8 * scale), joint="curve")
+
+    # 4) 2 个彩色空心小圆圈（EasyCaptcha drawOval）
+    for _ in range(2):
+        oc = rng.choice(_EASY_CAPTCHA_OVAL_PALETTE)
+        rad = rng.randint(4 * scale, 5 * scale)
+        cx = rng.randint(18 * scale, w - 20 * scale)
+        cy = rng.randint(7 * scale, h - 10 * scale)
+        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=oc + (235,), width=int(1.3 * scale))
+
+    final = img.convert("RGB").resize((out_w, out_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    final.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -409,13 +543,22 @@ _ELEMENT_PICKER_JS = """
 """
 
 
-def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, show_popup: bool = False) -> str:
-    """与真实广东电力交易平台一致的 Element UI + AntD 演练门户页面（无外部 CDN）。"""
+def _portal_html(
+    page_kind: str,
+    station_info: dict[str, Any] | None = None,
+    *,
+    show_popup: bool = False,
+    workflow_fixture: bool = False,
+    initial_tab: str = "",
+) -> str:
+    """与真实广东电力交易平台一致的官方链路 + Element UI / AntD 演练门户页面（无外部 CDN）。"""
     title_map = {
-        "login": "广东电力市场交易系统 - 统一演练登录",
-        "public": "广东电力市场交易系统 - 公有市场数据",
-        "private": "广东电力市场交易系统 - 场站私有数据",
-        "notice": "广东电力市场交易系统 - 运行日报(PDF)",
+        "home": "广东电力市场交易系统 - 门户首页",
+        "login": "广东电力市场交易系统 - 用户登录",
+        "workbench": "广东电力市场交易系统 - 发电企业工作台",
+        "public": "广东电力市场交易系统 - 现货交易 · 公有市场数据",
+        "private": "广东电力市场交易系统 - 结算管理 · 场站私有数据",
+        "notice": "广东电力市场交易系统 - 信息披露 · 运行日报(PDF)",
     }
     page_title = title_map.get(page_kind, "广东电力市场交易系统 - 统一演练站")
     user_greeting = (
@@ -423,118 +566,367 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
         if station_info
         else "未登录"
     )
-    pin_table_rows = "".join(
-        f"<tr><td><b>{meta['name']}</b> ({code})</td>"
-        f"<td><code>{meta['pin']}</code></td>"
-        f"<td><code>{meta['wifi_ssid']}</code></td>"
-        f"<td><button type='button' class='el-button el-button--mini' onclick=\"document.getElementById('mock-pin').value='{meta['pin']}'\">填入</button></td></tr>"
-        for code, meta in STATION_CATALOG.items()
-    )
 
-    if page_kind == "login":
+    if page_kind == "home":
+        yesterday = date.fromordinal(date.today().toordinal() - 1).isoformat()
+        recent_days = [
+            date.fromordinal(date.today().toordinal() - i).isoformat()
+            for i in range(1, 6)
+        ]
+        sample_rows = _build_market_rows("public", yesterday, "A")
+        notice_items = "".join(
+            f"""<li>
+              <a href="{('/mock/portal/notice' if station_info else '/mock/portal/login')}" class="notice-link">
+                <span class="notice-tag">运行日报</span>
+                <span class="notice-title">广东电力市场现货运行日报（{d}）</span>
+              </a>
+              <span class="notice-date">{d}</span>
+            </li>"""
+            for d in recent_days
+        )
+        market_preview_rows = "".join(
+            f"<tr><td>{r['date']}</td><td>{r['hour']}</td><td>{r['amount']}</td><td>{r['price']}</td></tr>"
+            for r in sample_rows
+        )
+        auth_right_html = (
+            f"""<span class="home-user">{station_info['name']}</span>
+            <button id="home-workbench-btn" class="ant-btn header-login-btn" type="button" onclick="location.href='/mock/portal/workbench'">进入工作台</button>
+            <a class="home-logout" href="/mock/portal/home" onclick="fetch('/mock/api/logout',{{method:'POST'}}).then(()=>{{localStorage.removeItem('pfxh-token');localStorage.removeItem('pfxh-userInfo');}})">退出登录</a>"""
+            if station_info
+            else """<button id="home-login-btn" class="ant-btn header-login-btn" type="button" onclick="location.href='/mock/portal/login'">登 录</button>"""
+        )
+        hero_cta_href = "/mock/portal/workbench" if station_info else "/mock/portal/login"
+        hero_cta_label = "进入发电企业工作台" if station_info else "证书登录 · 进入工作台"
         return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>{page_title}</title>
 <style>
   * {{ box-sizing:border-box; }}
-  body {{ margin:0; font-family:"Microsoft YaHei",-apple-system,BlinkMacSystemFont,sans-serif; background:linear-gradient(135deg,#071346,#1d4ed8); min-height:100vh; color:#17233d; display:flex; align-items:center; justify-content:center; padding:24px; }}
-  .login-wrap {{ display:grid; grid-template-columns:410px 440px; gap:20px; align-items:start; max-width:900px; width:100%; }}
+  body {{ margin:0; font-family:"Microsoft YaHei",-apple-system,BlinkMacSystemFont,sans-serif; color:#17233d; background:#f4f6fb; }}
+  .home-header {{ height:64px; background:#071346; color:#fff; display:flex; align-items:center; justify-content:space-between; padding:0 36px; position:sticky; top:0; z-index:50; box-shadow:0 2px 12px rgba(7,19,70,.22); }}
+  .brand {{ display:flex; align-items:center; gap:12px; text-decoration:none; color:#fff; }}
+  .brand-mark {{ width:34px; height:34px; border-radius:8px; background:linear-gradient(135deg,#2563eb,#0ea5e9); display:flex; align-items:center; justify-content:center; font-weight:700; font-size:17px; letter-spacing:-0.5px; }}
+  .brand-title {{ font-size:17px; font-weight:600; letter-spacing:.3px; line-height:1.2; }}
+  .brand-sub {{ font-size:11px; color:#93c5fd; margin-top:2px; }}
+  .home-nav {{ display:flex; align-items:center; gap:26px; }}
+  .home-nav a {{ color:rgba(255,255,255,.82); text-decoration:none; font-size:14px; padding:6px 2px; border-bottom:2px solid transparent; transition:all .15s; }}
+  .home-nav a:hover, .home-nav a.active {{ color:#fff; border-bottom-color:#38bdf8; }}
+  .home-actions {{ display:flex; align-items:center; gap:14px; }}
+  .home-user {{ font-size:13px; color:#dbeafe; }}
+  .home-logout {{ color:#93c5fd; font-size:12.5px; text-decoration:none; }}
+  .header-login-btn {{ height:34px; padding:0 20px; border:1px solid #3b82f6; border-radius:4px; background:#1d6fff; color:#fff; font-size:14px; font-weight:500; cursor:pointer; transition:background .15s; }}
+  .header-login-btn:hover {{ background:#1554d6; }}
+  .hero {{ background:linear-gradient(125deg,#071346 0%,#0f2a75 55%,#1b4fd6 100%); color:#fff; padding:44px 36px 52px; }}
+  .hero-inner {{ max-width:1180px; margin:0 auto; display:grid; grid-template-columns:1.3fr 1fr; gap:32px; align-items:center; }}
+  @media (max-width: 900px) {{ .hero-inner {{ grid-template-columns:1fr; }} }}
+  .hero h1 {{ margin:0 0 10px; font-size:28px; font-weight:600; letter-spacing:.5px; }}
+  .hero p {{ margin:0 0 22px; font-size:14px; color:#cbd5e1; line-height:1.7; max-width:560px; }}
+  .hero-btns {{ display:flex; gap:12px; flex-wrap:wrap; }}
+  .hero-primary {{ height:40px; padding:0 22px; border-radius:4px; border:0; background:#1d6fff; color:#fff; font-size:14px; font-weight:500; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; }}
+  .hero-primary:hover {{ background:#2563eb; }}
+  .hero-ghost {{ height:40px; padding:0 18px; border-radius:4px; border:1px solid rgba(255,255,255,.32); background:rgba(255,255,255,.08); color:#fff; font-size:13.5px; text-decoration:none; display:inline-flex; align-items:center; }}
+  .hero-ghost:hover {{ background:rgba(255,255,255,.16); }}
+  .kpi-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }}
+  .kpi-card {{ background:rgba(255,255,255,.09); border:1px solid rgba(255,255,255,.14); border-radius:8px; padding:14px 16px; }}
+  .kpi-label {{ font-size:12px; color:#bfdbfe; margin-bottom:6px; }}
+  .kpi-val {{ font-size:21px; font-weight:600; letter-spacing:.2px; }}
+  .kpi-unit {{ font-size:12px; font-weight:400; color:#93c5fd; margin-left:4px; }}
+  .content {{ max-width:1180px; margin:-22px auto 36px; padding:0 36px; display:grid; grid-template-columns:1.05fr 1fr; gap:18px; }}
+  @media (max-width: 900px) {{ .content {{ grid-template-columns:1fr; }} }}
+  .panel {{ background:#fff; border-radius:8px; border:1px solid #e6eaf2; box-shadow:0 4px 18px rgba(7,19,70,.05); overflow:hidden; }}
+  .panel-head {{ height:48px; padding:0 18px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid #eef2f7; }}
+  .panel-head h3 {{ margin:0; font-size:15px; color:#071346; }}
+  .panel-head a {{ font-size:12.5px; color:#1d6fff; text-decoration:none; }}
+  .panel-body {{ padding:14px 18px; }}
+  .notice-list {{ list-style:none; margin:0; padding:0; }}
+  .notice-list li {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid #f1f5f9; font-size:13.5px; }}
+  .notice-list li:last-child {{ border-bottom:0; }}
+  .notice-link {{ display:flex; align-items:center; gap:8px; color:#1e293b; text-decoration:none; min-width:0; }}
+  .notice-link:hover .notice-title {{ color:#1d6fff; }}
+  .notice-tag {{ flex-shrink:0; font-size:11px; padding:2px 6px; border-radius:3px; background:#eff6ff; color:#1d6fff; }}
+  .notice-title {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .notice-date {{ flex-shrink:0; font-size:12px; color:#94a3b8; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  th, td {{ padding:8px 8px; border-bottom:1px solid #f1f5f9; text-align:left; }}
+  th {{ color:#64748b; font-weight:500; background:#f8fafc; }}
+</style></head>
+<body>
+  <header class="home-header">
+    <a class="brand" href="/mock/portal/home">
+      <div class="brand-mark">电</div>
+      <div>
+        <div class="brand-title">广东电力市场交易系统</div>
+        <div class="brand-sub">Guangdong Power Market Trading System</div>
+      </div>
+    </a>
+    <nav class="home-nav">
+      <a class="active" href="/mock/portal/home">首页</a>
+      <a href="{('/mock/portal/notice' if station_info else '/mock/portal/login')}">信息披露</a>
+      <a href="{('/mock/portal/public' if station_info else '/mock/portal/login')}">现货行情</a>
+      <a href="/mock/console">演练控制台</a>
+    </nav>
+    <div class="home-actions">
+      {auth_right_html}
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div>
+        <h1>广东电力市场统一交易服务门户</h1>
+        <p>面向发电企业与市场主体，提供现货交易、中长期交易、结算管理与信息披露一站式服务。本地演练环境完整对齐官方登录、证书校验、工作台导航与数据导出链路。</p>
+        <div class="hero-btns">
+          <a class="hero-primary" href="{hero_cta_href}">{hero_cta_label}</a>
+          <a class="hero-ghost" href="/mock/console">演练控制台 & 虚拟 6 槽工作站</a>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">昨日统调最高负荷</div><div class="kpi-val">13,482<span class="kpi-unit">MW</span></div></div>
+        <div class="kpi-card"><div class="kpi-label">日前出清均价（{yesterday}）</div><div class="kpi-val">336.4<span class="kpi-unit">元/MWh</span></div></div>
+        <div class="kpi-card"><div class="kpi-label">实时出清均价（{yesterday}）</div><div class="kpi-val">341.8<span class="kpi-unit">元/MWh</span></div></div>
+        <div class="kpi-card"><div class="kpi-label">演练发电场站</div><div class="kpi-val">6<span class="kpi-unit">座隔离场站</span></div></div>
+      </div>
+    </div>
+  </section>
+
+  <main class="content">
+    <section class="panel">
+      <div class="panel-head">
+        <h3>信息披露 · 运行日报</h3>
+        <a href="{('/mock/portal/notice' if station_info else '/mock/portal/login')}">更多公告 &gt;</a>
+      </div>
+      <div class="panel-body">
+        <ul class="notice-list">{notice_items}</ul>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h3>公有市场出清行情（{yesterday}）</h3>
+        <a href="{('/mock/portal/public' if station_info else '/mock/portal/login')}">进入现货交易 &gt;</a>
+      </div>
+      <div class="panel-body">
+        <table>
+          <thead><tr><th>运行日</th><th>时段</th><th>出清电量(MWh)</th><th>节点电价(元/MWh)</th></tr></thead>
+          <tbody>{market_preview_rows}</tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body></html>"""
+
+    pin_table_rows = "".join(
+        f"<tr><td><b>{meta['name']}</b> ({code})</td>"
+        f"<td><code>{meta['pin']}</code></td>"
+        f"<td><code>{meta['wifi_ssid']}</code></td>"
+        f"<td><button type='button' class='el-button el-button--mini' onclick=\"fillStationPin('{meta['pin']}')\">填入</button></td></tr>"
+        for code, meta in STATION_CATALOG.items()
+    )
+
+    if page_kind == "login":
+        default_mode = "cert" if (workflow_fixture or initial_tab == "cert") else "password"
+        cert_code_id = "mock-code" if workflow_fixture else "validateOnly_verifyCode"
+        agree_checked = "true" if workflow_fixture else "false"
+        return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>{page_title}</title>
+<style>
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:"Microsoft YaHei",-apple-system,BlinkMacSystemFont,sans-serif; background:linear-gradient(135deg,#071346,#1d4ed8); min-height:100vh; color:#17233d; display:flex; flex-direction:column; }}
+  .login-topbar {{ height:54px; padding:0 28px; display:flex; align-items:center; justify-content:space-between; color:#fff; background:rgba(7,19,70,.42); border-bottom:1px solid rgba(255,255,255,.1); }}
+  .login-topbar a {{ color:#bfdbfe; text-decoration:none; font-size:13px; }}
+  .login-topbar a:hover {{ color:#fff; }}
+  .login-stage {{ flex:1; display:flex; align-items:center; justify-content:center; padding:24px; }}
+  .login-wrap {{ display:grid; grid-template-columns:420px 440px; gap:20px; align-items:start; max-width:910px; width:100%; }}
   @media (max-width: 880px) {{ .login-wrap {{ grid-template-columns:1fr; }} }}
-  .login-box, .pin-card {{ background:#fff; border-radius:8px; padding:26px 28px; box-shadow:0 18px 42px rgba(7,19,70,.24); }}
-  .login-box h2 {{ margin:0 0 6px; font-size:20px; color:#071346; }}
-  .sub {{ font-size:12.5px; color:#64748b; margin-bottom:18px; }}
-  .cert-tab {{ display:inline-block; padding:6px 14px; border-radius:4px; background:#eff6ff; color:#1d6fff; font-size:13px; font-weight:600; margin-bottom:14px; }}
-  .el-form-item {{ margin-bottom:14px; }}
+  .login-box, .pin-card {{ background:#fff; border-radius:8px; padding:24px 28px; box-shadow:0 18px 42px rgba(7,19,70,.24); }}
+  .login-box h2 {{ margin:0 0 4px; font-size:20px; color:#071346; }}
+  .sub {{ font-size:12.5px; color:#64748b; margin-bottom:16px; }}
+  .ant-tabs-nav {{ display:flex; border-bottom:1px solid #e5e7eb; margin-bottom:16px; gap:24px; }}
+  .ant-tabs-tab {{ position:relative; padding:9px 2px; font-size:14.5px; font-weight:500; color:#64748b; cursor:pointer; background:transparent; border:0; }}
+  .ant-tabs-tab:hover {{ color:#1d6fff; }}
+  .ant-tabs-tab.is-active {{ color:#1d6fff; font-weight:600; }}
+  .ant-tabs-tab.is-active::after {{ content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px; background:#1d6fff; border-radius:2px; }}
+  .el-form-item {{ margin-bottom:13px; }}
   .el-form-item__label {{ display:block; font-size:13px; color:#475569; margin-bottom:6px; }}
   .el-input__inner {{ width:100%; height:36px; padding:0 12px; border:1px solid #dcdfe6; border-radius:4px; font-size:13.5px; outline:none; transition:border-color .15s; }}
   .el-input__inner:focus {{ border-color:#409eff; }}
   .captcha-row {{ display:flex; gap:8px; align-items:center; }}
-  .captcha img {{ height:36px; border:1px solid #dcdfe6; border-radius:4px; cursor:pointer; }}
+  .captcha img {{ width:130px; height:48px; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer; background:#fff; display:block; flex-shrink:0; }}
+  .agree-row {{ display:flex; align-items:center; gap:7px; font-size:12px; color:#64748b; margin:6px 0 10px; cursor:pointer; user-select:none; }}
+  .agree-row input {{ margin:0; cursor:pointer; }}
   .ant-btn {{ width:100%; height:38px; border:1px solid #1d6fff; border-radius:4px; background:#1d6fff; color:#fff; font-size:14.5px; font-weight:500; cursor:pointer; }}
   .ant-btn:hover {{ background:#1554d6; }}
-  .el-button {{ height:34px; padding:0 12px; border:1px solid #dcdfe6; border-radius:4px; background:#fff; color:#334155; cursor:pointer; font-size:12.5px; }}
+  .el-button {{ height:34px; padding:0 10px; border:1px solid #dcdfe6; border-radius:4px; background:#fff; color:#334155; cursor:pointer; font-size:12.5px; white-space:nowrap; }}
   .el-button--mini {{ height:24px; padding:0 8px; font-size:11.5px; color:#1d6fff; border-color:#bfdbfe; background:#eff6ff; }}
-  .msg {{ min-height:20px; margin:8px 0 10px; font-size:13px; color:#dc2626; }}
+  .msg {{ min-height:20px; margin:6px 0 10px; font-size:13px; color:#dc2626; }}
   .pin-card h3 {{ margin:0 0 8px; font-size:15px; color:#071346; }}
   .pin-card p {{ margin:0 0 12px; font-size:12.5px; color:#64748b; line-height:1.5; }}
   table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
   th, td {{ padding:6px 6px; border-bottom:1px solid #eef2f7; text-align:left; }}
   th {{ color:#64748b; font-weight:500; background:#f8fafc; }}
   code {{ background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:12px; color:#0f172a; }}
-  .foot-links {{ margin-top:14px; display:flex; gap:14px; font-size:12.5px; }}
+  .foot-links {{ margin-top:14px; display:flex; justify-content:space-between; gap:14px; font-size:12.5px; }}
   .foot-links a {{ color:#1d6fff; text-decoration:none; }}
 </style></head>
 <body>
-  <div class="login-wrap">
-    <div class="login-box">
-      <h2>广东电力市场交易系统</h2>
-      <div class="sub">本地统一演练门户 · Element UI / AntD 真实组件结构</div>
-      <div class="cert-tab">U-Key 证书登录（按证书密码区分场站）</div>
-      <div class="el-form-item">
-        <label class="el-form-item__label">证书密码 / PIN</label>
-        <input id="mock-pin" class="el-input__inner" type="password" placeholder="输入场站证书密码（如 111111）" />
-      </div>
-      <div class="el-form-item captcha">
-        <label class="el-form-item__label">图形验证码</label>
-        <div class="captcha-row">
-          <input id="mock-code" name="verifyCode" class="el-input__inner" style="flex:1;" placeholder="输入 4 位验证码" />
-          <img id="captcha-img" alt="captcha" title="点击刷新验证码" />
-          <button id="refresh-captcha" class="el-button" type="button">换一张</button>
+  <div class="login-topbar">
+    <a href="/mock/portal/home">&larr; 返回广东电力市场交易系统首页</a>
+    <a href="/mock/console">演练控制台 & 虚拟 6 槽工作站</a>
+  </div>
+  <div class="login-stage">
+    <div class="login-wrap">
+      <div class="login-box">
+        <h2>广东电力市场交易系统</h2>
+        <div class="sub">统一身份认证中心 · 演练环境</div>
+
+        <div class="ant-tabs-nav" role="tablist">
+          <button type="button" role="tab" id="tab-password" class="ant-tabs-tab" data-tab="password">密码登录</button>
+          <button type="button" role="tab" id="tab-cert" class="ant-tabs-tab" data-tab="cert">证书登录</button>
+        </div>
+
+        <div id="login-pane-host"></div>
+
+        <div class="foot-links">
+          <a href="/mock/portal/home">返回门户首页</a>
+          <a href="/mock/console">演练控制台 & 虚拟工作站</a>
         </div>
       </div>
-      <div id="login-msg" class="msg"></div>
-      <button id="mock-login" class="ant-btn" type="button">立即登录</button>
-      <div class="foot-links">
-        <a href="/mock/console">打开演练控制台 & 虚拟工作台</a>
-      </div>
-    </div>
 
-    <div class="pin-card">
-      <h3>多场站证书密码对照表（无需实体 UKey）</h3>
-      <p>用不同证书密码登录即可自动切入对应场站会话：所有场站都能导出公有数据，私有数据按登录场站严格隔离。</p>
-      <table>
-        <thead><tr><th>场站</th><th>证书密码</th><th>随身 WiFi</th><th></th></tr></thead>
-        <tbody>{pin_table_rows}</tbody>
-      </table>
+      <div class="pin-card">
+        <h3>多场站证书密码对照表（无需实体 UKey）</h3>
+        <p>选择对应场站 PIN 即可切入该场站会话：所有场站均可导出公有数据，私有数据按场站严格隔离。</p>
+        <table>
+          <thead><tr><th>场站</th><th>证书密码</th><th>随身 WiFi</th><th></th></tr></thead>
+          <tbody>{pin_table_rows}</tbody>
+        </table>
+      </div>
     </div>
   </div>
   <script>
     let challengeId = '';
+    let latestImage = '';
+    let activeTab = '{default_mode}';
     const params = new URLSearchParams(location.search);
     const fixture = params.get('fixture') || '';
+    const certCodeId = '{cert_code_id}';
+    const defaultAgree = {agree_checked};
+    const host = document.getElementById('login-pane-host');
+    const tabPwd = document.getElementById('tab-password');
+    const tabCert = document.getElementById('tab-cert');
+
     async function loadCaptcha(prev) {{
       const q = new URLSearchParams();
       if (fixture) q.set('fixture', fixture);
       if (prev) q.set('previous', prev);
       const r = await fetch('/mock/api/captcha?' + q.toString());
       const d = await r.json();
-      if (!r.ok) {{ document.getElementById('login-msg').textContent = d.detail || '验证码加载失败'; return; }}
-      challengeId = d.id;
-      document.getElementById('captcha-img').src = d.image;
-    }}
-    document.getElementById('captcha-img').onclick = () => loadCaptcha(challengeId);
-    document.getElementById('refresh-captcha').onclick = () => loadCaptcha(challengeId);
-    document.getElementById('mock-login').onclick = async () => {{
-      const pin = document.getElementById('mock-pin').value;
-      const code = document.getElementById('mock-code').value;
-      const r = await fetch('/mock/api/login', {{
-        method: 'POST',
-        headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{pin, code, challengeId}})
-      }});
-      const d = await r.json();
       if (!r.ok) {{
-        document.getElementById('login-msg').textContent = d.detail || '登录失败';
-        if (r.status === 401) loadCaptcha(challengeId);
+        const msgEl = document.getElementById('login-msg');
+        if (msgEl) msgEl.textContent = d.detail || '验证码加载失败';
         return;
       }}
-      localStorage.setItem('pfxh-token', d.token || 'mock-token');
-      localStorage.setItem('pfxh-userInfo', JSON.stringify({{
-        screenName: d.org_name || d.station_name || d.station,
-        station: d.station,
-        stationName: d.station_name || ''
-      }}));
-      location.href = '/mock/portal/public';
-    }};
+      challengeId = d.id;
+      latestImage = d.image;
+      const imgEl = document.getElementById('captcha-img');
+      if (imgEl) imgEl.src = latestImage;
+    }}
+
+    function renderTab(mode, prefillPin) {{
+      activeTab = mode === 'cert' ? 'cert' : 'password';
+      tabCert.classList.toggle('is-active', activeTab === 'cert');
+      tabPwd.classList.toggle('is-active', activeTab !== 'cert');
+      if (activeTab === 'password') {{
+        host.innerHTML = `
+          <div class="el-form-item">
+            <label class="el-form-item__label">账号</label>
+            <input id="pwd-account" class="el-input__inner" type="text" placeholder="请输入企业账号" autocomplete="off" />
+          </div>
+          <div class="el-form-item">
+            <label class="el-form-item__label">密码</label>
+            <input id="pwd-secret" class="el-input__inner" type="password" placeholder="请输入登录密码" autocomplete="off" />
+          </div>
+          <div class="el-form-item captcha">
+            <label class="el-form-item__label">图形验证码</label>
+            <div class="captcha-row">
+              <input id="pwd-code" class="el-input__inner" style="flex:1;" placeholder="输入 4 位验证码" autocomplete="off" />
+              <img id="captcha-img" alt="captcha" title="点击刷新验证码" />
+            </div>
+          </div>
+          <div id="login-msg" class="msg"></div>
+          <button id="pwd-login-btn" class="ant-btn" type="button">立即登录</button>
+        `;
+        const imgEl = document.getElementById('captcha-img');
+        if (latestImage) imgEl.src = latestImage;
+        imgEl.onclick = () => loadCaptcha(challengeId);
+        document.getElementById('pwd-login-btn').onclick = () => {{
+          document.getElementById('login-msg').textContent = '演练环境请切换至「证书登录」，使用右侧场站证书密码登录。';
+        }};
+      }} else {{
+        host.innerHTML = `
+          <div class="el-form-item">
+            <label class="el-form-item__label">证书密码 / PIN</label>
+            <input id="mock-pin" class="el-input__inner" type="password" placeholder="请输入证书密码 / PIN（如 111111）" autocomplete="off" />
+          </div>
+          <div class="el-form-item captcha">
+            <label class="el-form-item__label">图形验证码</label>
+            <div class="captcha-row">
+              <input id="${{certCodeId}}" name="verifyCode" class="el-input__inner" style="flex:1;" placeholder="输入 4 位验证码" autocomplete="off" />
+              <img id="captcha-img" alt="captcha" title="点击刷新验证码" />
+              <button id="refresh-captcha" class="el-button" type="button">换一张</button>
+            </div>
+          </div>
+          <label class="agree-row">
+            <input id="agree-terms" class="ant-checkbox-input" type="checkbox" />
+            <span>我已阅读并同意《用户服务协议》</span>
+          </label>
+          <div id="login-msg" class="msg"></div>
+          <button id="mock-login" class="ant-btn" type="button">立即登录</button>
+        `;
+        const imgEl = document.getElementById('captcha-img');
+        if (latestImage) imgEl.src = latestImage;
+        imgEl.onclick = () => loadCaptcha(challengeId);
+        document.getElementById('refresh-captcha').onclick = () => loadCaptcha(challengeId);
+        const agreeEl = document.getElementById('agree-terms');
+        agreeEl.checked = defaultAgree || Boolean(prefillPin);
+        if (prefillPin) {{
+          document.getElementById('mock-pin').value = prefillPin;
+          const codeEl = document.getElementById(certCodeId);
+          if (codeEl) codeEl.focus();
+        }}
+        document.getElementById('mock-login').onclick = async () => {{
+          if (!agreeEl.checked) {{
+            document.getElementById('login-msg').textContent = '请先勾选《用户服务协议》';
+            return;
+          }}
+          const pin = document.getElementById('mock-pin').value;
+          const codeEl = document.getElementById(certCodeId);
+          const code = codeEl ? codeEl.value : '';
+          const r = await fetch('/mock/api/login', {{
+            method: 'POST',
+            headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{pin, code, challengeId}})
+          }});
+          const d = await r.json();
+          if (!r.ok) {{
+            document.getElementById('login-msg').textContent = d.detail || '登录失败';
+            if (r.status === 401) loadCaptcha(challengeId);
+            return;
+          }}
+          localStorage.setItem('pfxh-token', d.token || 'mock-token');
+          localStorage.setItem('pfxh-userInfo', JSON.stringify({{
+            screenName: d.org_name || d.station_name || d.station,
+            station: d.station,
+            stationName: d.station_name || ''
+          }}));
+          location.href = fixture === 'workflow' ? '/mock/portal/public' : '/mock/portal/workbench';
+        }};
+      }}
+    }}
+
+    tabPwd.onclick = () => renderTab('password');
+    tabCert.onclick = () => renderTab('cert');
+    window.fillStationPin = (pin) => renderTab('cert', pin);
+
+    renderTab(activeTab);
     loadCaptcha('');
   </script>
 </body></html>"""
@@ -558,7 +950,73 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
         </div>
         """
 
-    if page_kind == "notice":
+    if page_kind == "workbench":
+        st_name = station_info["name"] if station_info else "未登录"
+        st_org = station_info["org_name"] if station_info else "请先使用证书登录"
+        st_wifi = station_info["wifi_ssid"] if station_info else "-"
+        st_code = station_info["code"] if station_info else "-"
+        main_content = f"""
+        <section class="wb-banner">
+          <div>
+            <div class="wb-org">{st_org}</div>
+            <div class="wb-meta">
+              <span class="wb-pill">场站：{st_name} ({st_code})</span>
+              <span class="wb-pill">专网热点：{st_wifi}</span>
+              <span class="wb-pill wb-pill-ok">U-Key 会话有效</span>
+            </div>
+          </div>
+          <div class="wb-quick-actions">
+            <a class="el-button" style="text-decoration:none;display:inline-flex;align-items:center;" href="/mock/portal/public">公有数据直达</a>
+            <a class="el-button exportBtnColor" style="text-decoration:none;display:inline-flex;align-items:center;" href="/mock/portal/private">私有数据直达</a>
+          </div>
+        </section>
+
+        <section class="wb-section">
+          <div class="wb-sec-title">业务系统导航台</div>
+          <div class="wb-grid">
+            <div class="wb-card">
+              <div class="wb-card-top">
+                <span class="wb-badge wb-badge-blue">现货</span>
+                <a class="wb-newtab" href="/mock/portal/public" target="_blank" title="新标签页打开">新标签 &nearr;</a>
+              </div>
+              <a class="wb-card-title" href="/mock/portal/public">现货交易</a>
+              <p class="wb-card-desc">负荷信息、现货分时分类型出清电量、节点电价与公有市场披露数据查询导出。</p>
+              <div class="wb-card-foot"><span>公有口径 · 全站一致</span><a href="/mock/portal/public">进入系统 &rarr;</a></div>
+            </div>
+
+            <div class="wb-card">
+              <div class="wb-card-top">
+                <span class="wb-badge wb-badge-green">结算</span>
+                <a class="wb-newtab" href="/mock/portal/private" target="_blank" title="新标签页打开">新标签 &nearr;</a>
+              </div>
+              <a class="wb-card-title" href="/mock/portal/private">结算管理</a>
+              <p class="wb-card-desc">账单中心、日清算概览、月度结算单与本场站专属私有电量电费导出。</p>
+              <div class="wb-card-foot"><span>私有口径 · 按场站隔离</span><a href="/mock/portal/private">进入系统 &rarr;</a></div>
+            </div>
+
+            <div class="wb-card">
+              <div class="wb-card-top">
+                <span class="wb-badge wb-badge-indigo">中长期</span>
+                <a class="wb-newtab" href="/mock/portal/public?module=midlong" target="_blank" title="新标签页打开">新标签 &nearr;</a>
+              </div>
+              <a class="wb-card-title" href="/mock/portal/public?module=midlong">中长期交易</a>
+              <p class="wb-card-desc">交易日历、年度/月度双边协商、集中竞价结果与中长期市场公有行情。</p>
+              <div class="wb-card-foot"><span>公有口径 · 市场行情</span><a href="/mock/portal/public?module=midlong">进入系统 &rarr;</a></div>
+            </div>
+
+            <div class="wb-card">
+              <div class="wb-card-top">
+                <span class="wb-badge wb-badge-amber">披露</span>
+                <a class="wb-newtab" href="/mock/portal/notice" target="_blank" title="新标签页打开">新标签 &nearr;</a>
+              </div>
+              <a class="wb-card-title" href="/mock/portal/notice">信息披露</a>
+              <p class="wb-card-desc">广东电力市场运行日报 PDF 附件下载、预测与实际信息披露公告。</p>
+              <div class="wb-card-foot"><span>公有附件 · PDF 校验</span><a href="/mock/portal/notice">进入系统 &rarr;</a></div>
+            </div>
+          </div>
+        </section>
+        """
+    elif page_kind == "notice":
         main_content = """
         <section class="style-box">
           <div class="style-box-head">
@@ -653,6 +1111,45 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
         """
 
     active_cls = lambda k: " is-active" if page_kind == k else ""
+    if page_kind == "workbench":
+        sidebar_menu_html = f"""
+      <li class="el-menu-item top-item{active_cls('workbench')}"><a href="/mock/portal/workbench">工作台</a></li>
+      <li class="el-submenu">
+        <div class="el-submenu__title">数据快捷入口</div>
+        <ul class="el-menu" style="width:auto;border:0;padding:0;">
+          <li class="el-menu-item"><a href="/mock/portal/public">公有市场数据</a></li>
+          <li class="el-menu-item"><a href="/mock/portal/private">场站私有数据</a></li>
+          <li class="el-menu-item"><a href="/mock/portal/notice">运行日报（PDF）</a></li>
+        </ul>
+      </li>
+      <li class="el-submenu">
+        <div class="el-submenu__title">演练工具</div>
+        <ul class="el-menu" style="width:auto;border:0;padding:0;">
+          <li class="el-menu-item"><a href="/mock/console">控制台 & 虚拟工作台</a></li>
+        </ul>
+      </li>"""
+    else:
+        sidebar_menu_html = f"""
+      <li class="el-menu-item top-item{active_cls('workbench')}"><a href="/mock/portal/workbench">工作台</a></li>
+      <li class="el-submenu">
+        <div class="el-submenu__title">现货交易</div>
+        <ul class="el-menu" style="width:auto;border:0;padding:0;">
+          <li class="el-menu-item{active_cls('public')}"><a href="/mock/portal/public">公有市场数据</a></li>
+          <li class="el-menu-item{active_cls('notice')}"><a href="/mock/portal/notice">运行日报（PDF）</a></li>
+        </ul>
+      </li>
+      <li class="el-submenu">
+        <div class="el-submenu__title">结算管理</div>
+        <ul class="el-menu" style="width:auto;border:0;padding:0;">
+          <li class="el-menu-item{active_cls('private')}"><a href="/mock/portal/private">场站私有数据</a></li>
+        </ul>
+      </li>
+      <li class="el-submenu">
+        <div class="el-submenu__title">演练工具</div>
+        <ul class="el-menu" style="width:auto;border:0;padding:0;">
+          <li class="el-menu-item"><a href="/mock/console">控制台 & 虚拟工作台</a></li>
+        </ul>
+      </li>"""
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>{page_title}</title>
 <style>
@@ -661,14 +1158,40 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
   .topbar {{ height:52px; display:flex; align-items:center; justify-content:space-between; padding:0 22px; color:#fff; background:#071346; }}
   .topbar-right {{ display:flex; align-items:center; gap:14px; font-size:13px; }}
   .topbar a {{ color:#93c5fd; text-decoration:none; font-size:12.5px; }}
+  .topbar a:hover {{ color:#fff; }}
   .layout {{ display:flex; min-height:calc(100vh - 52px); }}
   .el-menu {{ width:220px; margin:0; padding:12px 0; list-style:none; background:#fff; border-right:1px solid #e6e8ef; flex-shrink:0; }}
   .el-submenu__title {{ height:40px; line-height:40px; padding:0 18px; font-size:13px; font-weight:600; color:#475569; }}
   .el-menu-item {{ height:40px; line-height:40px; padding:0 18px 0 32px; cursor:pointer; font-size:13.5px; }}
+  .el-menu-item.top-item {{ padding-left:18px; font-weight:600; }}
   .el-menu-item a {{ display:block; color:#334155; text-decoration:none; }}
   .el-menu-item:hover, .el-menu-item.is-active {{ background:#eef4ff; }}
   .el-menu-item.is-active a {{ color:#1d6fff; font-weight:600; }}
   .main {{ flex:1; min-width:0; padding:18px 22px; }}
+  .wb-banner {{ background:#fff; border:1px solid #e6eaf2; border-radius:8px; padding:18px 22px; margin-bottom:18px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; box-shadow:0 1px 6px rgba(7,19,70,.05); }}
+  .wb-org {{ font-size:17px; font-weight:600; color:#071346; margin-bottom:8px; }}
+  .wb-meta {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .wb-pill {{ font-size:12px; color:#475569; background:#f1f5f9; padding:3px 10px; border-radius:999px; }}
+  .wb-pill-ok {{ background:#ecfdf5; color:#059669; }}
+  .wb-quick-actions {{ display:flex; gap:10px; flex-wrap:wrap; }}
+  .wb-sec-title {{ font-size:14px; font-weight:600; color:#475569; margin:0 0 12px; }}
+  .wb-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; max-width:980px; }}
+  @media (max-width: 820px) {{ .wb-grid {{ grid-template-columns:1fr; }} }}
+  .wb-card {{ background:#fff; border:1px solid #e6eaf2; border-radius:8px; padding:20px 22px; box-shadow:0 2px 10px rgba(7,19,70,.05); display:flex; flex-direction:column; gap:10px; transition:transform .12s, box-shadow .12s; }}
+  .wb-card:hover {{ transform:translateY(-2px); box-shadow:0 8px 22px rgba(7,19,70,.1); }}
+  .wb-card-top {{ display:flex; align-items:center; justify-content:space-between; }}
+  .wb-badge {{ font-size:12px; font-weight:600; padding:3px 9px; border-radius:4px; }}
+  .wb-badge-blue {{ background:#eff6ff; color:#1d6fff; }}
+  .wb-badge-green {{ background:#ecfdf5; color:#059669; }}
+  .wb-badge-indigo {{ background:#eef2ff; color:#4f46e5; }}
+  .wb-badge-amber {{ background:#fffbeb; color:#d97706; }}
+  .wb-newtab {{ font-size:12px; color:#64748b; text-decoration:none; }}
+  .wb-newtab:hover {{ color:#1d6fff; }}
+  .wb-card-title {{ font-size:18px; font-weight:600; color:#071346; text-decoration:none; }}
+  .wb-card-title:hover {{ color:#1d6fff; }}
+  .wb-card-desc {{ margin:0; font-size:13px; color:#64748b; line-height:1.6; }}
+  .wb-card-foot {{ margin-top:auto; padding-top:8px; border-top:1px solid #f1f5f9; display:flex; align-items:center; justify-content:space-between; font-size:12.5px; color:#94a3b8; }}
+  .wb-card-foot a {{ color:#1d6fff; text-decoration:none; font-weight:500; }}
   .style-box {{ background:#fff; border-radius:6px; box-shadow:0 1px 6px rgba(7,19,70,.06); border:1px solid #eaecf0; }}
   .style-box-head {{ height:48px; padding:0 16px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid #edf0f6; }}
   .style-box-head .title {{ font-size:15px; font-weight:600; color:#071346; }}
@@ -697,34 +1220,17 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
 </style></head>
 <body>
   <div class="topbar">
-    <b>广东电力市场交易系统 · 统一演练门户</b>
+    <b>广东电力市场交易系统 · 发电企业工作台</b>
     <div class="topbar-right">
       <span id="portal-user-greeting">{user_greeting}</span>
+      <a href="/mock/portal/home">门户首页</a>
+      <a href="/mock/portal/workbench">工作台</a>
       <a href="/mock/console">演练控制台</a>
-      <a href="/mock/portal/login" onclick="fetch('/mock/api/logout',{{method:'POST'}})">切换场站/退出</a>
+      <a href="/mock/portal/home" onclick="fetch('/mock/api/logout',{{method:'POST'}}).then(()=>{{localStorage.removeItem('pfxh-token');localStorage.removeItem('pfxh-userInfo');}})">退出登录</a>
     </div>
   </div>
   <div class="layout">
-    <ul class="el-menu">
-      <li class="el-submenu">
-        <div class="el-submenu__title">现货交易</div>
-        <ul class="el-menu" style="width:auto;border:0;padding:0;">
-          <li class="el-menu-item{active_cls('public')}"><a href="/mock/portal/public">公有市场数据</a></li>
-          <li class="el-menu-item{active_cls('notice')}"><a href="/mock/portal/notice">运行日报（PDF）</a></li>
-        </ul>
-      </li>
-      <li class="el-submenu">
-        <div class="el-submenu__title">结算管理</div>
-        <ul class="el-menu" style="width:auto;border:0;padding:0;">
-          <li class="el-menu-item{active_cls('private')}"><a href="/mock/portal/private">场站私有数据</a></li>
-        </ul>
-      </li>
-      <li class="el-submenu">
-        <div class="el-submenu__title">演练工具</div>
-        <ul class="el-menu" style="width:auto;border:0;padding:0;">
-          <li class="el-menu-item"><a href="/mock/console">控制台 & 虚拟工作台</a></li>
-        </ul>
-      </li>
+    <ul class="el-menu">{sidebar_menu_html}
     </ul>
     <main class="main">{main_content}</main>
   </div>
@@ -762,14 +1268,16 @@ def _console_html() -> str:
       <button class="ghost" id="reset-btn" type="button">全部重置</button>
     </div>
     <nav>
-      <a href="/mock/portal/login" target="_blank">演练登录页</a>
+      <a href="/mock/portal/home" target="_blank">门户首页</a>
+      <a href="/mock/portal/login" target="_blank">登录页</a>
+      <a href="/mock/portal/workbench" target="_blank">工作台导航</a>
       <a href="/mock/portal/public" target="_blank">公有市场数据</a>
       <a href="/mock/portal/private" target="_blank">场站私有数据</a>
       <a href="/mock/portal/notice" target="_blank">运行日报 PDF</a>
       <a href="/mock/uploads" target="_blank">已收上传回执</a>
     </nav>
     <div style="margin-top:10px;font-size:12.5px;color:#59606b;">
-      软件配置参考：站点地址 <code>http://127.0.0.1:8000/mock/portal/login</code> · 虚拟工作台地址 <code>http://127.0.0.1:8000/mock/workbench</code> · 上传地址 <code>http://127.0.0.1:8000</code>
+      软件配置参考：站点地址 <code>http://127.0.0.1:8000/mock/portal/home</code>（或直达 <code>/mock/portal/login</code>）· 虚拟工作台地址 <code>http://127.0.0.1:8000/mock/workbench</code> · 上传地址 <code>http://127.0.0.1:8000</code>
     </div>
   </div>
 
@@ -906,18 +1414,22 @@ def mount_unified_portal(app: FastAPI, *, upload_dir: Path | None = None) -> dic
         return HTMLResponse(_console_html())
 
     @app.get("/mock/portal/{page_kind}", response_class=HTMLResponse)
-    async def mock_portal_page(page_kind: str, request: Request) -> HTMLResponse:
-        if page_kind not in {"login", "public", "private", "notice"}:
+    async def mock_portal_page(page_kind: str, request: Request) -> Response:
+        if page_kind not in {"home", "login", "workbench", "public", "private", "notice"}:
             raise HTTPException(status_code=404, detail="未知演练页面")
         sid = request.cookies.get("mock_portal_session", "")
         sess = state["sessions"].get(sid)
         st_code = sess.get("station") if sess else None
         st_info = STATION_CATALOG.get(st_code) if st_code else None
+        if page_kind == "workbench" and not st_info:
+            return RedirectResponse(url="/mock/portal/login", status_code=302)
         return HTMLResponse(
             _portal_html(
                 page_kind,
                 st_info,
-                show_popup=bool(state["config"].get("workbench_popup")) and page_kind != "login",
+                show_popup=bool(state["config"].get("workbench_popup")) and page_kind not in {"home", "login"},
+                workflow_fixture=(request.query_params.get("fixture") == "workflow"),
+                initial_tab=request.query_params.get("tab", "").strip().lower(),
             )
         )
 
@@ -1039,6 +1551,7 @@ def mount_unified_portal(app: FastAPI, *, upload_dir: Path | None = None) -> dic
         }
         response.set_cookie("mock_portal_session", sid, httponly=True, path="/")
         return {
+            "code": 0,
             "ok": True,
             "station": station,
             "station_name": meta["name"],
