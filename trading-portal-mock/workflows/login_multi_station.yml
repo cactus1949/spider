@@ -1,0 +1,19 @@
+name: 模拟站-多场站证书登录
+type: login
+needs_login: false
+steps:
+  - action: navigate
+    url: http://127.0.0.1:18765/#/login?fixture=workflow
+  - action: wait
+    selector: '.captcha img'
+  - action: fill
+    selector: '#mock-pin'
+    value: '${CERT_PASSWORD}'
+  - action: fill
+    selector: '#mock-code'
+    value: '4826'
+  - action: click
+    selector: '#mock-login'
+  - action: wait
+    selector: '#market-date'
+    timeout: 8000

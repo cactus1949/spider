@@ -31,6 +31,7 @@ htmlcov/
 /archives/
 /output/
 /result/
+.local/
 *.db
 *.db-wal
 *.db-shm
