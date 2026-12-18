@@ -1,17 +1,6 @@
 import ExcelJS from 'exceljs'
 
 export const demoStations = ['A', 'B', 'C', 'D', 'E', 'F']
-export const stationProfiles = [
-  { code: 'A', slot: 1, name: '阳江明阳风电', pin: '111111', ssid: 'MiFi-阳江明阳' },
-  { code: 'B', slot: 2, name: '阳西光伏', pin: '222222', ssid: 'MiFi-阳西光伏' },
-  { code: 'C', slot: 3, name: '韶关浈江', pin: '333333', ssid: 'MiFi-韶关浈江' },
-  { code: 'D', slot: 4, name: '蕴阳海风场', pin: '444444', ssid: 'MiFi-蕴阳海风' },
-  { code: 'E', slot: 5, name: '惠州平海', pin: '555555', ssid: 'MiFi-惠州平海' },
-  { code: 'F', slot: 6, name: '湛江徐闻', pin: '666666', ssid: 'MiFi-湛江徐闻' },
-]
-export const pinToStation = Object.fromEntries(
-  stationProfiles.map((s) => [s.pin, s.code]),
-)
 export const defaultConfig = {
   mode: 'virtual',
   requiredSSID: '演练专网',

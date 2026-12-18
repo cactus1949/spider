@@ -3,14 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { macSSID } from './network.mjs'
 import { captchaImage, nextCode } from './captcha.mjs'
-import {
-  defaultConfig,
-  validConfig,
-  queryData,
-  workbook,
-  stationProfiles,
-  pinToStation,
-} from './market.mjs'
+import { defaultConfig, validConfig, queryData, workbook } from './market.mjs'
 
 const id = () => randomBytes(18).toString('hex')
 const cookie = (req, key) =>
@@ -38,27 +31,6 @@ export function createPortal({
   let generation = 0
   const sessions = new Map(),
     challenges = new Map()
-  const workbenchSlots = stationProfiles.map((s) => ({
-    slot: s.slot,
-    id: s.slot,
-    code: s.code,
-    name: s.name,
-    ssid: s.ssid,
-    present: true,
-    ukeyPresent: true,
-    wifiOnline: true,
-    rssi: -42,
-    charging: false,
-    pressing: false,
-    fault: false,
-    lastWakeAt: '',
-  }))
-  const workbenchEvents = []
-  function logWorkbenchEvent(msg) {
-    const ts = new Date().toTimeString().slice(0, 8)
-    workbenchEvents.push(`[${ts}] ${msg}`)
-    if (workbenchEvents.length > 50) workbenchEvents.shift()
-  }
   function invalidate() {
     generation++
     sessions.clear()
@@ -149,20 +121,11 @@ export function createPortal({
       res.json({ id: key, image })
     }),
   )
-  app.get('/api/stations', (req, res) => {
-    res.json({ stations: stationProfiles })
-  })
   app.post(
     '/api/login',
     endpoint(async (req, res) => {
       await requireAccess()
-      const rawPin = String(req.body.pin ?? '').trim()
-      const mappedStation = pinToStation[rawPin] || null
-      if (rawPin !== 'DEMO' && !mappedStation)
-        throwHttp(
-          401,
-          '证书密码（PIN）错误，请填写场站 PIN（111111~666666）或 DEMO',
-        )
+      if (req.body.pin !== 'DEMO') throwHttp(401, '测试 PIN 有误，请输入 DEMO')
       const key = req.body.challengeId ?? cookie(req, 'demo_challenge')
       const challenge = challenges.get(key)
       if (!challenge || challenge.used || challenge.expires <= Date.now())
@@ -174,14 +137,10 @@ export function createPortal({
           .toUpperCase() !== challenge.code
       )
         throwHttp(401, '验证码有误，请输入新图中的字符', 'captcha')
-      const targetStation = mappedStation || cfg.key
-      if (mappedStation && cfg.key !== mappedStation) {
-        cfg = { ...cfg, key: mappedStation }
-      }
       sessions.delete(cookie(req, 'demo_session'))
       const token = id()
-      sessions.set(token, { station: targetStation, query: null })
-      res.cookie('demo_session', token, options).json({ station: targetStation })
+      sessions.set(token, { station: cfg.key, query: null })
+      res.cookie('demo_session', token, options).json({ station: cfg.key })
     }),
   )
   app.post('/api/logout', (req, res) => {
@@ -239,129 +198,6 @@ export function createPortal({
   app.use('/api', (req, res) =>
     res.status(404).json({ message: '未知测试接口' }),
   )
-
-  // ---- 内置虚拟 6 槽工作站 API（对齐 ESP32 WifiRack / WorkbenchClient 协议） ----
-  const wbRouter = express.Router()
-  wbRouter.use((req, res, next) => {
-    res.set('Cache-Control', 'no-store')
-    next()
-  })
-  wbRouter.use(express.json({ limit: '32kb' }))
-  wbRouter.get('/status', (req, res) => {
-    res.json({
-      ok: true,
-      mode: 'mock_workbench',
-      transport: 'http',
-      busVolts: 5.08,
-      slots: workbenchSlots.map((s) => ({ ...s })),
-      events: [...workbenchEvents],
-    })
-  })
-  wbRouter.post('/slot/:id/charge', (req, res) => {
-    const slotId = Number(req.params.id)
-    const target = workbenchSlots.find((s) => s.slot === slotId)
-    if (!target) return res.status(404).json({ ok: false, message: '槽位不存在' })
-    target.charging = Boolean(req.body?.on ?? true)
-    logWorkbenchEvent(`槽${slotId}(${target.ssid}) 磁吸供电 -> ${target.charging ? '开启' : '关闭'}`)
-    res.json({ ok: true, slotId, charging: target.charging, slot: { ...target } })
-  })
-  wbRouter.post('/slot/:id/:action', (req, res) => {
-    const slotId = Number(req.params.id)
-    const action = String(req.params.action || '')
-    if (!['online', 'sleep'].includes(action))
-      return res.status(400).json({ ok: false, message: 'action 必须为 online 或 sleep' })
-    const target = workbenchSlots.find((s) => s.slot === slotId)
-    if (!target) return res.status(404).json({ ok: false, message: '槽位不存在' })
-    target.wifiOnline = action === 'online'
-    logWorkbenchEvent(`演练控制台设置 槽${slotId}(${target.ssid}) -> ${target.wifiOnline ? '在线' : '休眠'}`)
-    res.json({ ok: true, slot: { ...target } })
-  })
-  const handleWake = (prewake) =>
-    endpoint(async (req, res) => {
-      const ssid = String(req.body?.ssid || '').trim()
-      const name = String(req.body?.name || '').trim()
-      const slotNum = Number(req.body?.slot || 0)
-      const target = workbenchSlots.find(
-        (s) =>
-          (slotNum && s.slot === slotNum) ||
-          (ssid && s.ssid === ssid) ||
-          (name && s.name === name),
-      )
-      if (!target) {
-        logWorkbenchEvent(`收到${prewake ? '预' : ''}唤醒请求 ${ssid || name}：未找到匹配槽位`)
-        return res.json({
-          ok: false,
-          done: true,
-          online: false,
-          status: 'not_found',
-          targetSsid: ssid,
-          ssid,
-          slotId: 0,
-          message: `工作站未找到热点 ${ssid || name}`,
-        })
-      }
-      const wasOnline = target.wifiOnline
-      if (!wasOnline) {
-        target.pressing = true
-        await sleep(80)
-        target.pressing = false
-        target.wifiOnline = true
-        target.lastWakeAt = new Date().toTimeString().slice(0, 8)
-        logWorkbenchEvent(`EXE 触发${prewake ? '预' : ''}唤醒 槽${target.slot}(${target.ssid}) -> 唤醒成功上线`)
-      } else {
-        logWorkbenchEvent(`EXE 查询 槽${target.slot}(${target.ssid}) -> 已在线`)
-      }
-      res.json({
-        ok: true,
-        done: true,
-        online: true,
-        status: wasOnline ? 'already_online' : 'woke',
-        targetSsid: target.ssid,
-        ssid: target.ssid,
-        slotId: target.slot,
-        slot_id: target.slot,
-        rssi: target.rssi,
-        message: wasOnline
-          ? `槽${target.slot}(${target.ssid}) 已在线`
-          : `槽${target.slot}(${target.ssid}) 已唤醒上线`,
-      })
-    })
-  wbRouter.post('/wake', handleWake(false))
-  wbRouter.post('/prewake', handleWake(true))
-  wbRouter.post('/wake-all', (req, res) => {
-    const ts = new Date().toTimeString().slice(0, 8)
-    for (const s of workbenchSlots) {
-      s.wifiOnline = true
-      s.lastWakeAt = ts
-    }
-    logWorkbenchEvent('全部 6 槽已唤醒上线')
-    res.json({ ok: true, done: true, status: 'woke', slots: workbenchSlots.map((s) => ({ ...s })) })
-  })
-  wbRouter.post('/sleep-all', (req, res) => {
-    for (const s of workbenchSlots) s.wifiOnline = false
-    logWorkbenchEvent('全部 6 槽已设为休眠')
-    res.json({ ok: true, done: true, slots: workbenchSlots.map((s) => ({ ...s })) })
-  })
-  wbRouter.post('/discover', (req, res) => {
-    logWorkbenchEvent('执行全槽动态认槽：6/6 槽位已识别')
-    res.json({ ok: true, done: true, status: 'done', slots: workbenchSlots.map((s) => ({ ...s })) })
-  })
-  const handleSync = (req, res) => {
-    const profiles = Array.isArray(req.body?.profiles) ? req.body.profiles : []
-    profiles.slice(0, workbenchSlots.length).forEach((item, idx) => {
-      if (!item || typeof item !== 'object') return
-      const ssid = String(item.wifiSsid || item.ssid || '').trim()
-      const name = String(item.name || '').trim()
-      if (ssid) workbenchSlots[idx].ssid = ssid
-      if (name) workbenchSlots[idx].name = name
-    })
-    logWorkbenchEvent(`已同步 ${profiles.length} 条场站档案到虚拟工作站`)
-    res.json({ ok: true, synced: profiles.length, count: profiles.length })
-  }
-  wbRouter.post('/sync-profiles', handleSync)
-  wbRouter.post('/profiles/sync', handleSync)
-  app.use('/workbench/api', wbRouter)
-
   app.use((err, req, res, next) =>
     res
       .status(err.status || 500)
