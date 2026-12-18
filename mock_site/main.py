@@ -244,15 +244,17 @@ def _require_login(request: Request) -> Optional[RedirectResponse]:
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request) -> Response:
-    if request.session.get("user"):
-        hd = _random_hd_kg()
-        return RedirectResponse(url=f"/daily_overview?HdKGccbL={hd}", status_code=302)
-    return RedirectResponse(url="/login", status_code=302)
+    return RedirectResponse(url="/mock/portal/login", status_code=302)
 
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request) -> Response:
-    return templates.TemplateResponse(request, "login.html", {"error": None})
+    return RedirectResponse(url="/mock/portal/login", status_code=302)
+
+
+@app.get("/console", response_class=HTMLResponse)
+async def console_redirect(request: Request) -> Response:
+    return RedirectResponse(url="/mock/console", status_code=302)
 
 
 @app.get("/captcha")

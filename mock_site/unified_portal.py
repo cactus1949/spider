@@ -485,7 +485,6 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
       <button id="mock-login" class="ant-btn" type="button">立即登录</button>
       <div class="foot-links">
         <a href="/mock/console">打开演练控制台 & 虚拟工作台</a>
-        <a href="/portal/">旧版 /portal/ 演练页</a>
       </div>
     </div>
 
@@ -724,7 +723,6 @@ def _portal_html(page_kind: str, station_info: dict[str, Any] | None = None, *, 
         <div class="el-submenu__title">演练工具</div>
         <ul class="el-menu" style="width:auto;border:0;padding:0;">
           <li class="el-menu-item"><a href="/mock/console">控制台 & 虚拟工作台</a></li>
-          <li class="el-menu-item"><a href="/portal/">旧版 /portal/ 门户</a></li>
         </ul>
       </li>
     </ul>
@@ -768,7 +766,6 @@ def _console_html() -> str:
       <a href="/mock/portal/public" target="_blank">公有市场数据</a>
       <a href="/mock/portal/private" target="_blank">场站私有数据</a>
       <a href="/mock/portal/notice" target="_blank">运行日报 PDF</a>
-      <a href="/portal/" target="_blank">旧版 /portal/</a>
       <a href="/mock/uploads" target="_blank">已收上传回执</a>
     </nav>
     <div style="margin-top:10px;font-size:12.5px;color:#59606b;">
