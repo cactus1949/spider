@@ -93,9 +93,10 @@
     .captcha { height: 42px; width: 118px; vertical-align: middle; border: 1px solid #d8deea; border-radius: 4px; cursor: pointer; background: #fff; }
     .dateBox { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; padding: 12px 16px; background: #fff; border-radius: 6px; box-shadow: 0 1px 4px rgba(7,19,70,.06); }
     .style-box { margin-bottom: 16px; background: #fff; border-radius: 6px; box-shadow: 0 1px 5px rgba(7,19,70,.08); }
-    .style-box-head { height: 48px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #edf0f6; }
-    .style-box-head .title { font-size: 15px; font-weight: 600; color: #0f172a; }
-    .rightBut { display: flex; align-items: center; gap: 10px; }
+    .style-box-head { min-height: 48px; padding: 6px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #edf0f6; }
+    .style-box-head .title { font-size: 15px; font-weight: 600; color: #0f172a; white-space: nowrap; }
+    .style-box-head .title span { display: inline-block; white-space: nowrap; }
+    .rightBut { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .exportBtnColor { background: #15c287; border-color: #15c287; }
     .copyBtnColor { background: #4080ff; border-color: #4080ff; }
     .btnList { display: inline-flex; gap: 6px; }
@@ -103,6 +104,7 @@
     .actvieBtn { color: #fff; background: #4080ff; }
     .box-body { padding: 16px; min-height: 110px; }
     .spot-home-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    @media (max-width: 1140px) { .spot-home-grid { grid-template-columns: 1fr; } }
     .spot-view, .settle-view { display: none; }
     .spot-view.is-active, .settle-view.is-active { display: block; }
     .headBox { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; background: #fff; padding: 12px 16px; border-radius: 6px; }

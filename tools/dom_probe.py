@@ -115,10 +115,22 @@ DOM_PROBE_JS = r"""(arg) => {
     rect = rectOf(node);
   }
   if (!rect) return null;
-  const x = Math.max(0, rect.left), y = Math.max(0, rect.top);
-  const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
-  if (right <= x || bottom <= y) return null;
-  const hit = document.elementFromPoint((x + right) / 2, (y + bottom) / 2);
-  if (!hit || (hit !== node && !node.contains(hit))) return null;
-  return {x, y, width:right-x, height:bottom-y, pageX:x+scrollX, pageY:y+scrollY, count:all.length};
+  const pickBox = (r) => {
+    const x = Math.max(0, r.left), y = Math.max(0, r.top);
+    const right = Math.min(innerWidth, r.right), bottom = Math.min(innerHeight, r.bottom);
+    if (right <= x || bottom <= y) return null;
+    const hit = document.elementFromPoint((x + right) / 2, (y + bottom) / 2);
+    if (!hit || (hit !== node && !node.contains(hit))) return null;
+    return {x, y, width:right-x, height:bottom-y, pageX:x+scrollX, pageY:y+scrollY, count:all.length};
+  };
+  const direct = pickBox(rect);
+  if (direct) return direct;
+  // 折行内联元素（如窄屏下两行的 <span>）外接矩形中心可能落在行尾空白处，改试首个可见行盒。
+  for (const seg of Array.from(node.getClientRects ? node.getClientRects() : [])) {
+    if (seg.width > 0 && seg.height > 0) {
+      const box = pickBox(seg);
+      if (box) return box;
+    }
+  }
+  return null;
 }"""
