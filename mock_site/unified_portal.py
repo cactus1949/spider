@@ -3,12 +3,12 @@
 完整模拟广东电力市场交易系统 (pm.gd.csg.cn) 与 WifiRack 六槽工作台，
 无实体 UKey / 随身 WiFi 时只需通过不同「证书密码 (PIN)」即可区分 6 座场站：
 
-- A · 阳江明阳风电：PIN = ``111111``（或 ``PIN_A``），随身 WiFi = ``MiFi-阳江明阳``
-- B · 阳西光伏：    PIN = ``222222``（或 ``PIN_B``），随身 WiFi = ``MiFi-阳西光伏``
-- C · 韶关浈江：    PIN = ``333333``（或 ``PIN_C``），随身 WiFi = ``MiFi-韶关浈江``
-- D · 蕴阳海风场：  PIN = ``444444``（或 ``PIN_D``），随身 WiFi = ``MiFi-蕴阳海风``
-- E · 惠州平海：    PIN = ``555555``（或 ``PIN_E``），随身 WiFi = ``MiFi-惠州平海``
-- F · 湛江徐闻：    PIN = ``666666``（或 ``PIN_F``），随身 WiFi = ``MiFi-湛江徐闻``
+- A · 场站一：PIN = ``111111``（或 ``PIN_A``），随身 WiFi = ``MiFi-场站一``
+- B · 场站二：PIN = ``222222``（或 ``PIN_B``），随身 WiFi = ``MiFi-场站二``
+- C · 场站三：PIN = ``333333``（或 ``PIN_C``），随身 WiFi = ``MiFi-场站三``
+- D · 场站四：PIN = ``444444``（或 ``PIN_D``），随身 WiFi = ``MiFi-场站四``
+- E · 场站五：PIN = ``555555``（或 ``PIN_E``），随身 WiFi = ``MiFi-场站五``
+- F · 场站六：PIN = ``666666``（或 ``PIN_F``），随身 WiFi = ``MiFi-场站六``
 （另保留 ``DEMO`` 兼容旧回归测试，映射到控制台当前选中的场站）
 
 页面采用与真实广东交易平台一致的 Element UI + AntD DOM 结构：
@@ -48,67 +48,67 @@ STATION_CATALOG: dict[str, dict[str, Any]] = {
         "code": "A",
         "slot": 1,
         "id": "st_a",
-        "name": "阳江明阳风电",
-        "org_name": "中广核阳江明阳风电有限公司",
+        "name": "场站一",
+        "org_name": "示例发电一有限公司",
         "pin": "111111",
         "aliases": ("111111", "PIN_A"),
-        "wifi_ssid": "MiFi-阳江明阳",
-        "unit_prefix": "阳江明阳#1风机",
+        "wifi_ssid": "MiFi-场站一",
+        "unit_prefix": "场站一#1机组",
     },
     "B": {
         "code": "B",
         "slot": 2,
         "id": "st_b",
-        "name": "阳西光伏",
-        "org_name": "中广核阳西光伏发电有限公司",
+        "name": "场站二",
+        "org_name": "示例发电二有限公司",
         "pin": "222222",
         "aliases": ("222222", "PIN_B"),
-        "wifi_ssid": "MiFi-阳西光伏",
-        "unit_prefix": "阳西光伏#2阵列",
+        "wifi_ssid": "MiFi-场站二",
+        "unit_prefix": "场站二#2机组",
     },
     "C": {
         "code": "C",
         "slot": 3,
         "id": "st_c",
-        "name": "韶关浈江",
-        "org_name": "中广核韶关浈江新能源有限公司",
+        "name": "场站三",
+        "org_name": "示例发电三有限公司",
         "pin": "333333",
         "aliases": ("333333", "PIN_C"),
-        "wifi_ssid": "MiFi-韶关浈江",
-        "unit_prefix": "韶关浈江#3机组",
+        "wifi_ssid": "MiFi-场站三",
+        "unit_prefix": "场站三#3机组",
     },
     "D": {
         "code": "D",
         "slot": 4,
         "id": "st_d",
-        "name": "蕴阳海风场",
-        "org_name": "中广核蕴阳海上风电有限公司",
+        "name": "场站四",
+        "org_name": "示例发电四有限公司",
         "pin": "444444",
         "aliases": ("444444", "PIN_D"),
-        "wifi_ssid": "MiFi-蕴阳海风",
-        "unit_prefix": "蕴阳海风#4升压站",
+        "wifi_ssid": "MiFi-场站四",
+        "unit_prefix": "场站四#4机组",
     },
     "E": {
         "code": "E",
         "slot": 5,
         "id": "st_e",
-        "name": "惠州平海",
-        "org_name": "中广核惠州平海发电有限公司",
+        "name": "场站五",
+        "org_name": "示例发电五有限公司",
         "pin": "555555",
         "aliases": ("555555", "PIN_E"),
-        "wifi_ssid": "MiFi-惠州平海",
-        "unit_prefix": "惠州平海#5机组",
+        "wifi_ssid": "MiFi-场站五",
+        "unit_prefix": "场站五#5机组",
     },
     "F": {
         "code": "F",
         "slot": 6,
         "id": "st_f",
-        "name": "湛江徐闻",
-        "org_name": "中广核湛江徐闻风电有限公司",
+        "name": "场站六",
+        "org_name": "示例发电六有限公司",
         "pin": "666666",
         "aliases": ("666666", "PIN_F"),
-        "wifi_ssid": "MiFi-湛江徐闻",
-        "unit_prefix": "湛江徐闻#6风机",
+        "wifi_ssid": "MiFi-场站六",
+        "unit_prefix": "场站六#6机组",
     },
 }
 
@@ -442,7 +442,7 @@ def _console_html() -> str:
     </div>
     <div class="grid">
       <label>默认场站（DEMO PIN）
-        <select id="station"><option value="A">A 阳江明阳 (111111)</option><option value="B">B 阳西光伏 (222222)</option><option value="C">C 韶关浈江 (333333)</option><option value="D">D 蕴阳海风 (444444)</option><option value="E">E 惠州平海 (555555)</option><option value="F">F 湛江徐闻 (666666)</option><option value="">拔出UKey</option></select>
+        <select id="station"><option value="A">A 场站一 (111111)</option><option value="B">B 场站二 (222222)</option><option value="C">C 场站三 (333333)</option><option value="D">D 场站四 (444444)</option><option value="E">E 场站五 (555555)</option><option value="F">F 场站六 (666666)</option><option value="">拔出UKey</option></select>
       </label>
       <label><input id="network_online" type="checkbox" /> 专网连通</label>
       <label>查询延迟(ms) <input id="query_delay_ms" type="number" min="0" max="10000" style="width:72px;" /></label>

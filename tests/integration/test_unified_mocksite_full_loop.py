@@ -395,8 +395,8 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
             "workbenchTransport": "http",
             "workbenchUrl": f"{base}/mock/workbench",
             "stationProfiles": (
-                '[{"id":"st_a","name":"阳江明阳风电","orgName":"中广核阳江明阳风电有限公司","wifiSsid":"MiFi-阳江明阳","wifiPassword":"p1","certPassword":"111111"},'
-                '{"id":"st_c","name":"韶关浈江","orgName":"中广核韶关浈江新能源有限公司","wifiSsid":"MiFi-韶关浈江","wifiPassword":"p3","certPassword":"333333"}]'
+                '[{"id":"st_a","name":"场站一","orgName":"示例发电一有限公司","wifiSsid":"MiFi-场站一","wifiPassword":"p1","certPassword":"111111"},'
+                '{"id":"st_c","name":"场站三","orgName":"示例发电三有限公司","wifiSsid":"MiFi-场站三","wifiPassword":"p3","certPassword":"333333"}]'
             ),
         })
         app_client = TestClient(create_app(ControlService(ctx)))
@@ -428,7 +428,7 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
 
             # 休眠状态下扫描 WiFi 不包含 MiFi-韶关浈江
             nets_before = app_client.get("/api/network/wifi/networks").json()["networks"]
-            assert "MiFi-韶关浈江" not in {n["ssid"] for n in nets_before}
+            assert "MiFi-场站三" not in {n["ssid"] for n in nets_before}
 
             # 调逐站切网测试：A 站直接连，C 站扫不到 → 自动调用工作台唤醒槽3 → 上线连网
             sw = app_client.post("/api/network/wifi/switch-test", json={})
@@ -441,7 +441,7 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
 
             # 唤醒后扫描可见且工作台状态已变在线
             nets_after = app_client.get("/api/network/wifi/networks").json()["networks"]
-            assert "MiFi-韶关浈江" in {n["ssid"] for n in nets_after}
+            assert "MiFi-场站三" in {n["ssid"] for n in nets_after}
 
             # 3) 真机 Chrome：用不同证书密码 (111111 vs 333333) 登录 + Element UI pick_date 导出私有/公有 Excel
             yesterday = (date.today() - timedelta(days=1)).isoformat()
@@ -452,7 +452,7 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
                     pytest.skip(f"浏览器不可用: {exc}")
                 try:
                     station_outputs: dict[str, Path] = {}
-                    for pin, st_code, st_name in [("111111", "A", "阳江明阳风电"), ("333333", "C", "韶关浈江")]:
+                    for pin, st_code, st_name in [("111111", "A", "场站一"), ("333333", "C", "场站三")]:
                         context = await browser.new_context(accept_downloads=True, viewport={"width": 1280, "height": 800})
                         page = await context.new_page()
                         out_dir = dl / "私有数据" / yesterday[:7] / st_name
@@ -487,8 +487,8 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
                     try:
                         rows_a = list(wb_a.active.values)[1:]
                         rows_c = list(wb_c.active.values)[1:]
-                        assert "阳江明阳" in str(rows_a[0])
-                        assert "韶关浈江" in str(rows_c[0])
+                        assert "场站一" in str(rows_a[0])
+                        assert "场站三" in str(rows_c[0])
                         assert rows_a[0] != rows_c[0]
                     finally:
                         wb_a.close()
@@ -567,7 +567,7 @@ async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
                 assert not runner.failed, runner.failure_reason
                 assert "/portal/#/powerEnterprise" in page.url
                 body_text = await page.inner_text("body")
-                assert "阳西光伏" in body_text
+                assert "场站二" in body_text
                 assert "现货交易" in body_text
                 assert "结算管理" in body_text
                 assert "中长期交易" in body_text
@@ -579,7 +579,7 @@ async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
                 settle_page = await new_page_info.value
                 await settle_page.wait_for_load_state("domcontentloaded")
                 assert "/pfjs/stc/check" in settle_page.url
-                assert "阳西光伏" in await settle_page.inner_text("body")
+                assert "场站二" in await settle_page.inner_text("body")
                 token = await page.evaluate("() => localStorage.getItem('pfxh-token')")
                 assert token and token.startswith("mock-pfxh-token-B-")
             finally:

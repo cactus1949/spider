@@ -212,7 +212,7 @@
         <button type="button" class="ant-btn" id="doLogin">立即登录</button>
         <div class="pin-hints">
           <div><b>本地演练证书密码 (PIN)：</b></div>
-          <div><code>111111</code> 阳江明阳 · <code>222222</code> 阳西光伏 · <code>333333</code> 韶关浈江 · <code>444444</code> 蕴阳海风 · <code>555555</code> 惠州平海 · <code>666666</code> 湛江徐闻 · <code>12345678</code> 通用测试</div>
+          <div><code>111111</code> 场站一 · <code>222222</code> 场站二 · <code>333333</code> 场站三 · <code>444444</code> 场站四 · <code>555555</code> 场站五 · <code>666666</code> 场站六 · <code>12345678</code> 通用测试</div>
         </div>
       </div>
     </div>
@@ -358,9 +358,9 @@
             </p>
             <div class="pin-hints" style="margin-top:0;margin-bottom:14px;">
               <div><b>6 场站模拟 PIN：</b></div>
-              <div><code>111111</code> 阳江明阳 · <code>222222</code> 阳西光伏</div>
-              <div><code>333333</code> 韶关浈江 · <code>444444</code> 蕴阳海风</div>
-              <div><code>555555</code> 惠州平海 · <code>666666</code> 湛江徐闻</div>
+              <div><code>111111</code> 场站一 · <code>222222</code> 场站二</div>
+              <div><code>333333</code> 场站三 · <code>444444</code> 场站四</div>
+              <div><code>555555</code> 场站五 · <code>666666</code> 场站六</div>
               <div><code>12345678</code> 客户配置默认证书密码</div>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;">
@@ -493,9 +493,9 @@
       <table class="data-table">
         <thead><tr><th>企业名称</th><th>企业性质</th><th>装机类型</th><th>装机容量(MW)</th><th>所在片区</th></tr></thead>
         <tbody id="discTableBody">
-          <tr><td>中广核阳江明阳风电有限公司</td><td>国有企业</td><td>风电</td><td>400.0</td><td>粤西</td></tr>
-          <tr><td>中广核阳西光伏发电有限公司</td><td>国有企业</td><td>光伏</td><td>250.0</td><td>粤西</td></tr>
-          <tr><td>中广核惠州平海发电有限公司</td><td>国有企业</td><td>煤电</td><td>2000.0</td><td>粤东</td></tr>
+          <tr><td>示例发电一有限公司</td><td>国有企业</td><td>风电</td><td>400.0</td><td>片区A</td></tr>
+          <tr><td>示例发电二有限公司</td><td>国有企业</td><td>光伏</td><td>250.0</td><td>片区A</td></tr>
+          <tr><td>示例发电五有限公司</td><td>国有企业</td><td>煤电</td><td>2000.0</td><td>片区B</td></tr>
         </tbody>
       </table>
     </div>
@@ -504,7 +504,7 @@
 {% elif app == "spot" %}
   <div class="topbar">
     <b>广东电力市场交易系统 / 现货交易</b>
-    <span>当前场站：{{ station_name|default('阳江明阳风电') }}</span>
+    <span>当前场站：{{ station_name|default('场站一') }}</span>
   </div>
   <div class="layout">
     <ul class="el-menu" id="spotMenu">
@@ -652,7 +652,7 @@
           <div class="box-body">
             <table class="data-table">
               <thead><tr><th>日期</th><th>场站</th><th>日前出清电量(MWh)</th><th>节点电价(元/MWh)</th></tr></thead>
-              <tbody><tr><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>{{ station_name|default('阳江明阳风电') }}</td><td>2,418.6</td><td>389.50</td></tr></tbody>
+              <tbody><tr><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>{{ station_name|default('场站一') }}</td><td>2,418.6</td><td>389.50</td></tr></tbody>
             </table>
           </div>
         </section>
@@ -670,7 +670,7 @@
           <div class="box-body">
             <table class="data-table">
               <thead><tr><th>日期</th><th>场站</th><th>实际发电量(MWh)</th><th>实时节点电价(元/MWh)</th></tr></thead>
-              <tbody><tr><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>{{ station_name|default('阳江明阳风电') }}</td><td>2,395.2</td><td>393.80</td></tr></tbody>
+              <tbody><tr><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>{{ station_name|default('场站一') }}</td><td>2,395.2</td><td>393.80</td></tr></tbody>
             </table>
           </div>
         </section>
@@ -692,7 +692,7 @@
           <table class="elx-table--body">
             <thead><tr><th>披露项</th><th>场站/区域</th><th>日期</th><th>状态</th></tr></thead>
             <tbody>
-              <tr><td>负荷及新能源出力信息</td><td>{{ station_name|default('阳江明阳风电') }}</td><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>已发布</td></tr>
+              <tr><td>负荷及新能源出力信息</td><td>{{ station_name|default('场站一') }}</td><td class="live-date-text">{{ today_str|default('2026-12-22') }}</td><td>已发布</td></tr>
             </tbody>
           </table>
         </section>
@@ -703,7 +703,7 @@
 {% elif app == "settlement" %}
   <div class="topbar">
     <b>广东电力市场交易系统 / 结算管理</b>
-    <span>当前场站：{{ station_name|default('阳江明阳风电') }}</span>
+    <span>当前场站：{{ station_name|default('场站一') }}</span>
   </div>
   <div class="layout">
     <aside class="sidebar">
@@ -798,7 +798,7 @@
         </div>
         <table class="data-table">
           <thead><tr><th>场站名称</th><th>周期</th><th>上网电量(MWh)</th><th>结算电费(元)</th></tr></thead>
-          <tbody><tr><td>{{ station_name|default('阳江明阳风电') }}</td><td id="dailyResultRangeText">上月整月</td><td>68,420.5</td><td>26,954,120.0</td></tr></tbody>
+          <tbody><tr><td>{{ station_name|default('场站一') }}</td><td id="dailyResultRangeText">上月整月</td><td>68,420.5</td><td>26,954,120.0</td></tr></tbody>
         </table>
       </div>
 
@@ -818,7 +818,7 @@
         </div>
         <table class="data-table">
           <thead><tr><th>结算月份</th><th>场站名称</th><th>月度电量(MWh)</th><th>月度电费(万元)</th></tr></thead>
-          <tbody><tr><td id="monthlyBillMonthText">{{ (today_str|default('2026-12-22'))[:7] }}</td><td>{{ station_name|default('阳江明阳风电') }}</td><td>71,280.4</td><td>2,812.6</td></tr></tbody>
+          <tbody><tr><td id="monthlyBillMonthText">{{ (today_str|default('2026-12-22'))[:7] }}</td><td>{{ station_name|default('场站一') }}</td><td>71,280.4</td><td>2,812.6</td></tr></tbody>
         </table>
       </div>
     </main>

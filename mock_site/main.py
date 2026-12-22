@@ -226,14 +226,45 @@ def _portal_notice_catalog(days: int = 45) -> list[dict[str, str]]:
     return items
 
 
+def _time_slots_24h() -> list[str]:
+    return [f"{h:02d}:00" for h in range(24)]
+
+
+def _time_slots_96p() -> list[str]:
+    return [f"{i // 4:02d}:{(i % 4) * 15:02d}" for i in range(96)]
+
+
+def _append_poi_row(ws, row: list[Any], *, trailing_blank: bool = True) -> None:
+    """模拟真实 Java POI 导出风格：可选在行尾附带 1 个空单元格，方便回归验证幽灵列裁剪。"""
+    if trailing_blank:
+        ws.append([*row, ""])
+    else:
+        ws.append(row)
+
+
+def _realistic_load_curve(rng: random.Random, count: int, base: float, amp: float) -> list[float]:
+    import math
+
+    vals: list[float] = []
+    for i in range(count):
+        hour = i * (24.0 / count)
+        # 典型日负荷双峰曲线（早高峰 10 点、晚高峰 19 点）
+        wave = 0.65 * math.sin((hour - 6.0) / 24.0 * 2 * math.pi) + 0.35 * math.sin((hour - 15.0) / 12.0 * math.pi)
+        vals.append(round(max(0.0, base + amp * wave + rng.uniform(-amp * 0.08, amp * 0.08)), 2))
+    return vals
+
+
 def _build_workflow_xlsx(kind: str, target_date: str, end_date: str, mode: str, station_name: str) -> tuple[bytes, str]:
-    """生成真实合法、非空、非全零的 Excel (.xlsx)，通过 file_inspector 全量完整度体检。"""
+    """生成贴近真实电力交易结构、且完全脱敏的合成 Excel (.xlsx) 文件。
+
+    所有场站名与企业名均使用「场站一 / 示例发电一有限公司」等占位名，不包含任何真实私有数据。
+    """
     from urllib.parse import quote
 
     d = (target_date or date.today().isoformat()).strip()
     ed = (end_date or d).strip()
     m = (mode or "").strip()
-    st = (station_name or "阳江明阳风电").strip()
+    st = (station_name or "场站一").strip()
 
     wb = Workbook()
     ws = wb.active
@@ -241,90 +272,233 @@ def _build_workflow_xlsx(kind: str, target_date: str, end_date: str, mode: str, 
     # 根据日期生成一个稳定伪随机基数，避免同日重跑抖动、同时不同日数值有区分
     seed = sum(ord(ch) for ch in f"{kind}:{d}:{ed}:{m}:{st}")
     rng = random.Random(seed)
+    slots_24 = _time_slots_24h()
+    slots_96 = _time_slots_96p()
 
     if kind == "load_info":
-        ws.title = "负荷信息"
-        ws.append(["交易日期", "时段", "统调负荷(MW)", "市场化用电量(MWh)", "综合结算均价(元/MWh)"])
-        for h in range(1, 25):
-            ws.append([d, f"{h:02d}:00", round(rng.uniform(72000, 118000), 2), round(rng.uniform(42000, 68000), 2), round(rng.uniform(350, 445), 2)])
-        filename = f"首页负荷信息市场用电及结算价信息_{d}.xlsx"
+        # 真实版式：2 Sheet 二维时间横轴矩阵（行 = 指标项，列 = 00:00..23:00）
+        ws.title = f"首页负荷信息市场用电数据({d})"[:31]
+        ws.append(["类型", *slots_24])
+        req_curve = _realistic_load_curve(rng, 24, 108000, 18000)
+        act_curve = [round(v * rng.uniform(0.91, 0.96), 2) for v in req_curve]
+        _append_poi_row(ws, ["市场用电需求(MWh)", *req_curve])
+        _append_poi_row(ws, ["市场实际用电(MWh)", *act_curve])
+
+        ws2 = wb.create_sheet(title=f"首页统一结算价数据信息({d})"[:31])
+        ws2.append(["类型", *slots_24])
+        da_curve = _realistic_load_curve(rng, 24, 398, 52)
+        rt_curve = [round(v + rng.uniform(-35, 38), 2) for v in da_curve]
+        _append_poi_row(ws2, ["日前统一结算价", *da_curve])
+        _append_poi_row(ws2, ["实时统一结算价", *rt_curve])
+        filename = f"市场用电信息({d}).xlsx"
+
     elif kind == "spot_daily_price_vol":
+        # 真实版式：2 Sheet 标准竖表（现货分日出清量价 + 统计）
+        da_bid = round(rng.uniform(365, 405), 2)
+        da_clr = round(da_bid + rng.uniform(25, 85), 2)
+        da_vol = round(rng.uniform(1450000, 1880000), 3)
+        rt_clr = round(da_clr + rng.uniform(-32, 34), 2)
+        rt_vol = round(da_vol * rng.uniform(0.96, 1.03), 3)
         ws.title = "现货分日出清量价"
-        ws.append(["交易日期", "维度", "日前出清电量(MWh)", "日前出清均价(元/MWh)", "实时出清电量(MWh)", "实时出清均价(元/MWh)"])
-        for idx in range(1, 8):
-            ws.append([d, m or "按日", round(rng.uniform(620000, 890000), 2), round(rng.uniform(360, 430), 2), round(rng.uniform(610000, 885000), 2), round(rng.uniform(365, 438), 2)])
-        filename = f"现货分日出清量价_{d}.xlsx"
+        ws.append(["日期", "日前申报均价(元/MWh)", "日前出清均价(元/MWh)", "日前出清电量(MWh)", "实时出清均价(元/MWh)", "实时出清电量(MWh)"])
+        ws.append([d, da_bid, da_clr, da_vol, rt_clr, rt_vol])
+
+        ws2 = wb.create_sheet(title="统计")
+        ws2.append(["周期", "日前申报均价(元/MWh)", "日前出清均价(元/MWh)", "日前出清电量(MWh)", "实时出清均价(元/MWh)", "实时出清电量(MWh)"])
+        ws2.append([d, da_bid, da_clr, da_vol, rt_clr, rt_vol])
+        filename = f"现货交易-现货分日出清量价导出({d}).xlsx"
+
     elif kind == "spot_hourly_energy":
+        # 真实版式：8 Sheet 分类型出清电量（全部/燃煤/燃气/风电/太阳能/核电/独立储能/抽蓄）
         tag = m or "日前"
-        ws.title = f"分时出清电量_{tag}"
-        ws.append(["交易日期", "市场类型", "时刻", "煤电(MWh)", "气电(MWh)", "核电(MWh)", "新能源(MWh)", "合计(MWh)"])
-        for h in range(1, 25):
-            coal = round(rng.uniform(22000, 36000), 2)
-            gas = round(rng.uniform(8000, 14000), 2)
-            nuc = round(rng.uniform(11000, 13000), 2)
-            ren = round(rng.uniform(4500, 12000), 2)
-            ws.append([d, tag, f"{h:02d}:00", coal, gas, nuc, ren, round(coal + gas + nuc + ren, 2)])
-        filename = f"现货分时分类型出清电量_{tag}_{d}.xlsx"
+        categories = [
+            ("全部", 68000, 11000, 240, 290),
+            ("燃煤", 34000, 6000, 82, 106),
+            ("燃气", 10500, 3200, 34, 52),
+            ("风电", 5200, 2100, 48, 65),
+            ("太阳能", 3400, 2800, 32, 46),
+            ("核电", 11800, 600, 12, 14),
+            ("独立储能", 950, 450, 6, 12),
+            ("抽蓄", 1600, 900, 8, 16),
+        ]
+        for idx, (cat, base, amp, u_min, u_max) in enumerate(categories):
+            cur = ws if idx == 0 else wb.create_sheet()
+            cur.title = f"现货分时分类型出清电量-{tag}（{cat}）"[:31]
+            cur.append(["时刻", "电量(MWh)", "开机台数(台)"])
+            curve = _realistic_load_curve(rng, 24, base, amp)
+            for h_idx, h_label in enumerate(slots_24):
+                _append_poi_row(cur, [f"{h_idx}:00", curve[h_idx], rng.randint(u_min, u_max)])
+        filename = f"现货分时分类型出清电量_{tag}({d}).xlsx"
+
     elif kind in ("dayahead_node_price", "realtime_node_price"):
-        label = "日前节点电价" if kind == "dayahead_node_price" else "实时节点电价"
-        ws.title = label
-        ws.append(["交易日期", "节点编号", "节点名称", "所属片区", "00:15(元/MWh)", "12:00(元/MWh)", "18:00(元/MWh)", "日均价(元/MWh)"])
-        for idx, (nid, name, area) in enumerate([
-            ("ND_YJ_01", "阳江220kV主节点", "粤西"),
-            ("ND_GZ_01", "广州500kV花都站", "珠三角"),
-            ("ND_SZ_01", "深圳500kV鹏城站", "珠三角"),
-            ("ND_HZ_01", "惠州220kV平海站", "粤东"),
-            ("ND_SG_01", "韶关220kV浈江站", "粤北"),
-            ("ND_ZJ_01", "湛江220kV徐闻站", "粤西"),
-        ], start=1):
-            p1, p2, p3 = round(rng.uniform(330, 410), 2), round(rng.uniform(370, 460), 2), round(rng.uniform(390, 495), 2)
-            ws.append([d, nid, name, area, p1, p2, p3, round((p1 + p2 + p3) / 3, 2)])
-        filename = f"{label}查询_{d}.xlsx"
+        # 真实版式：2 Sheet 96 点二维时间横轴矩阵
+        label = "日前节点电价查询" if kind == "dayahead_node_price" else "实时节点电价查询"
+        ws.title = f"{label}({d})"[:31]
+        ws.append(["节点名称", "数据项", *slots_96])
+        for node_name in (
+            "示例500kV主节点1",
+            "示例500kV主节点2",
+            "示例220kV变电站A",
+            "示例220kV变电站B",
+            "示例220kV变电站C",
+            "示例220kV变电站D",
+            "示例220kV变电站E",
+            "示例220kV变电站F",
+        ):
+            curve = _realistic_load_curve(rng, 96, rng.uniform(365, 425), rng.uniform(38, 72))
+            _append_poi_row(ws, [node_name, "电价(元/MWh)", *curve])
+
+        ws2 = wb.create_sheet(title=f"全省-{label}({d})"[:31])
+        ws2.append(["节点名称", "数据项", *slots_96])
+        _append_poi_row(ws2, ["全省", "电价(元/MWh)", *_realistic_load_curve(rng, 96, 395, 48)])
+        filename = f"{label}({d}).xlsx"
+
     elif kind == "unified_settlement_price":
-        ws.title = "统一结算价发电侧"
-        ws.append(["交易日期", "时段", "日前统一结算价(元/MWh)", "实时统一结算价(元/MWh)", "发电侧加权均价(元/MWh)"])
-        for h in range(1, 25):
-            ws.append([d, f"{h:02d}:00", round(rng.uniform(355, 445), 2), round(rng.uniform(360, 455), 2), round(rng.uniform(358, 448), 2)])
-        filename = f"统一结算价发电侧_{d}.xlsx"
-    elif kind in ("station_dayahead_result", "station_actual_result"):
-        label = "日前交易结果" if kind == "station_dayahead_result" else "实际运行结果"
-        ws.title = label
-        ws.append(["交易日期", "场站名称", "时段", "出清/实际电量(MWh)", "节点电价(元/MWh)", "电费收入(元)"])
-        for h in range(1, 25):
-            vol = round(rng.uniform(38.0, 145.0), 2)
-            price = round(rng.uniform(350.0, 465.0), 2)
-            ws.append([d, st, f"{h:02d}:00", vol, price, round(vol * price, 2)])
-        filename = f"{st}_{label}发电侧_{d}.xlsx"
+        ws.title = f"统一结算价信息({d})"[:31]
+        ws.append(["时刻", "日前用户侧统一结算电价(元/MWh)", "实时用户侧统一结算电价(元/MWh)"])
+        da_curve = _realistic_load_curve(rng, 24, 398, 48)
+        for h_idx, h_label in enumerate(slots_24):
+            ws.append([h_label, da_curve[h_idx], round(da_curve[h_idx] + rng.uniform(-28, 32), 2)])
+        filename = f"现货交易-统一结算价发电侧导出({d}).xlsx"
+
+    elif kind == "station_dayahead_result":
+        # 真实版式：按动态机组名分 Sheet + 平时恒空的「标签」列
+        for idx, unit_suffix in enumerate(("机组A", "机组B", "机组C")):
+            cur = ws if idx == 0 else wb.create_sheet()
+            cur.title = f"{st}-{unit_suffix}"[:31]
+            cur.append(["时刻", "电量(MWh)", "标签", "出清电价(元/MWH)", "结算电价(元/MWH)", "开停"])
+            p_curve = _realistic_load_curve(rng, 24, 412, 54)
+            for h_idx, h_label in enumerate(slots_24):
+                vol = round(rng.uniform(45.0, 165.0), 3)
+                price = p_curve[h_idx]
+                _append_poi_row(cur, [h_label, vol, "", price, price, "开机"])
+        filename = f"{st}-日前交易结果发电侧导出({d}).xlsx"
+
+    elif kind == "station_actual_result":
+        # 真实版式：混合 2 Sheet（列表数据竖表 + 图表数据 24h 时间矩阵，含 1 台停机全 0 机组）
+        ws.title = f"实际运行结果(正式)-发电侧-列表数据{d}"[:31]
+        ws.append([
+            "序号", "日期", "机组名称", "运行类型", "上次停机时间", "本次启动时间",
+            "实际运行时长(h)", "停机时长(h)", "实际电量(MWh)", "日前电量(MWh)", "实时电量(MWh)",
+        ])
+        _append_poi_row(ws, [1, d, f"{st}-机组A", "24小时停机", "", "", 0.0, 24.0, 0.0, round(rng.uniform(400, 750), 2), 0.0])
+        _append_poi_row(ws, [2, d, f"{st}-机组B", "日启停", f"{d} 00:30:00", f"{d} 02:00:00", 22.0, 2.0, round(rng.uniform(1400, 2100), 2), round(rng.uniform(1350, 2050), 2), round(rng.uniform(1380, 2080), 2)])
+        _append_poi_row(ws, [3, d, f"{st}-机组C", "24小时开机", "", "", 24.0, 0.0, round(rng.uniform(2200, 3200), 2), round(rng.uniform(2100, 3150), 2), round(rng.uniform(2150, 3180), 2)])
+
+        ws2 = wb.create_sheet(title=f"实际运行结果(正式)-发电侧-图表数据{d}"[:31])
+        ws2.append(["机组名称", "数据项", *slots_24])
+        for unit_suffix, is_stopped in (("机组A", True), ("机组B", False), ("机组C", False)):
+            u_name = f"{st}-{unit_suffix}"
+            _append_poi_row(ws2, [u_name, "日前电量", *_realistic_load_curve(rng, 24, 92, 28)])
+            _append_poi_row(ws2, [u_name, "实时电量", *([0.0] * 24 if is_stopped else _realistic_load_curve(rng, 24, 95, 30))])
+            _append_poi_row(ws2, [u_name, "实际电量", *([0.0] * 24 if is_stopped else _realistic_load_curve(rng, 24, 94, 29))])
+            _append_poi_row(ws2, [u_name, "日前价格", *_realistic_load_curve(rng, 24, 415, 50)])
+            _append_poi_row(ws2, [u_name, "实时价格", *_realistic_load_curve(rng, 24, 405, 58)])
+        filename = f"{st}-实际运行结果发电侧导出({d}).xlsx"
+
     elif kind == "disclosure_export":
+        # 真实版式：多 Sheet 披露包（96 点时间矩阵 + 单列文本 + 事件型 0 行表头 + 日期后缀）
         tag = m or "实际"
-        ws.title = f"信息披露_{tag}"
-        ws.append(["披露日期", "类型", "场站/区域", "时段", "负荷预测/实际(MW)", "新能源出力(MW)", "联络线计划(MW)"])
-        for h in range(1, 25):
-            ws.append([d, tag, st, f"{h:02d}:00", round(rng.uniform(75000, 115000), 2), round(rng.uniform(6200, 18500), 2), round(rng.uniform(12000, 24000), 2)])
-        filename = f"信息披露查询_{tag}_{d}.xlsx"
+        ws.title = f"负荷{tag}信息({d})"[:31]
+        ws.append(["类型", "通道名称", *slots_96])
+        for ch_name, base, amp in (
+            ("统调负荷(MW)", 112000, 18000),
+            ("省内A类电源(MW)", 21500, 2600),
+            ("省内B类电源(MW)", 62000, 9500),
+            ("地方电源出力(MW)", 8900, 1400),
+            ("西电东送电力(MW)", 23000, 3800),
+            ("粤港联络线(MW)", -1200, 250),
+        ):
+            _append_poi_row(ws, [tag, ch_name, *_realistic_load_curve(rng, 96, base, amp)])
+
+        ws_local = wb.create_sheet(title=f"地方电{tag}信息({d})"[:31])
+        ws_local.append(["类型", "通道名称", *slots_96])
+        for ch_name, base, amp in (("风电(MW)", 1200, 320), ("光伏(MW)", 450, 380), ("火电(MW)", 1300, 160), ("水电(MW)", 1400, 210)):
+            _append_poi_row(ws_local, [tag, ch_name, *_realistic_load_curve(rng, 96, base, amp)])
+        _append_poi_row(ws_local, [tag, "其他(MW)", *([""] * 96)])
+
+        ws_res = wb.create_sheet(title=f"备用{tag}信息({d})"[:31])
+        ws_res.append(["数据项", *slots_96])
+        _append_poi_row(ws_res, ["正备用(MW)", *_realistic_load_curve(rng, 96, 36000, 4200)])
+        _append_poi_row(ws_res, ["负备用(MW)", *_realistic_load_curve(rng, 96, 22000, 2800)])
+        _append_poi_row(ws_res, ["一次调频备用(MW)", *([0.0] * 96)])
+
+        ws_cap = wb.create_sheet(title=f"机组检修容量{tag}信息({d})"[:31])
+        ws_cap.append(["序号", "日期", "总容量（MW）", "市场机组总容量（MW）"])
+        ws_cap.append([1, d, 0 if tag == "实际" else 6420, 0 if tag == "实际" else 4810])
+
+        ws_line = wb.create_sheet(title=f"线路停运情况({d})"[:31])
+        ws_line.append(["内容"])
+        ws_line.append([f"220kV线路（示例共3条）：示例甲线，示例乙线，示例丙线\n当日新增（1条）：示例甲线\n当日结束（0条）："])
+
+        # 事件型 0 行表头 Sheet（无事件时正常为空）
+        for ev_title, ev_hdr in (
+            (f"人工主动安全调控情况信息({d})", ["序号", "干预设备", "开始时间", "结束时间", "干预人", "干预原因"]),
+            (f"输变电设备投产退役计划执行情况({d})", ["序号", "设备名称", "投产日期", "退役日期"]),
+            (f"发电设备检修计划执行情况({d})", ["序号", "电压等级", "检修设备名称", "停电操作开始日期", "复电操作结束日期"]),
+            (f"实时出清情况-机组详情（{d}）", ["电厂名称", "机组名称", "数据项", *slots_96]),
+        ):
+            ev_ws = wb.create_sheet(title=ev_title[:31])
+            ev_ws.append(ev_hdr)
+
+        filename = f"{st}-信息披露{tag}数据导出({d}).xlsx"
+
     elif kind == "daily_settlement_overview":
-        ws.title = "日清算概览"
-        ws.append(["结算日", "市场化电量(MWh)", "发电侧电费(万元)", "用户侧电费(万元)", "均价(元/MWh)"])
-        for name in ("粤西片区", "珠三角片区", "粤东片区", "粤北片区", "全省合计"):
-            ws.append([d, round(rng.uniform(90000, 480000), 2), round(rng.uniform(3500, 19000), 2), round(rng.uniform(3600, 19500), 2), round(rng.uniform(375, 435), 2)])
-        filename = f"日清算概览_{d}.xlsx"
+        # 真实版式：多区块合并分组头 + 奇偶列 Label:Value 表单
+        ws.title = "Sheet0"
+        ws.append(["机组结算情况", None, None, None, "现货新能源机组结算情况", None, None, None])
+        ws.append(["电量（兆瓦时）", None, "其他（电费：万元）", None, "电量（兆瓦时）", None, "价格（元/兆瓦时）", None])
+        ws.append(["机组总上网电量", round(rng.uniform(1400000, 1750000), 3), "运行补偿电费", round(rng.uniform(450, 780), 2), "机组总上网电量", round(rng.uniform(72000, 98000), 3), "机组电量均价", round(rng.uniform(320, 390), 3)])
+        ws.append(["机组总市场电量", round(rng.uniform(1250000, 1520000), 3), "考核电费", round(rng.uniform(-180, -40), 2), "中长期市场化电量", round(rng.uniform(32000, 48000), 3), "中长期市场化均价", round(rng.uniform(355, 410), 3)])
+        ws.append(["机组总基数电量", round(rng.uniform(110000, 160000), 3), "启动补偿电费", round(rng.uniform(280, 520), 2), "日前偏差电量", round(rng.uniform(28000, 52000), 3), "日前偏差均价", round(rng.uniform(340, 405), 3)])
+        ws.append(["代购及跨省外送电量", round(rng.uniform(62000, 88000), 3), "省内分摊跨省中长期阻塞", 0.0, "实时偏差电量", round(rng.uniform(-8000, 12000), 3), "实时偏差均价", round(rng.uniform(330, 415), 3)])
+        ws.merge_cells("A1:D1")
+        ws.merge_cells("E1:H1")
+        ws.merge_cells("A2:B2")
+        ws.merge_cells("C2:D2")
+        ws.merge_cells("E2:F2")
+        ws.merge_cells("G2:H2")
+        filename = f"日清算概况_{d}.xlsx"
+
     elif kind == "monthly_settlement_overview":
         ym = d[:7]
         ws.title = "月结算概览"
         ws.append(["结算月", "片区", "月度市场化电量(MWh)", "发电侧电费(万元)", "用户侧电费(万元)", "月均价(元/MWh)"])
-        for name in ("粤西片区", "珠三角片区", "粤东片区", "粤北片区", "全省合计"):
+        for name in ("片区A", "片区B", "片区C", "片区D", "全省合计"):
             ws.append([ym, name, round(rng.uniform(2200000, 9800000), 2), round(rng.uniform(85000, 390000), 2), round(rng.uniform(86000, 395000), 2), round(rng.uniform(378, 432), 2)])
         filename = f"月结算概览_{ym}.xlsx"
-    elif kind in ("daily_settlement_result", "daily_settlement_bill"):
-        label = "日清结果" if kind == "daily_settlement_result" else "日结算单"
-        ws.title = label
+
+    elif kind == "daily_settlement_result":
+        # 真实版式：宽表 0时..23时 时间矩阵（按「数据类型」电价/电费/电量 聚合）
+        hour_hdr = [f"{h}时" for h in range(24)]
+        ws.title = "sheet1"
+        ws.append([
+            "序号", "日期", "计算版本", "电厂名称", "机组名称", "电源类型",
+            "结算类型", "交易类型", "结算数据类型", "数据类型", "合计值", *hour_hdr,
+        ])
+        seq = 1
+        for unit_suffix in ("机组A", "机组B"):
+            u_name = f"{st}-{unit_suffix}"
+            for dtype, base, amp in (("电价", 385, 45), ("电费", 24000, 5200), ("电量", 65, 18)):
+                curve = _realistic_load_curve(rng, 24, base, amp)
+                agg = round(sum(curve) / len(curve), 4) if dtype == "电价" else round(sum(curve), 4)
+                ws.append([
+                    seq, d, f"1_{d.replace('-', '')}_1", f"{st}发电有限公司", u_name, "风电",
+                    "现货可再生机组", "SBXS", "合计（当期）", dtype, agg, *curve,
+                ])
+                seq += 1
+        filename = f"{st}_日清结果({d[:7].replace('-', '')}).xlsx"
+
+    elif kind == "daily_settlement_bill":
+        ws.title = "日结算单"
         ws.append(["开始日期", "结束日期", "场站名称", "上网电量(MWh)", "中长期电费(元)", "现货偏差电费(元)", "结算总电费(元)"])
-        for idx in range(1, 6):
+        for idx in range(1, 5):
             vol = round(rng.uniform(1800, 4200), 2)
             ml = round(vol * rng.uniform(385, 415), 2)
             sp = round(rng.uniform(-12000, 28000), 2)
-            ws.append([d, ed, f"{st}#{idx}", vol, ml, sp, round(ml + sp, 2)])
-        filename = f"{st}_{label}_{d}_{ed}.xlsx"
+            ws.append([d, ed, f"{st}-机组{idx}", vol, ml, sp, round(ml + sp, 2)])
+        filename = f"{st}_日结算单_{d}_{ed}.xlsx"
+
     elif kind == "monthly_settlement_bill":
         ym = d[:7]
         ws.title = "月结算单"
@@ -334,19 +508,20 @@ def _build_workflow_xlsx(kind: str, target_date: str, end_date: str, mode: str, 
             c_fee = round(vol * 0.039, 2)
             s_fee = round(rng.uniform(120, 480), 2)
             pen = round(rng.uniform(-25, 15), 2)
-            ws.append([ym, f"{st}#{idx}", vol, c_fee, s_fee, pen, round(c_fee + s_fee + pen, 2)])
+            ws.append([ym, f"{st}-机组{idx}", vol, c_fee, s_fee, pen, round(c_fee + s_fee + pen, 2)])
         filename = f"{st}_月结算单_{ym}.xlsx"
+
     elif kind == "disclosure_power_enterprise":
         nature = m or "国有企业"
         ws.title = "发电企业信息披露"
         ws.append(["企业名称", "企业性质", "装机类型", "装机容量(MW)", "所在片区", "公示日期"])
         for name, nat, etype, cap, area in [
-            ("中广核阳江明阳风电有限公司", nature, "风电", 400.0, "粤西"),
-            ("中广核阳西光伏发电有限公司", nature, "光伏", 250.0, "粤西"),
-            ("中广核韶关浈江新能源有限公司", nature, "新能源", 180.0, "粤北"),
-            ("中广核蕴阳海上风电有限公司", nature, "海上风电", 500.0, "粤西"),
-            ("中广核惠州平海发电有限公司", nature, "煤电", 2000.0, "粤东"),
-            ("中广核湛江徐闻风电有限公司", nature, "风电", 300.0, "粤西"),
+            ("示例发电一有限公司", nature, "风电", 400.0, "片区A"),
+            ("示例发电二有限公司", nature, "光伏", 250.0, "片区A"),
+            ("示例发电三有限公司", nature, "新能源", 180.0, "片区B"),
+            ("示例发电四有限公司", nature, "海上风电", 500.0, "片区A"),
+            ("示例发电五有限公司", nature, "煤电", 2000.0, "片区C"),
+            ("示例发电六有限公司", nature, "风电", 300.0, "片区B"),
         ]:
             ws.append([name, nat, etype, cap, area, d])
         filename = f"信息披露_发电企业_{nature}_{d}.xlsx"

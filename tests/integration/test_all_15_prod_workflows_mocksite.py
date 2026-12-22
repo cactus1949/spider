@@ -985,7 +985,7 @@ async def test_already_logged_in_on_public_home_enters_workbench_without_pause(
         context = await browser.new_context(viewport={"width": 1440, "height": 900})
         page = await context.new_page()
         await page.goto(f"{full_mock_server}/portal/#/home")
-        await page.evaluate("() => { localStorage.setItem('pfxh-token', 'mock-session-tok'); localStorage.setItem('pfxh-userInfo', '{\"screenName\":\"阳江明阳风电操作员\"}'); }")
+        await page.evaluate("() => { localStorage.setItem('pfxh-token', 'mock-session-tok'); localStorage.setItem('pfxh-userInfo', '{\"screenName\":\"场站一操作员\"}'); }")
         await page.reload()
         runner = WorkflowRunner(cfg, download_dir=str(tmp_path), headless=True)
         try:
