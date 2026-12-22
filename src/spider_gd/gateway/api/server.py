@@ -549,18 +549,29 @@ def create_app(
         allow_headers=["*"],
     )
 
-    # 全局异常处理：记录 500 错误的完整 traceback
+    # 全局异常处理：记录 500 错误的完整 traceback，并为本地来源补齐 CORS 头
+    # （ServerErrorMiddleware 位于 CORSMiddleware 外层，缺 CORS 头会让前端 dev 模式误报 Failed to fetch）
     @app.exception_handler(Exception)
     async def _log_unhandled(request: Any, exc: Exception) -> Any:
+        import re as _re
         from fastapi.responses import JSONResponse
 
         logger.opt(exception=True).error(
             "HTTP 500 | {} {} | {}",
             request.method, request.url.path, str(exc)
         )
+        headers: dict[str, str] = {}
+        origin = str(request.headers.get("origin") or "").strip()
+        if origin == "null" or _re.fullmatch(
+            r"https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?", origin
+        ):
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
         return JSONResponse(
             status_code=500,
-            content={"detail": str(exc), "type": type(exc).__name__}
+            content={"detail": str(exc), "type": type(exc).__name__},
+            headers=headers,
         )
 
     @app.post("/api/crawl/start")
@@ -2128,6 +2139,7 @@ def create_app(
                         reference_date,
                         prepared,
                         hardware_lease=queued_lease,
+                        force_rerun=force_rerun,
                     )
                     async for chunk in inner_resp.body_iterator:
                         yield chunk
@@ -2162,6 +2174,7 @@ def create_app(
                 name, cert_password, account, account_password, download_dir,
                 headless, minimized, reference_date, prepared,
                 hardware_lease=hardware_lease,
+                force_rerun=force_rerun,
             )
             return response
         finally:
@@ -2171,6 +2184,7 @@ def create_app(
     async def _prepare_task_stream(
         name, cert_password, account, account_password, download_dir,
         headless, minimized, reference_date, prepared, *, hardware_lease,
+        force_rerun: bool = False,
     ):
         """SSE 流式执行任务；预检租约成功后交给已启动的生产任务。"""
         import asyncio as _asyncio

@@ -499,6 +499,41 @@ def test_task_config_path_template_and_folders_roundtrip(store: TaskStateStore):
 
 
 @pytest.mark.unit
+def test_concurrent_reads_and_writes_no_interface_error(tmp_path: Path):
+    """多线程同时读写共享 SQLite 连接不得触发 sqlite3.InterfaceError。"""
+    import concurrent.futures
+
+    db_path = tmp_path / "concurrent.db"
+    store = TaskStateStore(db_path)
+    try:
+        store.save_settings({"downloadDir": str(tmp_path), "deliveryBackend": "none"})
+        store.save_task_config({"id": "T_CONC", "name": "并发任务"})
+
+        def reader(_tid: int) -> None:
+            for _ in range(200):
+                assert store.get_setting("downloadDir") is not None
+                store.get_all_settings()
+                store.list_task_configs()
+                store.list_gap_cooldowns()
+                store.get_delivery_outbox_summary()
+
+        def writer(tid: int) -> None:
+            for i in range(100):
+                store.save_settings({"deliveryBackend": f"mode-{tid}-{i}"})
+                store.record_gap_cooldown("public", "ind_a", f"2026-12-{(i % 28) + 1:02d}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(reader, i) for i in range(6)] + [
+                pool.submit(writer, i) for i in range(2)
+            ]
+            for fut in futs:
+                fut.result()
+    finally:
+        store.close()
+
+
+
+@pytest.mark.unit
 def test_task_config_output_windows_roundtrip(store: TaskStateStore):
     windows = {"现货::日前": {"start": -2, "end": -1}}
     store.save_task_config({"id": "T_OUT", "name": "导出范围", "output_windows": windows})

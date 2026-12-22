@@ -218,12 +218,14 @@ class TaskStateStore:
             for suffix in ("-wal", "-shm", "-journal"):
                 validate_write_path(f"{self._db_path}{suffix}", "数据库附属文件")
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._write_lock = threading.Lock()
-        # check_same_thread=False：允许调度器/REST/异步等多线程访问，写操作由 _write_lock 串行化
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._write_lock = threading.RLock()
+        # check_same_thread=False：允许调度器/REST/异步等多线程访问，读写统一由 _write_lock 串行化
+        # （Python sqlite3 单连接并发 execute/fetch 会触发 InterfaceError: bad parameter or other API misuse）
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         if enable_wal and self._db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
         # 兼容旧库：补齐 task_configs 的下载目录/路径模板列
@@ -235,21 +237,31 @@ class TaskStateStore:
         self._migrate_delivery_outbox_schema()
         logger.debug("SQLite 状态库就绪：{}", self._db_path)
 
+    def _fetchall(self, sql: str, params: tuple | list = ()) -> list[sqlite3.Row]:
+        with self._write_lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def _fetchone(self, sql: str, params: tuple | list = ()) -> sqlite3.Row | None:
+        with self._write_lock:
+            return self._conn.execute(sql, params).fetchone()
+
     def close(self) -> None:
-        self._conn.close()
+        with self._write_lock:
+            self._conn.close()
 
     def _migrate_workflow_groups_schema(self) -> None:
-        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(workflow_configs)")}
-        if "group_id" not in columns:
-            with self._write_lock:
+        with self._write_lock:
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(workflow_configs)").fetchall()}
+            if "group_id" not in columns:
                 self._conn.execute("ALTER TABLE workflow_configs ADD COLUMN group_id TEXT")
                 self._conn.commit()
 
     def list_workflow_groups(self) -> list[dict]:
-        return [dict(row) for row in self._conn.execute("SELECT * FROM workflow_groups ORDER BY name")]
+        rows = self._fetchall("SELECT * FROM workflow_groups ORDER BY name")
+        return [dict(row) for row in rows]
 
     def get_workflow_group(self, group_id: str) -> dict | None:
-        row = self._conn.execute("SELECT * FROM workflow_groups WHERE id=?", (group_id,)).fetchone()
+        row = self._fetchone("SELECT * FROM workflow_groups WHERE id=?", (group_id,))
         return dict(row) if row else None
 
     def save_workflow_group(self, group_id: str, name: str, parent_id: str | None) -> None:
@@ -272,94 +284,97 @@ class TaskStateStore:
 
     def _migrate_task_configs_schema(self) -> None:
         """为旧库自动添加缺失的列（幂等，不影响已有数据）。"""
-        try:
-            existing = {
-                r["name"]
-                for r in self._conn.execute("PRAGMA table_info(task_configs)").fetchall()
-            }
-        except Exception:
-            return
-        for col, spec in [
-            ("download_dir", "TEXT NOT NULL DEFAULT ''"),
-            ("download_dir_custom", "INTEGER NOT NULL DEFAULT 0"),
-            ("indicator_windows", "TEXT NOT NULL DEFAULT ''"),
-            ("output_windows", "TEXT NOT NULL DEFAULT ''"),
-            ("path_template", "TEXT NOT NULL DEFAULT ''"),
-            ("path_folders", "TEXT NOT NULL DEFAULT ''"),
-            ("path_structure", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_filenames", "TEXT NOT NULL DEFAULT ''"),
-            ("upload_profile_id", "TEXT NOT NULL DEFAULT ''"),
-            ("auto_upload", "INTEGER NOT NULL DEFAULT 0"),
-            ("indicator_retry", "INTEGER NOT NULL DEFAULT 3"),
-            ("ukey_station_ids", "TEXT NOT NULL DEFAULT '[]'"),
-            ("station_mode", "TEXT NOT NULL DEFAULT 'all'"),
-            ("builtin_role", "TEXT NOT NULL DEFAULT ''"),
-            ("retention_days", "INTEGER NOT NULL DEFAULT 0"),
-            ("retry_times", "TEXT NOT NULL DEFAULT '[]'"),
-            ("auto_fill_gaps", "INTEGER NOT NULL DEFAULT 0"),
-            ("sync_all_indicators", "INTEGER NOT NULL DEFAULT 0"),
-        ]:
-            if col not in existing:
-                try:
-                    self._conn.execute(f"ALTER TABLE task_configs ADD COLUMN {col} {spec}")
-                    self._conn.commit()
-                    logger.info("数据库迁移：task_configs 添加列 {}", col)
-                except Exception as exc:
-                    logger.warning("数据库迁移跳过 {}: {}", col, exc)
+        with self._write_lock:
+            try:
+                existing = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(task_configs)").fetchall()
+                }
+            except Exception:
+                return
+            for col, spec in [
+                ("download_dir", "TEXT NOT NULL DEFAULT ''"),
+                ("download_dir_custom", "INTEGER NOT NULL DEFAULT 0"),
+                ("indicator_windows", "TEXT NOT NULL DEFAULT ''"),
+                ("output_windows", "TEXT NOT NULL DEFAULT ''"),
+                ("path_template", "TEXT NOT NULL DEFAULT ''"),
+                ("path_folders", "TEXT NOT NULL DEFAULT ''"),
+                ("path_structure", "TEXT NOT NULL DEFAULT ''"),
+                ("custom_filenames", "TEXT NOT NULL DEFAULT ''"),
+                ("upload_profile_id", "TEXT NOT NULL DEFAULT ''"),
+                ("auto_upload", "INTEGER NOT NULL DEFAULT 0"),
+                ("indicator_retry", "INTEGER NOT NULL DEFAULT 3"),
+                ("ukey_station_ids", "TEXT NOT NULL DEFAULT '[]'"),
+                ("station_mode", "TEXT NOT NULL DEFAULT 'all'"),
+                ("builtin_role", "TEXT NOT NULL DEFAULT ''"),
+                ("retention_days", "INTEGER NOT NULL DEFAULT 0"),
+                ("retry_times", "TEXT NOT NULL DEFAULT '[]'"),
+                ("auto_fill_gaps", "INTEGER NOT NULL DEFAULT 0"),
+                ("sync_all_indicators", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                if col not in existing:
+                    try:
+                        self._conn.execute(f"ALTER TABLE task_configs ADD COLUMN {col} {spec}")
+                        self._conn.commit()
+                        logger.info("数据库迁移：task_configs 添加列 {}", col)
+                    except Exception as exc:
+                        logger.warning("数据库迁移跳过 {}: {}", col, exc)
 
     def _migrate_execution_log_schema(self) -> None:
         """为旧库补上续跑快照列。指标结果表由建表语句自行补齐。"""
-        try:
-            existing = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(execution_logs)").fetchall()
-            }
-        except Exception:
-            return
-        if "resume_plan" not in existing:
+        with self._write_lock:
             try:
-                self._conn.execute(
-                    "ALTER TABLE execution_logs ADD COLUMN resume_plan TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：execution_logs 添加列 resume_plan")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 execution_logs.resume_plan: {}", exc)
+                existing = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(execution_logs)").fetchall()
+                }
+            except Exception:
+                return
+            if "resume_plan" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE execution_logs ADD COLUMN resume_plan TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：execution_logs 添加列 resume_plan")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 execution_logs.resume_plan: {}", exc)
 
     def _migrate_route_rules_schema(self) -> None:
         """为旧路由规则表补充可选 SSID 校验列。"""
-        try:
-            existing = {
-                r["name"]
-                for r in self._conn.execute("PRAGMA table_info(route_rules)").fetchall()
-            }
-        except Exception:
-            return
-        if "expected_ssid" not in existing:
+        with self._write_lock:
             try:
-                self._conn.execute(
-                    "ALTER TABLE route_rules ADD COLUMN expected_ssid TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：route_rules 添加列 expected_ssid")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 route_rules.expected_ssid: {}", exc)
+                existing = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(route_rules)").fetchall()
+                }
+            except Exception:
+                return
+            if "expected_ssid" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE route_rules ADD COLUMN expected_ssid TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：route_rules 添加列 expected_ssid")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 route_rules.expected_ssid: {}", exc)
 
     # ── 任务配置 CRUD ──
 
     def list_task_configs(self) -> list[dict]:
         """返回所有任务配置（内置公有/私有核心任务排在最前）。"""
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT * FROM task_configs "
             "ORDER BY CASE WHEN builtin_role='public' THEN 0 "
             "WHEN builtin_role='private' THEN 1 ELSE 2 END, created_at DESC"
-        ).fetchall()
+        )
         return [_task_config_row(r) for r in rows]
 
     def get_task_config(self, config_id: str) -> dict | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM task_configs WHERE id = ?", (config_id,)
-        ).fetchone()
+        )
         return _task_config_row(row) if row else None
 
     def save_task_config(self, cfg: dict) -> str:
@@ -370,16 +385,16 @@ class TaskStateStore:
         if str(cfg.get("download_dir") or "").strip():
             validate_write_path(cfg["download_dir"], "任务下载目录")
         now = time.time()
-        existing = self.get_task_config(cfg["id"])
-        builtin_role = str(cfg.get("builtin_role", existing.get("builtin_role", "") if existing else "") or "").strip()
-        retention_days = max(0, int(cfg.get("retention_days", existing.get("retention_days", 0) if existing else 0) or 0))
-        retry_times_json = _retry_times_json(
-            cfg.get("retry_times", existing.get("retry_times", []) if existing else []),
-            str(cfg.get("time", "09:00") or ""),
-        )
-        auto_fill_gaps = int(bool(cfg.get("auto_fill_gaps", existing.get("auto_fill_gaps", False) if existing else False)))
-        sync_all_indicators = int(bool(cfg.get("sync_all_indicators", existing.get("sync_all_indicators", False) if existing else False)))
         with self._write_lock:
+            existing = self.get_task_config(cfg["id"])
+            builtin_role = str(cfg.get("builtin_role", existing.get("builtin_role", "") if existing else "") or "").strip()
+            retention_days = max(0, int(cfg.get("retention_days", existing.get("retention_days", 0) if existing else 0) or 0))
+            retry_times_json = _retry_times_json(
+                cfg.get("retry_times", existing.get("retry_times", []) if existing else []),
+                str(cfg.get("time", "09:00") or ""),
+            )
+            auto_fill_gaps = int(bool(cfg.get("auto_fill_gaps", existing.get("auto_fill_gaps", False) if existing else False)))
+            sync_all_indicators = int(bool(cfg.get("sync_all_indicators", existing.get("sync_all_indicators", False) if existing else False)))
             if existing:
                 windows_json = _indicator_windows_json(cfg.get("indicator_windows"))
                 output_windows_json = _indicator_windows_json(cfg.get("output_windows"))
@@ -467,10 +482,10 @@ class TaskStateStore:
     # ── 工作流配置 CRUD ──
 
     def list_workflow_configs(self) -> list[dict]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT id, name, type, needs_login, start_from, yaml_text, group_id, created_at, updated_at "
             "FROM workflow_configs ORDER BY name"
-        ).fetchall()
+        )
         return [
             {
                 "id": r["id"], "name": r["name"], "type": r["type"],
@@ -482,9 +497,9 @@ class TaskStateStore:
         ]
 
     def get_workflow_config(self, wf_id: str) -> dict | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM workflow_configs WHERE id = ?", (wf_id,)
-        ).fetchone()
+        )
         if not row:
             return None
         return {
@@ -497,8 +512,8 @@ class TaskStateStore:
     def save_workflow_config(self, cfg: dict) -> str:
         import time
         now = time.time()
-        existing = self.get_workflow_config(cfg["id"])
         with self._write_lock:
+            existing = self.get_workflow_config(cfg["id"])
             if existing:
                 self._conn.execute(
                     """UPDATE workflow_configs SET name=?, type=?, needs_login=?,
@@ -578,9 +593,9 @@ class TaskStateStore:
         return task.task_id
 
     def get_task(self, task_id: str) -> TaskRecord | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
-        ).fetchone()
+        )
         if row is None:
             return None
         return TaskRecord(
@@ -645,23 +660,23 @@ class TaskStateStore:
             self._conn.commit()
 
     def get_pending_items(self, task_id: str) -> list[TaskItemRecord]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT * FROM task_items WHERE task_id = ? AND status IN ('pending', 'failed')",
             (task_id,),
-        ).fetchall()
+        )
         return [self._row_to_item(r) for r in rows]
 
     def get_items(self, task_id: str) -> list[TaskItemRecord]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT * FROM task_items WHERE task_id = ?", (task_id,)
-        ).fetchall()
+        )
         return [self._row_to_item(r) for r in rows]
 
     def list_tasks(self, limit: int = 50) -> list[TaskRecord]:
         """最近任务列表（按创建时间倒序），用于 REST/Agent 查询。"""
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
-        ).fetchall()
+        )
         return [
             TaskRecord(
                 task_id=r["task_id"],
@@ -676,11 +691,11 @@ class TaskStateStore:
 
     def get_success_dates(self, indicator: str) -> list[str]:
         """某指标已成功采集的去重日期（升序），用于缺口检测/补漏。"""
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT DISTINCT target_date FROM task_items "
             "WHERE indicator_name = ? AND status = 'success' ORDER BY target_date",
             (indicator,),
-        ).fetchall()
+        )
         return [r["target_date"] for r in rows]
 
 
@@ -738,9 +753,9 @@ class TaskStateStore:
         return True
 
     def get_execution_log(self, exec_id: str) -> ExecutionLogRecord | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM execution_logs WHERE exec_id = ?", (exec_id,)
-        ).fetchone()
+        )
         if not row:
             return None
         return ExecutionLogRecord(
@@ -773,10 +788,10 @@ class TaskStateStore:
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         offset = max(0, (page - 1) * page_size)
         params.extend([page_size, offset])
-        rows = self._conn.execute(
+        rows = self._fetchall(
             f"SELECT * FROM execution_logs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             params,
-        ).fetchall()
+        )
         return [
             ExecutionLogRecord(
                 exec_id=r["exec_id"], name=r["name"], type=r["type"],
@@ -807,9 +822,9 @@ class TaskStateStore:
             conditions.append("created_at <= ?")
             params.append(end_time)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        row = self._conn.execute(
+        row = self._fetchone(
             f"SELECT COUNT(*) AS cnt FROM execution_logs {where}", params
-        ).fetchone()
+        )
         return row["cnt"] if row else 0
 
     def delete_execution_log(self, exec_id: str) -> bool:
@@ -921,10 +936,10 @@ class TaskStateStore:
         import json
 
         try:
-            row = self._conn.execute(
+            row = self._fetchone(
                 "SELECT resume_plan FROM execution_logs WHERE exec_id = ?",
                 (exec_id,),
-            ).fetchone()
+            )
         except Exception:
             return None
         if not row:
@@ -982,10 +997,10 @@ class TaskStateStore:
             >>> TaskStateStore(":memory:").list_indicator_slots("none")
             []
         """
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT indicator, slot_key, status FROM indicator_run_items WHERE exec_id = ?",
             (exec_id,),
-        ).fetchall()
+        )
         return [
             {"indicator": row["indicator"], "slot_key": row["slot_key"], "status": row["status"]}
             for row in rows
@@ -1004,22 +1019,22 @@ class TaskStateStore:
             >>> TaskStateStore(":memory:").succeeded_slots("none") == set()
             True
         """
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT slot_key FROM indicator_run_items WHERE exec_id = ? AND status = 'success'",
             (exec_id,),
-        ).fetchall()
+        )
         return {row["slot_key"] for row in rows}
 
     # ── 应用设置（key-value） ──
 
     def get_all_settings(self) -> dict[str, str]:
-        rows = self._conn.execute("SELECT key, value FROM app_settings").fetchall()
+        rows = self._fetchall("SELECT key, value FROM app_settings")
         return {r["key"]: r["value"] for r in rows}
 
     def get_setting(self, key: str) -> str | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT value FROM app_settings WHERE key = ?", (key,)
-        ).fetchone()
+        )
         return row["value"] if row else None
 
     def save_settings(self, settings: dict[str, str]) -> None:
@@ -1075,9 +1090,9 @@ class TaskStateStore:
         return cur.rowcount > 0
 
     def get_workshop(self, wid: int) -> RecordWorkshopRecord | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM record_workshops WHERE id = ?", (wid,)
-        ).fetchone()
+        )
         if not row:
             return None
         return RecordWorkshopRecord(
@@ -1087,9 +1102,9 @@ class TaskStateStore:
         )
 
     def list_workshops(self) -> list[RecordWorkshopRecord]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT * FROM record_workshops ORDER BY created_at DESC"
-        ).fetchall()
+        )
         return [
             RecordWorkshopRecord(
                 id=r["id"], name=r["name"], har_path=r["har_path"] or "",
@@ -1107,140 +1122,142 @@ class TaskStateStore:
 
     def _migrate_workshop_submissions_schema(self) -> None:
         """确保 workshop_submissions 表存在（兼容旧库）。"""
-        try:
-            self._conn.execute(
-                "SELECT 1 FROM workshop_submissions LIMIT 1"
-            ).fetchone()
-        except Exception:
-            self._conn.executescript("""
-                CREATE TABLE IF NOT EXISTS workshop_submissions (
-                    export_id     TEXT PRIMARY KEY,
-                    filename      TEXT NOT NULL DEFAULT '',
-                    local_path    TEXT NOT NULL DEFAULT '',
-                    file_hash     TEXT NOT NULL DEFAULT '',
-                    status        TEXT NOT NULL DEFAULT 'pending',
-                    remote_url    TEXT NOT NULL DEFAULT '',
-                    submitted_at  TEXT NOT NULL DEFAULT '',
-                    error_msg     TEXT NOT NULL DEFAULT '',
-                    updated_at    TEXT NOT NULL DEFAULT ''
-                );
-            """)
-            self._conn.commit()
+        with self._write_lock:
+            try:
+                self._conn.execute(
+                    "SELECT 1 FROM workshop_submissions LIMIT 1"
+                ).fetchone()
+            except Exception:
+                self._conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS workshop_submissions (
+                        export_id     TEXT PRIMARY KEY,
+                        filename      TEXT NOT NULL DEFAULT '',
+                        local_path    TEXT NOT NULL DEFAULT '',
+                        file_hash     TEXT NOT NULL DEFAULT '',
+                        status        TEXT NOT NULL DEFAULT 'pending',
+                        remote_url    TEXT NOT NULL DEFAULT '',
+                        submitted_at  TEXT NOT NULL DEFAULT '',
+                        error_msg     TEXT NOT NULL DEFAULT '',
+                        updated_at    TEXT NOT NULL DEFAULT ''
+                    );
+                """)
+                self._conn.commit()
 
     def _migrate_delivery_outbox_schema(self) -> None:
         """确保产物发送 outbox 表存在（兼容旧库）。"""
-        try:
-            self._conn.execute("SELECT 1 FROM delivery_outbox LIMIT 1").fetchone()
-        except Exception:
-            self._conn.executescript("""
-                CREATE TABLE IF NOT EXISTS delivery_outbox (
-                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_id       TEXT NOT NULL UNIQUE,
-                    task_dir      TEXT NOT NULL DEFAULT '',
-                    zip_path      TEXT NOT NULL DEFAULT '',
-                    summary_json  TEXT NOT NULL DEFAULT '{}',
-                    status        TEXT NOT NULL DEFAULT 'pending',
-                    attempts      INTEGER NOT NULL DEFAULT 0,
-                    zip_identity  TEXT NOT NULL DEFAULT '',
-                    zip_size      INTEGER NOT NULL DEFAULT 0,
-                    zip_sha256    TEXT NOT NULL DEFAULT '',
-                    delivery_identity TEXT NOT NULL DEFAULT '',
-                    remote_url    TEXT NOT NULL DEFAULT '',
-                    file_sent     INTEGER NOT NULL DEFAULT 0,
-                    delivery_note TEXT NOT NULL DEFAULT '',
-                    last_error    TEXT NOT NULL DEFAULT '',
-                    created_at    TEXT NOT NULL DEFAULT '',
-                    updated_at    TEXT NOT NULL DEFAULT '',
-                    delivered_at  TEXT NOT NULL DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS idx_delivery_outbox_status
-                ON delivery_outbox(status, updated_at);
-            """)
-            self._conn.commit()
-        try:
-            existing = {
-                r["name"]
-                for r in self._conn.execute("PRAGMA table_info(delivery_outbox)").fetchall()
-            }
-        except Exception:
-            return
-        if "remote_url" not in existing:
+        with self._write_lock:
             try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox ADD COLUMN remote_url TEXT NOT NULL DEFAULT ''"
-                )
+                self._conn.execute("SELECT 1 FROM delivery_outbox LIMIT 1").fetchone()
+            except Exception:
+                self._conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS delivery_outbox (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id       TEXT NOT NULL UNIQUE,
+                        task_dir      TEXT NOT NULL DEFAULT '',
+                        zip_path      TEXT NOT NULL DEFAULT '',
+                        summary_json  TEXT NOT NULL DEFAULT '{}',
+                        status        TEXT NOT NULL DEFAULT 'pending',
+                        attempts      INTEGER NOT NULL DEFAULT 0,
+                        zip_identity  TEXT NOT NULL DEFAULT '',
+                        zip_size      INTEGER NOT NULL DEFAULT 0,
+                        zip_sha256    TEXT NOT NULL DEFAULT '',
+                        delivery_identity TEXT NOT NULL DEFAULT '',
+                        remote_url    TEXT NOT NULL DEFAULT '',
+                        file_sent     INTEGER NOT NULL DEFAULT 0,
+                        delivery_note TEXT NOT NULL DEFAULT '',
+                        last_error    TEXT NOT NULL DEFAULT '',
+                        created_at    TEXT NOT NULL DEFAULT '',
+                        updated_at    TEXT NOT NULL DEFAULT '',
+                        delivered_at  TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_delivery_outbox_status
+                    ON delivery_outbox(status, updated_at);
+                """)
                 self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 remote_url")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.remote_url: {}", exc)
-        if "file_sent" not in existing:
             try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox ADD COLUMN file_sent INTEGER NOT NULL DEFAULT 0"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 file_sent")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.file_sent: {}", exc)
-        if "zip_identity" not in existing:
-            try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox ADD COLUMN zip_identity TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 zip_identity")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.zip_identity: {}", exc)
-        if "zip_size" not in existing:
-            try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox ADD COLUMN zip_size INTEGER NOT NULL DEFAULT 0"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 zip_size")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.zip_size: {}", exc)
-        if "zip_sha256" not in existing:
-            try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox ADD COLUMN zip_sha256 TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 zip_sha256")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.zip_sha256: {}", exc)
-        if "delivery_identity" not in existing:
-            try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox "
-                    "ADD COLUMN delivery_identity TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 delivery_identity")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.delivery_identity: {}", exc)
-        if "delivery_note" not in existing:
-            try:
-                self._conn.execute(
-                    "ALTER TABLE delivery_outbox "
-                    "ADD COLUMN delivery_note TEXT NOT NULL DEFAULT ''"
-                )
-                self._conn.commit()
-                logger.info("数据库迁移：delivery_outbox 添加列 delivery_note")
-            except Exception as exc:
-                logger.warning("数据库迁移跳过 delivery_outbox.delivery_note: {}", exc)
-        self._backfill_delivery_zip_metadata()
+                existing = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(delivery_outbox)").fetchall()
+                }
+            except Exception:
+                return
+            if "remote_url" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox ADD COLUMN remote_url TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 remote_url")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.remote_url: {}", exc)
+            if "file_sent" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox ADD COLUMN file_sent INTEGER NOT NULL DEFAULT 0"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 file_sent")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.file_sent: {}", exc)
+            if "zip_identity" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox ADD COLUMN zip_identity TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 zip_identity")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.zip_identity: {}", exc)
+            if "zip_size" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox ADD COLUMN zip_size INTEGER NOT NULL DEFAULT 0"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 zip_size")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.zip_size: {}", exc)
+            if "zip_sha256" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox ADD COLUMN zip_sha256 TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 zip_sha256")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.zip_sha256: {}", exc)
+            if "delivery_identity" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox "
+                        "ADD COLUMN delivery_identity TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 delivery_identity")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.delivery_identity: {}", exc)
+            if "delivery_note" not in existing:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE delivery_outbox "
+                        "ADD COLUMN delivery_note TEXT NOT NULL DEFAULT ''"
+                    )
+                    self._conn.commit()
+                    logger.info("数据库迁移：delivery_outbox 添加列 delivery_note")
+                except Exception as exc:
+                    logger.warning("数据库迁移跳过 delivery_outbox.delivery_note: {}", exc)
+            self._backfill_delivery_zip_metadata()
 
     def _backfill_delivery_zip_metadata(self) -> None:
-        try:
-            rows = self._conn.execute(
-                """SELECT id, zip_path FROM delivery_outbox
-                   WHERE zip_identity = '' OR zip_size = 0 OR zip_sha256 = ''"""
-            ).fetchall()
-        except Exception:
-            return
-        updated = 0
         with self._write_lock:
+            try:
+                rows = self._conn.execute(
+                    """SELECT id, zip_path FROM delivery_outbox
+                       WHERE zip_identity = '' OR zip_size = 0 OR zip_sha256 = ''"""
+                ).fetchall()
+            except Exception:
+                return
+            updated = 0
             for row in rows:
                 identity, size, sha256 = self._delivery_zip_metadata(str(row["zip_path"]))
                 if not identity:
@@ -1257,9 +1274,9 @@ class TaskStateStore:
                 logger.info("数据库迁移：delivery_outbox 回填 zip 元数据 {} 条", updated)
 
     def get_workshop_submission(self, export_id: str) -> dict | None:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM workshop_submissions WHERE export_id = ?", (export_id,)
-        ).fetchone()
+        )
         if not row:
             return None
         return dict(row)
@@ -1268,10 +1285,10 @@ class TaskStateStore:
         if not export_ids:
             return {}
         placeholders = ",".join("?" * len(export_ids))
-        rows = self._conn.execute(
+        rows = self._fetchall(
             f"SELECT * FROM workshop_submissions WHERE export_id IN ({placeholders})",
             export_ids,
-        ).fetchall()
+        )
         return {r["export_id"]: dict(r) for r in rows}
 
     def upsert_workshop_submission(
@@ -1430,24 +1447,24 @@ class TaskStateStore:
     ) -> list[dict]:
         """列出 outbox 记录，默认只返回待补发产物。"""
         if status:
-            rows = self._conn.execute(
+            rows = self._fetchall(
                 "SELECT * FROM delivery_outbox WHERE status = ? "
                 "ORDER BY updated_at ASC, id ASC LIMIT ?",
                 (status, limit),
-            ).fetchall()
+            )
         else:
-            rows = self._conn.execute(
+            rows = self._fetchall(
                 "SELECT * FROM delivery_outbox ORDER BY updated_at ASC, id ASC LIMIT ?",
                 (limit,),
-            ).fetchall()
+            )
         return [self._delivery_outbox_row_to_dict(row) for row in rows]
 
     def get_delivery_outbox(self, task_id: str) -> dict | None:
         """读取单条 outbox 记录，用于复用已上传链接或已发送附件状态。"""
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM delivery_outbox WHERE task_id = ?",
             (task_id,),
-        ).fetchone()
+        )
         return self._delivery_outbox_row_to_dict(row) if row is not None else None
 
     @staticmethod
@@ -1462,9 +1479,9 @@ class TaskStateStore:
         return item
 
     def get_delivery_outbox_summary(self) -> dict[str, int]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT status, COUNT(*) AS n FROM delivery_outbox GROUP BY status"
-        ).fetchall()
+        )
         summary = {str(row["status"]): int(row["n"]) for row in rows}
         return {
             "pending": summary.get("pending", 0),
@@ -1616,10 +1633,10 @@ class TaskStateStore:
     # ── 路由规则 CRUD ──
 
     def list_route_rules(self) -> list[dict]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT id, domain_pattern, interface_name, expected_ssid, enabled "
             "FROM route_rules ORDER BY id"
-        ).fetchall()
+        )
         return [
             {"id": r["id"], "domain_pattern": r["domain_pattern"],
              "interface_name": r["interface_name"],
@@ -1644,10 +1661,10 @@ class TaskStateStore:
             self._conn.commit()
 
     def get_task_summary(self, task_id: str) -> dict[str, object]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             "SELECT status, COUNT(*) AS n FROM task_items WHERE task_id = ? GROUP BY status",
             (task_id,),
-        ).fetchall()
+        )
         by_status = {r["status"]: r["n"] for r in rows}
         total = sum(by_status.values())
         return {
@@ -1676,10 +1693,10 @@ class TaskStateStore:
     def get_file_inspect_cache(self, path: str, mtime_ns: int, size: int) -> dict | None:
         import json
 
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT mtime_ns, size, status, summary, inspect_json FROM file_inspect_cache WHERE path=?",
             (str(path),),
-        ).fetchone()
+        )
         if row is None:
             return None
         if int(row["mtime_ns"]) != int(mtime_ns) or int(row["size"]) != int(size):
@@ -1726,7 +1743,7 @@ class TaskStateStore:
             self._conn.commit()
 
     def count_file_inspect_cache(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) AS n FROM file_inspect_cache").fetchone()
+        row = self._fetchone("SELECT COUNT(*) AS n FROM file_inspect_cache")
         return int(row["n"]) if row else 0
 
     def clear_file_inspect_cache(self) -> int:
@@ -1738,12 +1755,12 @@ class TaskStateStore:
     # ── 补缺无数据/空表冷却账本 ──
 
     def list_gap_cooldowns(self) -> list[dict]:
-        rows = self._conn.execute(
+        rows = self._fetchall(
             """SELECT scope_id, indicator_id, period, kind, attempts, last_seen_at,
                       cooldown_until, confirmed, reason
                FROM gap_cooldowns
                ORDER BY confirmed DESC, period DESC, indicator_id ASC"""
-        ).fetchall()
+        )
         return [
             {
                 "scope_id": str(r["scope_id"]),
@@ -1782,24 +1799,24 @@ class TaskStateStore:
         if not ind_key or not period_key:
             return {}
 
-        existing = self._conn.execute(
-            "SELECT attempts, confirmed FROM gap_cooldowns WHERE scope_id=? AND indicator_id=? AND period=?",
-            (scope_key, ind_key, period_key),
-        ).fetchone()
-        attempts = (int(existing["attempts"]) + 1) if existing else 1
-        was_confirmed = bool(existing["confirmed"]) if existing else False
-
-        is_old = age_days >= max(1, int(confirm_age_days))
-        confirmed = was_confirmed or (is_old and attempts >= max(1, int(confirm_attempts)))
-        if confirmed:
-            cooldown_until = ""
-        else:
-            # 指数退避：近期数据按 recent_cooldown_hours，老日期未确认前按 24h 冷却
-            hours = max(1, int(recent_cooldown_hours)) if not is_old else max(12, int(recent_cooldown_hours) * 4)
-            cooldown_until = (cur_dt + timedelta(hours=hours)).isoformat(timespec="seconds")
-
         now_iso = cur_dt.isoformat(timespec="seconds")
         with self._write_lock:
+            existing = self._conn.execute(
+                "SELECT attempts, confirmed FROM gap_cooldowns WHERE scope_id=? AND indicator_id=? AND period=?",
+                (scope_key, ind_key, period_key),
+            ).fetchone()
+            attempts = (int(existing["attempts"]) + 1) if existing else 1
+            was_confirmed = bool(existing["confirmed"]) if existing else False
+
+            is_old = age_days >= max(1, int(confirm_age_days))
+            confirmed = was_confirmed or (is_old and attempts >= max(1, int(confirm_attempts)))
+            if confirmed:
+                cooldown_until = ""
+            else:
+                # 指数退避：近期数据按 recent_cooldown_hours，老日期未确认前按 24h 冷却
+                hours = max(1, int(recent_cooldown_hours)) if not is_old else max(12, int(recent_cooldown_hours) * 4)
+                cooldown_until = (cur_dt + timedelta(hours=hours)).isoformat(timespec="seconds")
+
             self._conn.execute(
                 """INSERT INTO gap_cooldowns
                      (scope_id, indicator_id, period, kind, attempts, last_seen_at, cooldown_until, confirmed, reason)
