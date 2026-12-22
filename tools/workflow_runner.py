@@ -3508,6 +3508,35 @@ class WorkflowRunner:
                 await self._login_stage_ok() or await self._account_marker_visible()
             )
         ):
+            if is_public_portal_url(self._page_url(self.page)):
+                entered = False
+                for wb_sel in (
+                    "li.ant-menu-item:has-text('工作台')",
+                    "a:has-text('工作台')",
+                    "button:has-text('进入工作台')",
+                    "button:has-text('进入企业业务主页')",
+                ):
+                    try:
+                        loc = self.page.locator(wb_sel).first
+                        if await loc.is_visible(timeout=400):
+                            await loc.click(timeout=5000)
+                            await asyncio.sleep(1.0)
+                            if not is_public_portal_url(self._page_url(self.page)):
+                                entered = True
+                                break
+                    except Exception:
+                        continue
+                if not entered:
+                    from urllib.parse import urlsplit as _urlsplit
+
+                    parsed_u = _urlsplit(self._page_url(self.page) or url)
+                    if parsed_u.scheme and parsed_u.netloc:
+                        wb_url = f"{parsed_u.scheme}://{parsed_u.netloc}/portal/#/powerEnterprise"
+                        try:
+                            await self.page.goto(wb_url, wait_until="domcontentloaded", timeout=15000)
+                            await asyncio.sleep(1.5)
+                        except Exception:
+                            pass
             self._skip_remaining_login_steps = True
             logger.info("  已检测到完整登录状态，跳过后续登录表单步骤")
 

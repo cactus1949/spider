@@ -963,3 +963,35 @@ async def test_extra_public_customer_workflows_without_login(
         ws = wb.active
         assert ws.max_row >= 2, f"{f.name} 缺少数据行"
         wb.close()
+
+
+@pytest.mark.integration
+async def test_already_logged_in_on_public_home_enters_workbench_without_pause(
+    full_mock_server: str,
+    tmp_path: Path,
+):
+    """回归：运行日报结束停在 /portal/#/home（已登录）后，下一个任务执行登录流程应自动切入工作台不暂停。"""
+    pytest.importorskip("playwright")
+    from playwright.async_api import async_playwright
+
+    login_yaml = PROD_WORKFLOW_YAMLS[0][3]
+    cfg = _speed_up_waits(yaml.safe_load(login_yaml))
+    cfg["_target_origin"] = full_mock_server
+    async with async_playwright() as p:
+        try:
+            browser = await _launch_headless(p)
+        except Exception as exc:
+            pytest.skip(f"Playwright Chromium 不可用: {exc}")
+        context = await browser.new_context(viewport={"width": 1440, "height": 900})
+        page = await context.new_page()
+        await page.goto(f"{full_mock_server}/portal/#/home")
+        await page.evaluate("() => { localStorage.setItem('pfxh-token', 'mock-session-tok'); localStorage.setItem('pfxh-userInfo', '{\"screenName\":\"阳江明阳风电操作员\"}'); }")
+        await page.reload()
+        runner = WorkflowRunner(cfg, download_dir=str(tmp_path), headless=True)
+        try:
+            await runner.run(lambda _e: None, None, browser=browser, context=context, pages=[page])
+            assert runner.failed is False, runner.failure_reason
+            assert "powerEnterprise" in page.url, f"未自动切回工作台: {page.url}"
+        finally:
+            await context.close()
+            await browser.close()
