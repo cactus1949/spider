@@ -36,7 +36,7 @@ def test_save_data_file_writes_to_indicator_subdir(landing: LocalLanding):
 
 
 @pytest.mark.unit
-def test_save_data_file_reuses_same_hash_and_archives_changed_version(landing: LocalLanding):
+def test_save_data_file_reuses_same_hash_and_overwrites_changed_without_archive(landing: LocalLanding):
     task_dir = landing.create_task_dir("日清算采集", "20260115_083000")
     fp = Path(landing.save_data_file(task_dir, "日前出清", "2026-01-14", b"same"))
 
@@ -48,14 +48,15 @@ def test_save_data_file_reuses_same_hash_and_archives_changed_version(landing: L
     landing.save_data_file(task_dir, "日前出清", "2026-01-14", b"changed")
 
     assert fp.read_bytes() == b"changed"
-    versions = list((fp.parent / "_versions").glob("2026-01-14_*.xlsx"))
-    assert len(versions) == 1
-    assert versions[0].read_bytes() == b"same"
+    # 新策略：直接覆盖，不再创建 _versions/ 归档副本
+    assert not (fp.parent / "_versions").exists()
     manifest = json.loads((fp.parent / ".file_versions.json").read_text(encoding="utf-8"))
     record = manifest["files"]["2026-01-14.xlsx"]
     assert len(record["current_sha256"]) == 64
-    assert len(record["versions"]) == 1
-    assert record["versions"][0]["path"].startswith("_versions/")
+    assert len(record["prev_sha256"]) == 64
+    assert record["prev_sha256"] != record["current_sha256"]
+    assert record["overwritten_at"]
+    assert record["overwrite_count"] == 1
 
 
 @pytest.mark.unit

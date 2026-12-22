@@ -13,7 +13,7 @@ from workflow_runner import WorkflowRunner
 
 
 @pytest.mark.unit
-def test_generated_xlsx_reuses_same_hash_and_archives_changed_version(tmp_path):
+def test_generated_xlsx_reuses_same_hash_and_overwrites_changed_without_archive(tmp_path):
     target = tmp_path / "api.xlsx"
 
     WorkflowRunner._save_data_as_xlsx([{"price": 1}], target)
@@ -25,13 +25,16 @@ def test_generated_xlsx_reuses_same_hash_and_archives_changed_version(tmp_path):
 
     WorkflowRunner._save_data_as_xlsx([{"price": 2}], target)
 
-    archived = sorted((tmp_path / "_versions").glob("api_*.xlsx"))
-    assert len(archived) == 1
-    assert archived[0].read_bytes() == first_bytes
+    assert target.read_bytes() != first_bytes
+    assert not (tmp_path / "_versions").exists()
 
     manifest = json.loads((tmp_path / ".file_versions.json").read_text(encoding="utf-8"))
-    assert manifest["files"]["api.xlsx"]["current_sha256"]
-    assert manifest["files"]["api.xlsx"]["versions"][0]["path"].startswith("_versions/")
+    rec = manifest["files"]["api.xlsx"]
+    assert rec["current_sha256"]
+    assert rec["prev_sha256"]
+    assert rec["prev_sha256"] != rec["current_sha256"]
+    assert rec["overwritten_at"]
+    assert rec["overwrite_count"] == 1
 
 
 @pytest.mark.unit
@@ -67,14 +70,17 @@ def test_generated_xlsx_bytes_ignore_save_clock(tmp_path, monkeypatch):
     WorkflowRunner._save_data_as_xlsx([{"price": 1}], target)
 
     assert target.read_bytes() == first_bytes
-    assert not (tmp_path / "_versions").exists()
+    manifest1 = json.loads((tmp_path / ".file_versions.json").read_text(encoding="utf-8"))
+    assert not manifest1["files"]["api.xlsx"].get("overwritten_at")
 
     WorkflowRunner._save_data_as_xlsx([{"price": 2}], target)
-    assert len(list((tmp_path / "_versions").glob("api_*.xlsx"))) == 1
+    assert not (tmp_path / "_versions").exists()
+    manifest2 = json.loads((tmp_path / ".file_versions.json").read_text(encoding="utf-8"))
+    assert manifest2["files"]["api.xlsx"]["overwrite_count"] == 1
 
 
 @pytest.mark.unit
-def test_generated_text_reuses_same_hash_and_archives_changed_version(tmp_path):
+def test_generated_text_reuses_same_hash_and_overwrites_without_archive(tmp_path):
     target = tmp_path / "extracted.json"
 
     WorkflowRunner._save_versioned_text(target, '{"a": 1}')
@@ -85,9 +91,10 @@ def test_generated_text_reuses_same_hash_and_archives_changed_version(tmp_path):
 
     WorkflowRunner._save_versioned_text(target, '{"a": 2}')
 
-    archived = sorted((tmp_path / "_versions").glob("extracted_*.json"))
-    assert len(archived) == 1
-    assert archived[0].read_text(encoding="utf-8") == '{"a": 1}'
+    assert target.read_text(encoding="utf-8") == '{"a": 2}'
+    assert not (tmp_path / "_versions").exists()
+    manifest = json.loads((tmp_path / ".file_versions.json").read_text(encoding="utf-8"))
+    assert manifest["files"]["extracted.json"]["overwrite_count"] == 1
 
 
 @pytest.fixture
@@ -112,11 +119,14 @@ def test_beta_versioned_file_saves_readable_bytes_and_metadata(beta_home):
     source.write_bytes(b"second")
     changed = save_versioned_file(source, target)
     assert target.read_bytes() == b"second"
-    assert changed.archived_path.read_bytes() == b"first"
+    assert changed.overwritten is True
+    assert changed.archived_path is None
+    assert not (target.parent / "_versions").exists()
     manifest = json.loads((target.parent / ".file_versions.json").read_text())
     item = manifest["files"][target.name]
     assert item["current_sha256"] == changed.sha256
-    assert item["versions"][0]["path"] == changed.archived_path.relative_to(target.parent).as_posix()
+    assert item["prev_sha256"] == first.sha256
+    assert item["overwritten_at"]
 
 
 @pytest.mark.parametrize("source_kind", ["external", "symlink", "external_link"])
@@ -202,39 +212,21 @@ def test_beta_versioned_file_preflights_metadata_before_consuming_input(
         assert outside.read_bytes() == b'{"sentinel": true}'
 
 
-@pytest.mark.parametrize("archive_kind", ["directory_link", "selected_leaf_link"])
-def test_beta_versioned_file_rejects_archive_escape_before_replacing_output(
-    beta_home, tmp_path, monkeypatch, archive_kind,
+def test_beta_versioned_file_never_touches_versions_dir_symlink(
+    beta_home, tmp_path,
 ):
-    from spider_gd.core.pipeline import file_versions
-
-    class FixedDatetime(datetime):
-        @classmethod
-        def now(cls):
-            return cls(2026, 11, 12, 1, 2, 3)
-
-    monkeypatch.setattr(file_versions, "datetime", FixedDatetime)
     outside = tmp_path / "outside"
     outside.mkdir()
     version_dir = beta_home / "_versions"
+    version_dir.symlink_to(outside, target_is_directory=True)
     target = beta_home / "report.txt"
     target.write_bytes(b"old")
     source = beta_home / "download.tmp"
     source.write_bytes(b"new")
-    if archive_kind == "directory_link":
-        version_dir.symlink_to(outside, target_is_directory=True)
-    else:
-        version_dir.mkdir()
-        # A safe occupied candidate forces selection of the counter-suffixed leaf.
-        (version_dir / "report_20261112_010203_cba06b5736fa.txt").write_bytes(b"occupied")
-        (version_dir / "report_20261112_010203_cba06b5736fa_1.txt").symlink_to(outside / "archive.txt")
-    with pytest.raises(ValueError, match="测试版"):
-        save_versioned_file(source, target)
-    assert source.read_bytes() == b"new"
-    assert target.read_bytes() == b"old"
+    changed = save_versioned_file(source, target)
+    assert changed.changed and changed.overwritten and changed.archived_path is None
+    assert target.read_bytes() == b"new"
     assert list(outside.iterdir()) == []
-    if archive_kind == "selected_leaf_link":
-        assert (version_dir / "report_20261112_010203_cba06b5736fa_1.txt").is_symlink()
 
 
 def test_beta_versioned_bytes_saves_in_home(beta_home):
@@ -290,7 +282,9 @@ def test_stable_versioned_outputs_keep_external_paths(tmp_path, monkeypatch):
     changed = save_versioned_file(source, target)
     assert first.path == changed.path == target
     assert target.read_bytes() == b"new"
-    assert changed.archived_path.read_bytes() == b"old"
+    assert changed.overwritten is True
+    assert changed.archived_path is None
+    assert not (target.parent / "_versions").exists()
     assert not source.exists()
 
 

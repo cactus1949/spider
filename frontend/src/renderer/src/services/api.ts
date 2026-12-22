@@ -424,7 +424,74 @@ export interface OverviewRow {
   name: string
   lag: number
   date_kind?: string
+  has_completeness_rule?: boolean
   cells: Record<string, OverviewCell>
+}
+
+export type SheetCheckMode = 'required' | 'optional' | 'ignore'
+export type ExcelSheetLayout = 'auto' | 'table_cols' | 'time_matrix_rows' | 'kv_blocks' | 'single_col'
+export type SheetMetricMode = 'exclude' | 'require_only'
+
+export interface CompletenessSheetRule {
+  pattern: string
+  mode: SheetCheckMode
+  layout: ExcelSheetLayout
+  metric_mode: SheetMetricMode
+  required_metrics: string[]
+  ignore_metrics: string[]
+  allow_zero_metrics: string[]
+  allow_zero_default: boolean | null
+}
+
+export interface CompletenessRule {
+  version: number
+  default_sheet_mode: SheetCheckMode
+  sheets: CompletenessSheetRule[]
+}
+
+export interface CompletenessMetricInspect {
+  key: string
+  group: string
+  non_empty: number
+  non_zero: number
+  sample: string
+  raw_state: 'ok' | 'zero' | 'empty' | 'missing'
+  policy: 'check' | 'allow_zero' | 'ignore'
+  passed: boolean
+}
+
+export interface CompletenessSheetInspect {
+  name: string
+  normalized_name: string
+  matched_pattern: string
+  mode: SheetCheckMode
+  auto_layout: ExcelSheetLayout
+  layout: ExcelSheetLayout
+  configured_layout: ExcelSheetLayout
+  allow_zero_default: boolean
+  metric_mode: SheetMetricMode
+  data_rows: number
+  truncated: boolean
+  status: 'ok' | 'partial' | 'empty' | 'ignored'
+  detail: string
+  metrics: CompletenessMetricInspect[]
+  meta?: Record<string, unknown>
+}
+
+export interface CompletenessInspectResponse {
+  ok: boolean
+  status: 'ok' | 'partial' | 'empty'
+  summary: string
+  file_name: string
+  file_path: string
+  total_sheets: number
+  active_sheets: number
+  ignored_sheets: number
+  optional_empty_sheets: number
+  empty_sheets: number
+  partial_sheets: number
+  rule: CompletenessRule
+  sheets_detail: CompletenessSheetInspect[]
 }
 
 export interface OverviewScope {
@@ -1183,6 +1250,39 @@ export const api = {
   },
   clearOverviewCache: () =>
     req<{ status: string; removed: number }>('/api/overview/cache/clear', { method: 'POST' }),
+
+  // ---- Excel 完整度体检规则（仅针对 .xlsx） ----
+  listCompletenessRules: () =>
+    req<{ rules: Record<string, CompletenessRule> }>('/api/completeness-rules'),
+  getCompletenessRule: (indicator: string, label?: string) => {
+    const qs = label ? `?label=${encodeURIComponent(label)}` : ''
+    return req<{
+      indicator: string
+      rule: CompletenessRule
+      is_default: boolean
+      latest_sample: string
+    }>(`/api/completeness-rules/${encodeURIComponent(indicator)}${qs}`)
+  },
+  saveCompletenessRule: (indicator: string, rule: CompletenessRule) =>
+    req<{
+      status: string
+      indicator: string
+      rule: CompletenessRule
+      is_default: boolean
+    }>(`/api/completeness-rules/${encodeURIComponent(indicator)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ rule })
+    }),
+  inspectCompletenessSample: (body: {
+    file_path?: string
+    indicator?: string
+    label?: string
+    rule?: CompletenessRule
+  }) =>
+    req<CompletenessInspectResponse>('/api/completeness-rules/inspect', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
 
   // ---- 高级与运维热配置 ----
   getOpsConfig: () => req<OpsConfigResponse>('/api/ops/config'),

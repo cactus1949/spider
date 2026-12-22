@@ -11,6 +11,7 @@ import {
   DownOutlined,
   DownloadOutlined,
   FileExcelOutlined,
+  FileSearchOutlined,
   FolderOpenOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
@@ -32,6 +33,7 @@ import {
 } from '../services/api'
 import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
 import SchedulePlanPopover from '../components/SchedulePlanPopover'
+import CompletenessRuleModal from '../components/CompletenessRuleModal'
 import './DataOverview.css'
 
 type Density = 'compact' | 'normal' | 'large'
@@ -49,6 +51,7 @@ interface TipState {
   x: number
   y: number
   owner: string
+  isPublic: boolean
   indicator: string
   period: string
   isMonth: boolean
@@ -60,6 +63,7 @@ interface ContextMenuState {
   y: number
   scopeId: string
   ownerName: string
+  isPublic: boolean
   row: OverviewRow
   period: string
   cell: OverviewCell
@@ -181,6 +185,11 @@ export default function DataOverview(): JSX.Element {
   const [cartExpanded, setCartExpanded] = useState(false)
   const [tip, setTip] = useState<TipState | null>(null)
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null)
+  const [ruleModal, setRuleModal] = useState<{
+    indicatorId: string
+    indicatorLabel: string
+    initialFilePath?: string
+  } | null>(null)
   const [packing, setPacking] = useState(false)
   const [packProgress, setPackProgress] = useState<{
     done: number
@@ -732,9 +741,10 @@ export default function DataOverview(): JSX.Element {
     cell: OverviewCell
   ) => {
     setTip({
-      x: Math.min(window.innerWidth - 318, e.clientX + 14),
+      x: Math.min(window.innerWidth - 356, e.clientX + 14),
       y: Math.min(window.innerHeight - 140, e.clientY + 14),
       owner: scope.name,
+      isPublic: scope.kind === 'public' || scope.id === 'public',
       indicator: row.name,
       period,
       isMonth: row.date_kind === 'month',
@@ -774,6 +784,7 @@ export default function DataOverview(): JSX.Element {
       y: Math.min(window.innerHeight - menuH - 8, e.clientY),
       scopeId: scope.id,
       ownerName: scope.name,
+      isPublic: scope.kind === 'public' || scope.id === 'public',
       row,
       period,
       cell
@@ -1478,18 +1489,41 @@ export default function DataOverview(): JSX.Element {
             <thead>
               <tr>
                 <th className="col-ind" rowSpan={2}>
-                  {onlyTodayIssues
-                    ? `今日异常汇总（共 ${todayOverview.issueCount} 项）`
-                    : currentScope === 'all_all'
-                      ? `全部总览（公有 + ${privateScopes.length} 场站）`
-                      : (() => {
-                          const sc = matrix?.scopes.find((s) => s.id === currentScope)
-                          const ret = sc?.retention_days
-                          const retText = ret ? `留 ${ret} 天` : '本地留存'
-                          return currentScope === 'public'
-                            ? `公有指标（外网上传 · ${retText}）`
-                            : `${sc?.name || '私有'} · 指标（${retText}）`
-                        })()}
+                  {(() => {
+                    if (onlyTodayIssues) {
+                      return (
+                        <div className="overview-corner-head">
+                          <span className="overview-corner-title is-issue">今日异常汇总</span>
+                          <span className="overview-corner-meta">共 {todayOverview.issueCount} 项待处理</span>
+                        </div>
+                      )
+                    }
+                    if (currentScope === 'all_all') {
+                      return (
+                        <div className="overview-corner-head">
+                          <span className="overview-corner-title">全部总览</span>
+                          <span className="overview-corner-meta">公有 + {privateScopes.length} 场站</span>
+                        </div>
+                      )
+                    }
+                    const sc = matrix?.scopes.find((s) => s.id === currentScope)
+                    const ret = sc?.retention_days
+                    const retText = ret ? `留 ${ret} 天` : '本地留存'
+                    if (currentScope === 'public') {
+                      return (
+                        <div className="overview-corner-head">
+                          <span className="overview-corner-title is-public">公有指标</span>
+                          <span className="overview-corner-meta">外网上传 · {retText}</span>
+                        </div>
+                      )
+                    }
+                    return (
+                      <div className="overview-corner-head">
+                        <span className="overview-corner-title is-public">{sc?.name || '私有'}</span>
+                        <span className="overview-corner-meta">私有指标 · {retText}</span>
+                      </div>
+                    )
+                  })()}
                 </th>
                 {monthGroups.map((g, gi) => (
                   <FragmentMonthHeader key={g.monthKey} group={g} withGap={gi > 0} />
@@ -1528,6 +1562,12 @@ export default function DataOverview(): JSX.Element {
                     onMouseEnter={onCellMouseEnter}
                     onMouseLeave={() => setTip(null)}
                     onContextMenu={onCellContextMenu}
+                    onOpenRule={(row) =>
+                      setRuleModal({
+                        indicatorId: row.id,
+                        indicatorLabel: row.name
+                      })
+                    }
                   />
                 ))
               )}
@@ -1539,9 +1579,10 @@ export default function DataOverview(): JSX.Element {
       {/* 跟随鼠标的轻量 Tooltip */}
       {tip && !ctxMenu && (
         <div className="overview-tooltip" style={{ left: tip.x, top: tip.y }}>
-          <div style={{ fontWeight: 600 }}>{tip.indicator}</div>
+          <div className="overview-tooltip-title">
+            {tip.isPublic ? '公有' : tip.owner} - {tip.indicator}
+          </div>
           <div className="overview-tooltip-sub">
-            {(onlyTodayIssues || currentScope === 'all_all') ? `${tip.owner} · ` : ''}
             {tip.isMonth ? `${tip.period}（月度）` : tip.period} · {statusLabel(tip.cell.status)}
             {tip.cell.updated_today ? ' · 今日已覆盖' : ''}
           </div>
@@ -1564,9 +1605,10 @@ export default function DataOverview(): JSX.Element {
           onClick={(e) => e.stopPropagation()}
         >
           <div className="overview-ctx-header">
-            <div className="overview-ctx-title" title={ctxMenu.row.name}>{ctxMenu.row.name}</div>
+            <div className="overview-ctx-title" title={`${ctxMenu.isPublic ? '公有' : ctxMenu.ownerName} - ${ctxMenu.row.name}`}>
+              {ctxMenu.isPublic ? '公有' : ctxMenu.ownerName} - {ctxMenu.row.name}
+            </div>
             <div className="overview-ctx-sub">
-              {(onlyTodayIssues || currentScope === 'all_all') ? `${ctxMenu.ownerName} · ` : ''}
               {ctxMenu.row.date_kind === 'month' ? `${ctxMenu.period}（月度）` : ctxMenu.period}
             </div>
           </div>
@@ -1637,6 +1679,21 @@ export default function DataOverview(): JSX.Element {
               <ReloadOutlined /> 恢复自动补采
             </button>
           )}
+          <button
+            type="button"
+            className="overview-ctx-item"
+            onClick={() => {
+              const target = ctxMenu
+              setCtxMenu(null)
+              setRuleModal({
+                indicatorId: target.row.id,
+                indicatorLabel: target.row.name,
+                initialFilePath: target.cell.file_path
+              })
+            }}
+          >
+            <FileSearchOutlined /> 配置 Excel 体检规则
+          </button>
           <button
             type="button"
             className="overview-ctx-item"
@@ -1959,6 +2016,16 @@ export default function DataOverview(): JSX.Element {
           void loadBuiltinSchedule()
         }}
       />
+      <CompletenessRuleModal
+        open={Boolean(ruleModal)}
+        indicatorId={ruleModal?.indicatorId || ''}
+        indicatorLabel={ruleModal?.indicatorLabel || ''}
+        initialFilePath={ruleModal?.initialFilePath}
+        onCancel={() => setRuleModal(null)}
+        onSaved={() => {
+          void loadRange(range.start, range.end, 'replace')
+        }}
+      />
     </div>
   )
 }
@@ -2014,7 +2081,8 @@ function FragmentScopeRows({
   onMouseDown,
   onMouseEnter,
   onMouseLeave,
-  onContextMenu
+  onContextMenu,
+  onOpenRule
 }: {
   scope: OverviewScope
   rows: OverviewRow[]
@@ -2048,14 +2116,24 @@ function FragmentScopeRows({
     period: string,
     cell: OverviewCell
   ) => void
+  onOpenRule: (row: OverviewRow) => void
 }): JSX.Element {
   return (
     <>
       {showGroupHeader && (
-        <tr className="overview-group-row">
+        <tr className={`overview-group-row${scope.kind === 'public' || scope.id === 'public' ? ' is-public' : ' is-private'}`}>
           <td className="col-ind">
-            {scope.slot ? `0${scope.slot} ` : ''}
-            {scope.name}
+            <div className="overview-group-label">
+              {scope.kind === 'public' || scope.id === 'public' ? (
+                <span className="overview-group-badge is-public">公有</span>
+              ) : (
+                <span className="overview-group-badge is-private">
+                  {scope.slot ? String(scope.slot).padStart(2, '0') : '站'}
+                </span>
+              )}
+              <span className="overview-group-title" title={scope.name}>{scope.name}</span>
+              <span className="overview-group-count">{rows.length}</span>
+            </div>
           </td>
           <td className="group-fill" colSpan={Math.max(1, totalColumns - 1)} />
         </tr>
@@ -2067,9 +2145,24 @@ function FragmentScopeRows({
             <td className="col-ind">
               <div className="overview-ind-wrap">
                 <span className="overview-ind-name" title={row.name}>{row.name}</span>
-                <span className={`overview-ind-lag${isMonth ? ' month' : row.lag > 0 ? ' pos' : ''}`}>
-                  {formatOffsetLabel(row.lag, row.date_kind)}
-                </span>
+                <div className="overview-ind-right">
+                  <Tooltip title={row.has_completeness_rule ? '已配置 Excel 体检规则（点击编辑）' : '配置 Excel 体检规则'}>
+                    <button
+                      type="button"
+                      className={`overview-ind-rule-btn${row.has_completeness_rule ? ' active' : ''}`}
+                      aria-label={`配置 ${row.name} 的 Excel 体检规则`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onOpenRule(row)
+                      }}
+                    >
+                      <FileSearchOutlined />
+                    </button>
+                  </Tooltip>
+                  <span className={`overview-ind-lag${isMonth ? ' month' : row.lag > 0 ? ' pos' : ''}`}>
+                    {formatOffsetLabel(row.lag, row.date_kind)}
+                  </span>
+                </div>
               </div>
             </td>
             {monthGroups.map((g, gi) => (

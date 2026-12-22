@@ -1081,13 +1081,7 @@ class WorkflowRunner:
         return rendered
 
     def _keep_download(self, source: Path, dest: Path):
-        """保存下载结果。自定义命名重名时直接覆盖，工作流命名仍保留版本。"""
-        if self._overwrite_current:
-            from spider_gd.core.custom_filename import overwrite_file
-            from spider_gd.core.pipeline.file_versions import VersionedSaveResult
-
-            overwrite_file(source, dest)
-            return VersionedSaveResult(path=dest, sha256="", changed=True)
+        """保存下载结果：统一走哈希去重 + 防降级保护 + 直接原地覆盖（不再留 _versions 副本）。"""
         return save_versioned_file(source, dest)
 
     def _resolve_save_path(self, save_as: str, default_name: str = "output.xlsx") -> Path:
@@ -5404,8 +5398,12 @@ class WorkflowRunner:
                 notice_id=notice_id,
             )
             self._note_file("saved", save_path)
-            if result.reused_existing:
+            if result.downgrade_blocked:
+                logger.warning("  {} → {}", result.downgrade_reason, save_path)
+            elif result.reused_existing:
                 logger.success("  运行日报附件未变化 → {}", save_path)
+            elif result.overwritten:
+                logger.success("  运行日报附件已覆盖更新 → {}", save_path)
             else:
                 logger.success("  运行日报附件已下载 → {}", save_path)
             index += 1
@@ -5689,10 +5687,12 @@ class WorkflowRunner:
                 size=save_path.stat().st_size,
             )
             self._note_file("saved", save_path)
-            if result.reused_existing:
+            if result.downgrade_blocked:
+                logger.warning("  {} → {}", result.downgrade_reason, save_path)
+            elif result.reused_existing:
                 logger.success("  导出成功（文件未变化）→ {}", save_path)
-            elif result.archived_path:
-                logger.success("  导出成功（已保留旧版本 {}）→ {}", result.archived_path, save_path)
+            elif result.overwritten:
+                logger.success("  导出成功（已直接覆盖更新）→ {}", save_path)
             else:
                 logger.success("  导出成功 → {}", save_path)
         except Exception as exc:
@@ -5870,10 +5870,7 @@ class WorkflowRunner:
                     raise WorkflowExecutionError("API 工作簿没有符合当前配置的数据表")
             finally:
                 wb.close()
-            if self._overwrite_current:
-                save_path.write_bytes(raw)
-            else:
-                save_versioned_bytes(save_path, raw)
+            save_versioned_bytes(save_path, raw)
             return
         try:
             data = json.loads(raw.decode("utf-8-sig"))
@@ -5888,12 +5885,9 @@ class WorkflowRunner:
     def _save_versioned_text(
         save_path: Path, text: str, encoding: str = "utf-8", *, overwrite: bool = False,
     ) -> None:
+        _ = overwrite  # 统一走哈希跳过 + 原地直接覆盖 + 清单记录，不保留 _versions 副本
         save_path = validate_write_path(save_path, "工作流文本输出文件")
         data = text.encode(encoding)
-        if overwrite:
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            save_path.write_bytes(data)
-            return
         save_versioned_bytes(save_path, data)
 
     @staticmethod
@@ -5929,6 +5923,7 @@ class WorkflowRunner:
 
     @staticmethod
     def _save_workbook_versioned(save_path: Path, wb, *, overwrite: bool = False) -> None:
+        _ = overwrite  # 统一走哈希跳过 + 防降级保护 + 原地直接覆盖
         save_path = validate_write_path(save_path, "工作流工作簿输出文件")
         tmp_path = validate_write_path(
             save_path.parent / f".{save_path.stem}.{time.time_ns()}{save_path.suffix or '.xlsx'}",
@@ -5936,11 +5931,9 @@ class WorkflowRunner:
         )
         save_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path.write_bytes(WorkflowRunner._deterministic_workbook_bytes(wb))
-        if overwrite:
-            from spider_gd.core.custom_filename import overwrite_file
-            overwrite_file(tmp_path, save_path)
-            return
-        save_versioned_file(tmp_path, save_path)
+        res = save_versioned_file(tmp_path, save_path)
+        if res.downgrade_blocked:
+            logger.warning("  {} → {}", res.downgrade_reason, save_path)
 
     @staticmethod
     def _save_data_as_xlsx(data: Any, save_path: Path, *, overwrite: bool = False) -> None:

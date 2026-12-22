@@ -210,6 +210,14 @@ export function registerFileIpc(): void {
     return r.canceled ? null : r.filePaths[0]
   })
 
+  ipcMain.handle('dialog:pick-file-path', async (_e, filters?: { name: string; extensions: string[] }[]) => {
+    const r = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: filters || [{ name: 'Excel 工作簿', extensions: ['xlsx'] }]
+    })
+    return r.canceled || r.filePaths.length === 0 ? null : r.filePaths[0]
+  })
+
   ipcMain.handle('dialog:pick-file', async (_e, filters: { name: string; extensions: string[] }[]) => {
     const r = await dialog.showOpenDialog({
       properties: ['openFile'],

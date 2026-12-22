@@ -37,13 +37,15 @@ import {
   DoubleRightOutlined,
   CopyOutlined,
   EyeInvisibleOutlined,
-  CalendarOutlined
+  CalendarOutlined,
+  FileSearchOutlined
 } from '@ant-design/icons'
-import { api, backendUrl, cancelBrowserRun, settingsStore, type WorkflowInfo, type WorkflowDetail, type WorkflowGroup, type WorkflowOutput } from '../services/api'
+import { api, backendUrl, cancelBrowserRun, settingsStore, type CompletenessRule, type WorkflowInfo, type WorkflowDetail, type WorkflowGroup, type WorkflowOutput } from '../services/api'
 import { createDownloadLedger, showExecutionResult } from '../services/executionResult'
 import { filterWorkflowTree, workflowTree, workflowPath, type WorkflowNode } from '../components/workflowTree'
 import { formatDOffset } from '../components/DateWindowSlider'
 import DateProfileModal, { describeProfile, type DateProfileChoice } from '../components/DateProfileModal'
+import CompletenessRuleModal, { describeCompletenessRule } from '../components/CompletenessRuleModal'
 
 const { TextArea } = Input
 const { Text } = Typography
@@ -192,6 +194,8 @@ export default function Indicators(): JSX.Element {
   const [profileBusy, setProfileBusy] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const [profileOutputs, setProfileOutputs] = useState<WorkflowOutput[]>([])
+  const [completenessRules, setCompletenessRules] = useState<Record<string, CompletenessRule>>({})
+  const [completenessModalOpen, setCompletenessModalOpen] = useState(false)
 
   // 浏览器共享模式
   const [browserRunning, setBrowserRunning] = useState(false)
@@ -226,9 +230,14 @@ export default function Indicators(): JSX.Element {
   // ---- 加载工作流列表 ----
   const loadList = useCallback(async () => {
     try {
-      const [list, groupList] = await Promise.all([api.listWorkflows(), api.listWorkflowGroups()])
+      const [list, groupList, rulesRes] = await Promise.all([
+        api.listWorkflows(),
+        api.listWorkflowGroups(),
+        api.listCompletenessRules().catch(() => ({ rules: {} }))
+      ])
       setWorkflows(list)
       setGroups(groupList)
+      setCompletenessRules(rulesRes.rules || {})
       if (localStorage.getItem('workflow-open-groups') === null) setOpenGroups(groupList.filter((group) => !group.parent_id).map((group) => group.id))
     } catch {
       message.error('加载工作流列表失败')
@@ -970,6 +979,9 @@ steps:
             {detail?.type !== 'login' && (() => {
               const looped = profileOutputs.filter((output) => output.in_loop)
               const own = dateKind === 'day' ? looped.filter((output) => output.window).length : 0
+              const curIndRule =
+                (selected ? completenessRules[selected] : undefined) ||
+                (detail?.label ? completenessRules[detail.label] : undefined)
               return (
                 <div className="indicator-profile-bar">
                   <span className="indicator-profile-label"><CalendarOutlined />日期范围</span>
@@ -978,6 +990,11 @@ steps:
                     <EditOutlined style={{ color: '#a0a6ad' }} />
                   </Button>
                   {own > 0 && <Tag color="blue" bordered={false}>{own}/{looped.length} 个导出单独配</Tag>}
+                  <span className="indicator-profile-label" style={{ marginLeft: 8 }}><FileSearchOutlined />Excel 体检</span>
+                  <Button onClick={() => setCompletenessModalOpen(true)}>
+                    {describeCompletenessRule(curIndRule)}
+                    <EditOutlined style={{ color: curIndRule ? '#1677ff' : '#a0a6ad' }} />
+                  </Button>
                   <span className="indicator-profile-hint">直接执行时的默认范围，改完记得保存</span>
                 </div>
               )
@@ -988,6 +1005,22 @@ steps:
               onCancel={() => setProfileOpen(false)}
               onOk={applyProfile}
             />
+            {selected && detail?.type !== 'login' && (
+              <CompletenessRuleModal
+                open={completenessModalOpen}
+                indicatorId={selected}
+                indicatorLabel={detail?.label || selected}
+                onCancel={() => setCompletenessModalOpen(false)}
+                onSaved={({ indicator, rule, isDefault }) => {
+                  setCompletenessRules((prev) => {
+                    const next = { ...prev }
+                    if (isDefault) delete next[indicator]
+                    else next[indicator] = rule
+                    return next
+                  })
+                }}
+              />
+            )}
 
             {/* 主内容区 */}
             {stepView && detail ? (

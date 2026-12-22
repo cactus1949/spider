@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from spider_gd.core.dates import normalize_indicator_windows, read_date_profile
+from spider_gd.core.excel_completeness import (
+    analyze_xlsx_workbook,
+    load_completeness_rules,
+    resolve_indicator_rule,
+    rule_signature,
+)
 from spider_gd.core.output_paths import sanitize_segment
 from spider_gd.core.station_profile import parse_station_profiles
 from spider_gd.core.ukey_plan import configured_station_mode, configured_ukey_ids
@@ -33,8 +39,8 @@ _ZERO_TOKENS = {"", "0", "0.0", "0.00", "0.000", "0.0000", "-", "--", "—", "no
 _IGNORED_DIRS = {"_versions", "_failures", "_stable_delivery", ".git", "__pycache__"}
 _ALLOWED_EXTS = {".xlsx", ".xls", ".csv", ".pdf", ".zip"}
 
-# (path_str, mtime_ns, size) -> inspection dict
-_INSPECT_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+# (path_str, mtime_ns, size, rule_sig) -> inspection dict
+_INSPECT_CACHE: dict[tuple[str, int, int, str], dict[str, Any]] = {}
 _MAX_CACHE_ENTRIES = 2048
 
 
@@ -84,125 +90,27 @@ def _read_version_meta(file_path: Path, today: date) -> dict[str, Any]:
 
     cur_hash = str(item.get("current_sha256") or "")[:12]
     updated_at = str(item.get("updated_at") or "")
+    overwritten_at = str(item.get("overwritten_at") or "")
     versions = item.get("versions") if isinstance(item.get("versions"), list) else []
-    prev_hash = str(versions[-1].get("sha256") or "")[:12] if versions and isinstance(versions[-1], dict) else ""
-    updated_today = bool(versions) and updated_at.startswith(today.isoformat())
+    prev_hash = str(item.get("prev_sha256") or "")[:12]
+    if not prev_hash and versions and isinstance(versions[-1], dict):
+        prev_hash = str(versions[-1].get("sha256") or "")[:12]
+    today_iso = today.isoformat()
+    updated_today = (
+        overwritten_at.startswith(today_iso)
+        or (bool(versions) and updated_at.startswith(today_iso))
+    )
+    overwrite_count = int(item.get("overwrite_count") or len(versions) or 0)
     return {
         "hash": cur_hash,
         "updated_today": updated_today,
-        "versions_count": len(versions),
+        "versions_count": overwrite_count,
         "prev_hash": prev_hash,
     }
 
 
-def _inspect_xlsx(path: Path) -> dict[str, Any]:
-    import openpyxl
-
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    try:
-        sheet_names = list(wb.sheetnames)
-        if not sheet_names:
-            return {
-                "status": "empty",
-                "summary": "工作簿无任何 Sheet",
-                "inspect": [{"sheet": "工作簿", "status": "empty", "detail": "0 个 Sheet"}],
-            }
-
-        inspect_rows: list[dict[str, str]] = []
-        non_empty_sheets = 0
-        empty_sheets = 0
-        partial_sheets = 0
-
-        for sname in sheet_names:
-            ws = wb[sname]
-            headers: list[str] = []
-            col_non_empty: list[int] = []
-            col_meaningful: list[int] = []
-            data_rows = 0
-
-            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
-                if r_idx > 600:
-                    break
-                vals = list(row)
-                if not any(_is_non_empty_cell(v) for v in vals):
-                    continue
-                if not headers:
-                    headers = [str(v).strip() if v is not None else f"列{i + 1}" for i, v in enumerate(vals)]
-                    col_non_empty = [0] * len(headers)
-                    col_meaningful = [0] * len(headers)
-                    continue
-
-                data_rows += 1
-                if len(vals) > len(col_non_empty):
-                    extra = len(vals) - len(col_non_empty)
-                    col_non_empty.extend([0] * extra)
-                    col_meaningful.extend([0] * extra)
-                    headers.extend([f"列{len(headers) + i + 1}" for i in range(extra)])
-                for c_idx, cell_val in enumerate(vals):
-                    if _is_non_empty_cell(cell_val):
-                        col_non_empty[c_idx] += 1
-                    if _is_meaningful_cell(cell_val):
-                        col_meaningful[c_idx] += 1
-
-            if data_rows == 0:
-                empty_sheets += 1
-                inspect_rows.append({"sheet": sname, "status": "empty", "detail": "仅含表头，0 行数据"})
-                continue
-
-            # 跳过第一列（通常是时刻/日期/序号/场站名），检查其余数据列是否存在全空/全0列
-            data_col_indices = list(range(1, len(headers))) if len(headers) > 1 else [0]
-            meaningful_cols = [i for i in data_col_indices if col_meaningful[i] > 0]
-            empty_cols = [headers[i] for i in data_col_indices if col_meaningful[i] == 0 and headers[i]]
-
-            if not meaningful_cols:
-                empty_sheets += 1
-                inspect_rows.append({
-                    "sheet": sname,
-                    "status": "empty",
-                    "detail": f"{data_rows} 行骨架存在，但数值列全空或全 0",
-                })
-            elif empty_cols:
-                partial_sheets += 1
-                non_empty_sheets += 1
-                shown = "、".join(empty_cols[:4]) + (" 等" if len(empty_cols) > 4 else "")
-                inspect_rows.append({
-                    "sheet": sname,
-                    "status": "empty",
-                    "detail": f"{len(meaningful_cols)}/{len(data_col_indices)} 列有值；空/全0列：{shown}",
-                })
-            else:
-                non_empty_sheets += 1
-                inspect_rows.append({
-                    "sheet": sname,
-                    "status": "ok",
-                    "detail": f"{data_rows} 行有效数据，全部数值列非空",
-                })
-
-        total = len(sheet_names)
-        if non_empty_sheets == 0:
-            return {
-                "status": "empty",
-                "summary": f"{total} 个 Sheet 均为空表头或全 0",
-                "inspect": inspect_rows[:12],
-            }
-        if empty_sheets > 0 or partial_sheets > 0:
-            parts: list[str] = []
-            if empty_sheets:
-                parts.append(f"{empty_sheets}/{total} 个 Sheet 为空")
-            if partial_sheets:
-                parts.append(f"{partial_sheets} 个 Sheet 存在空指标列")
-            return {
-                "status": "partial",
-                "summary": "，".join(parts),
-                "inspect": inspect_rows[:12],
-            }
-        return {
-            "status": "ok",
-            "summary": "",
-            "inspect": inspect_rows[:12],
-        }
-    finally:
-        wb.close()
+def _inspect_xlsx(path: Path, *, rule: dict[str, Any] | None = None) -> dict[str, Any]:
+    return analyze_xlsx_workbook(path, rule=rule, include_details=False)
 
 
 def _inspect_csv(path: Path) -> dict[str, Any]:
@@ -264,7 +172,7 @@ def clear_inspect_memory_cache() -> None:
     _INSPECT_CACHE.clear()
 
 
-def _inspect_xls(path: Path, file_size: int) -> dict[str, Any]:
+def _inspect_xls(path: Path, file_size: int, *, rule: dict[str, Any] | None = None) -> dict[str, Any]:
     """校验传统 .xls 文件头魔数并识别被错误 HTML/JSON 覆盖的坏文件。"""
     head = path.read_bytes()[:512]
     head_l = head.lstrip().lower()
@@ -278,7 +186,7 @@ def _inspect_xls(path: Path, file_size: int) -> dict[str, Any]:
     is_zip = head.startswith(b"PK\x03\x04")
     if is_zip:
         try:
-            return _inspect_xlsx(path)
+            return _inspect_xlsx(path, rule=rule)
         except Exception:
             pass
     if not is_ole2 and not is_zip:
@@ -305,19 +213,26 @@ def inspect_file_completeness(
     *,
     today: date | None = None,
     state_store: Any = None,
+    rule: dict[str, Any] | None = None,
+    ext_override: str = "",
+    use_cache: bool = True,
 ) -> dict[str, Any]:
-    """对单个本地数据文件做轻量完整度体检，结果按 (path, mtime_ns, size) 做内存+SQLite 双层缓存。"""
+    """对单个本地数据文件做轻量完整度体检，结果按 (path, mtime_ns, size, rule_sig) 做内存+SQLite 双层缓存。"""
     p = Path(path)
     today = today or date.today()
     if not p.exists() or not p.is_file():
         return {"status": "miss", "summary": "本地无文件", "inspect": [], "size": 0, "hash": "", "updated_today": False}
 
     st = p.stat()
-    cache_key = (str(p), st.st_mtime_ns, st.st_size)
-    cached = _INSPECT_CACHE.get(cache_key)
-    if cached is None and state_store is not None and hasattr(state_store, "get_file_inspect_cache"):
+    ext = (ext_override or p.suffix).lower()
+    r_sig = rule_signature(rule) if ext in (".xlsx", ".xls") else ""
+    cache_key = (str(p), st.st_mtime_ns, st.st_size, r_sig)
+    db_path_key = str(p) if not r_sig else f"{p}::rule={r_sig}"
+
+    cached = _INSPECT_CACHE.get(cache_key) if (use_cache and not ext_override) else None
+    if cached is None and use_cache and not ext_override and state_store is not None and hasattr(state_store, "get_file_inspect_cache"):
         try:
-            db_hit = state_store.get_file_inspect_cache(str(p), st.st_mtime_ns, st.st_size)
+            db_hit = state_store.get_file_inspect_cache(db_path_key, st.st_mtime_ns, st.st_size)
             if db_hit and db_hit.get("status"):
                 cached = db_hit
                 if len(_INSPECT_CACHE) >= _MAX_CACHE_ENTRIES:
@@ -326,7 +241,6 @@ def inspect_file_completeness(
         except Exception:
             cached = None
     if cached is None:
-        ext = p.suffix.lower()
         if st.st_size == 0:
             res: dict[str, Any] = {
                 "status": "empty",
@@ -335,20 +249,20 @@ def inspect_file_completeness(
             }
         elif ext == ".xlsx":
             try:
-                res = _inspect_xlsx(p)
+                res = _inspect_xlsx(p, rule=rule)
             except Exception as exc:
                 res = {
-                    "status": "partial",
-                    "summary": f"表格解析异常：{exc}",
+                    "status": "empty",
+                    "summary": f"表格损坏或解析失败：{exc}",
                     "inspect": [{"sheet": p.name, "status": "empty", "detail": str(exc)}],
                 }
         elif ext == ".xls":
             try:
-                res = _inspect_xls(p, st.st_size)
+                res = _inspect_xls(p, st.st_size, rule=rule)
             except Exception as exc:
                 res = {
-                    "status": "partial",
-                    "summary": f"XLS 读取异常：{exc}",
+                    "status": "empty",
+                    "summary": f"XLS 损坏或读取失败：{exc}",
                     "inspect": [{"sheet": p.name, "status": "empty", "detail": str(exc)}],
                 }
         elif ext == ".csv":
@@ -356,8 +270,8 @@ def inspect_file_completeness(
                 res = _inspect_csv(p)
             except Exception as exc:
                 res = {
-                    "status": "partial",
-                    "summary": f"CSV 解析异常：{exc}",
+                    "status": "empty",
+                    "summary": f"CSV 解析失败：{exc}",
                     "inspect": [{"sheet": p.name, "status": "empty", "detail": str(exc)}],
                 }
         elif ext == ".pdf":
@@ -379,8 +293,8 @@ def inspect_file_completeness(
                     }
             except Exception as exc:
                 res = {
-                    "status": "partial",
-                    "summary": f"PDF 读取异常：{exc}",
+                    "status": "empty",
+                    "summary": f"PDF 读取失败：{exc}",
                     "inspect": [{"sheet": p.name, "status": "empty", "detail": str(exc)}],
                 }
         elif ext == ".zip":
@@ -408,8 +322,8 @@ def inspect_file_completeness(
                         }
             except Exception as exc:
                 res = {
-                    "status": "partial",
-                    "summary": f"ZIP 解析异常：{exc}",
+                    "status": "empty",
+                    "summary": f"ZIP 解析失败：{exc}",
                     "inspect": [{"sheet": p.name, "status": "empty", "detail": str(exc)}],
                 }
         else:
@@ -418,17 +332,18 @@ def inspect_file_completeness(
                 "summary": "",
                 "inspect": [{"sheet": p.name, "status": "ok", "detail": f"{st.st_size} 字节"}],
             }
-        if len(_INSPECT_CACHE) >= _MAX_CACHE_ENTRIES:
-            _INSPECT_CACHE.clear()
-        _INSPECT_CACHE[cache_key] = res
-        if state_store is not None and hasattr(state_store, "upsert_file_inspect_cache"):
-            try:
-                state_store.upsert_file_inspect_cache(
-                    str(p), st.st_mtime_ns, st.st_size,
-                    res["status"], res.get("summary", ""), res.get("inspect", []),
-                )
-            except Exception:
-                pass
+        if use_cache and not ext_override:
+            if len(_INSPECT_CACHE) >= _MAX_CACHE_ENTRIES:
+                _INSPECT_CACHE.clear()
+            _INSPECT_CACHE[cache_key] = res
+            if state_store is not None and hasattr(state_store, "upsert_file_inspect_cache"):
+                try:
+                    state_store.upsert_file_inspect_cache(
+                        db_path_key, st.st_mtime_ns, st.st_size,
+                        res["status"], res.get("summary", ""), res.get("inspect", []),
+                    )
+                except Exception:
+                    pass
         cached = res
 
     ver = _read_version_meta(p, today)
@@ -473,6 +388,7 @@ def _scan_download_roots(roots: list[Path]) -> list[IndexedFile]:
             low_name = p.name.lower()
             if (
                 p.name.startswith(".")
+                or p.name.startswith("~$")
                 or low_name.endswith((".crdownload", ".part", ".tmp"))
                 or p.suffix.lower() not in _ALLOWED_EXTS
             ):
@@ -632,6 +548,7 @@ def preview_overview_file(
 
             for sname in names:
                 ws = wb[sname]
+                ws.reset_dimensions()
                 headers: list[str] = []
                 col_meaningful: list[int] = []
                 preview_rows: list[list[str]] = []
@@ -645,7 +562,9 @@ def preview_overview_file(
                             active_truncated = True
                         break
                     vals = list(row)[:max_cols]
-                    if not any(_is_non_empty_cell(v) for v in vals):
+                    while vals and not _is_non_empty_cell(vals[-1]):
+                        vals.pop()
+                    if not vals:
                         continue
                     if not headers:
                         headers = [str(v).strip() if v is not None and str(v).strip() else f"列{i + 1}" for i, v in enumerate(vals)]
@@ -901,6 +820,7 @@ def build_overview_matrix(
 
     ops_cfg = load_runtime_ops_config(state_store)
     alias_map = ops_cfg.indicator_file_aliases
+    completeness_rules = load_completeness_rules(state_store)
 
     cooldown_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     if state_store is not None and hasattr(state_store, "list_gap_cooldowns"):
@@ -986,6 +906,7 @@ def build_overview_matrix(
             lag = int(ind["lag"])
             date_kind = str(ind["date_kind"])
             ind_aliases = _aliases_for(ind)
+            ind_rule = resolve_indicator_rule(completeness_rules, ind["id"], ind["name"])
             cells: dict[str, dict[str, Any]] = {}
             if date_kind == "month":
                 cutoff_ym = _shift_month(today, lag)
@@ -1018,7 +939,12 @@ def build_overview_matrix(
                             "inspect": [{"sheet": ind["name"], "status": "miss", "detail": f"本地未找到 {mk} 月度文件"}],
                         }
                     else:
-                        cell_val = inspect_file_completeness(matched.path, today=today, state_store=state_store)
+                        cell_val = inspect_file_completeness(
+                            matched.path,
+                            today=today,
+                            state_store=state_store,
+                            rule=ind_rule,
+                        )
                     cells[mk] = _apply_cooldown(sid, ind, mk, cell_val)
             else:
                 cutoff_date = today + timedelta(days=lag)
@@ -1051,7 +977,12 @@ def build_overview_matrix(
                             "inspect": [{"sheet": ind["name"], "status": "miss", "detail": "本地未找到对应日期文件"}],
                         }
                     else:
-                        cell_val = inspect_file_completeness(matched.path, today=today, state_store=state_store)
+                        cell_val = inspect_file_completeness(
+                            matched.path,
+                            today=today,
+                            state_store=state_store,
+                            rule=ind_rule,
+                        )
                     cells[d_str] = _apply_cooldown(sid, ind, d_str, cell_val)
             rows_out.append({
                 "id": ind["id"],
@@ -1059,6 +990,7 @@ def build_overview_matrix(
                 "lag": lag,
                 "date_kind": date_kind,
                 "task_id": ind["task_id"],
+                "has_completeness_rule": bool(ind_rule),
                 "cells": cells,
             })
         # 首页矩阵按维度顺序排列：日 → 周 → 月 → 年（同维度保持原配置顺序）
@@ -1262,6 +1194,64 @@ def iter_pack_overview_files(
         "output": str(zip_path),
         "error": "",
     }
+
+
+def find_latest_indicator_excel(
+    state_store: Any,
+    indicator_id: str,
+    indicator_name: str = "",
+    *,
+    default_download_dir: str = "",
+) -> Path | None:
+    """在本地下载目录中查找指定指标最新的一份 .xlsx 文件，用于体检规则弹窗一键自动加载样本。"""
+    from spider_gd.core.runtime_ops import load_runtime_ops_config
+
+    roots: list[Path] = []
+    getter = getattr(state_store, "get_setting", None)
+    configured_dl = str(getter("downloadDir") or "").strip() if callable(getter) else ""
+    dl_root = configured_dl or default_download_dir
+    if dl_root:
+        roots.append(Path(dl_root))
+    task_configs = state_store.list_task_configs() if hasattr(state_store, "list_task_configs") else []
+    for task in task_configs:
+        custom_dir = str(task.get("download_dir") or "").strip()
+        if custom_dir:
+            roots.append(Path(custom_dir))
+
+    indexed = [f for f in _scan_download_roots(roots) if f.path.suffix.lower() == ".xlsx"]
+    if not indexed:
+        return None
+
+    ops_cfg = load_runtime_ops_config(state_store)
+    alias_map = ops_cfg.indicator_file_aliases
+    extra_aliases: list[str] = []
+    for k in (indicator_id, indicator_name):
+        if k and k in alias_map:
+            extra_aliases.extend(alias_map[k])
+
+    kws: list[str] = []
+    for cand in (indicator_name, indicator_id):
+        if cand:
+            for kw in _indicator_keywords(cand, extra_aliases=extra_aliases):
+                if kw not in kws:
+                    kws.append(kw)
+    if not kws:
+        return None
+
+    best: tuple[int, float, Path] | None = None
+    for f in indexed:
+        score = 0
+        for kw in kws:
+            if kw in f.name_norm:
+                score += 10 + len(kw)
+            elif kw in f.rel_norm:
+                score += 4 + len(kw)
+        if score <= 0:
+            continue
+        rank = (score, f.mtime, f.path)
+        if best is None or (rank[0], rank[1]) > (best[0], best[1]):
+            best = rank
+    return best[2] if best else None
 
 
 def pack_overview_files(

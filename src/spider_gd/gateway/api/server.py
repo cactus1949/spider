@@ -5289,6 +5289,130 @@ def create_app(
         removed = service._ctx.state_store.clear_file_inspect_cache()
         return {"status": "ok", "removed": removed}
 
+    @app.get("/api/completeness-rules")
+    async def list_completeness_rules_api() -> dict[str, Any]:
+        """获取所有指标已配置的 Excel 完整度体检规则。"""
+        from spider_gd.core.excel_completeness import load_completeness_rules
+
+        rules = load_completeness_rules(service._ctx.state_store)
+        return {"rules": rules}
+
+    @app.get("/api/completeness-rules/{indicator:path}")
+    async def get_completeness_rule_api(indicator: str, label: str = "") -> dict[str, Any]:
+        """读取单个指标的 Excel 体检规则，并尝试查找本地最新样本文件。"""
+        from spider_gd.core.excel_completeness import (
+            is_default_rule,
+            load_completeness_rules,
+            normalize_completeness_rule,
+            resolve_indicator_rule,
+        )
+        from spider_gd.core.overview_matrix import find_latest_indicator_excel
+
+        store = service._ctx.state_store
+        rules_map = load_completeness_rules(store)
+        raw_rule = resolve_indicator_rule(rules_map, indicator, label)
+        rule = normalize_completeness_rule(raw_rule)
+        default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+        sample_path = await asyncio.to_thread(
+            find_latest_indicator_excel,
+            store,
+            indicator,
+            label or indicator,
+            default_download_dir=default_dl,
+        )
+        return {
+            "indicator": indicator,
+            "rule": rule,
+            "is_default": is_default_rule(rule),
+            "latest_sample": str(sample_path) if sample_path else "",
+        }
+
+    @app.put("/api/completeness-rules/{indicator:path}")
+    async def save_completeness_rule_api(indicator: str, body: dict[str, Any]) -> dict[str, Any]:
+        """保存单个指标的 Excel 体检规则，并立即失效文件完整度缓存。"""
+        from spider_gd.core.excel_completeness import (
+            is_default_rule,
+            save_completeness_rule,
+        )
+        from spider_gd.core.overview_matrix import clear_inspect_memory_cache
+
+        store = service._ctx.state_store
+        incoming_rule = body.get("rule") if isinstance(body.get("rule"), dict) else body
+        try:
+            saved = save_completeness_rule(store, indicator, incoming_rule)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        clear_inspect_memory_cache()
+        if hasattr(store, "clear_file_inspect_cache"):
+            with contextlib.suppress(Exception):
+                store.clear_file_inspect_cache()
+        return {
+            "status": "ok",
+            "indicator": indicator,
+            "rule": saved,
+            "is_default": is_default_rule(saved),
+        }
+
+    @app.post("/api/completeness-rules/inspect")
+    async def inspect_completeness_sample_api(body: dict[str, Any]) -> dict[str, Any]:
+        """用指定（或未保存草稿）规则实时试跑体检一份本地 .xlsx 样本，返回全部 Sheet/指标结构。"""
+        from spider_gd.core.excel_completeness import (
+            analyze_xlsx_workbook,
+            load_completeness_rules,
+            normalize_completeness_rule,
+            resolve_indicator_rule,
+        )
+        from spider_gd.core.overview_matrix import find_latest_indicator_excel
+
+        store = service._ctx.state_store
+        raw_path = str(body.get("file_path") or "").strip()
+        indicator = str(body.get("indicator") or "").strip()
+        label = str(body.get("label") or "").strip()
+        draft_rule = body.get("rule")
+
+        if not raw_path and indicator:
+            default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+            found = await asyncio.to_thread(
+                find_latest_indicator_excel,
+                store,
+                indicator,
+                label or indicator,
+                default_download_dir=default_dl,
+            )
+            if found:
+                raw_path = str(found)
+
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="未找到本地样本文件，请先选择一份 .xlsx 文件")
+
+        target = Path(raw_path)
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在：{raw_path}")
+        if target.suffix.lower() != ".xlsx":
+            raise HTTPException(status_code=400, detail="Excel 体检规则仅支持 .xlsx 文件，PDF/ZIP 无需配置")
+
+        if isinstance(draft_rule, dict):
+            eff_rule = normalize_completeness_rule(draft_rule)
+        else:
+            rules_map = load_completeness_rules(store)
+            eff_rule = normalize_completeness_rule(resolve_indicator_rule(rules_map, indicator, label))
+
+        try:
+            result = await asyncio.to_thread(
+                analyze_xlsx_workbook,
+                target,
+                rule=eff_rule,
+                include_details=True,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"解析 Excel 失败（文件可能损坏）：{exc}") from exc
+
+        return {
+            "ok": True,
+            "rule": eff_rule,
+            **result,
+        }
+
     @app.post("/api/overview/stock-scan")
     async def run_overview_stock_scan(body: dict[str, Any] | None = None) -> dict[str, Any]:
         """存量历史数据目录预检：扫描本地已有文件，报告已识别/损坏/未命中文件。"""

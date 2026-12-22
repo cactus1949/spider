@@ -27,6 +27,8 @@ const api = {
   revealFile: (filePath: string) => ipcRenderer.invoke('files:reveal', filePath),
   openDir: (dir: string) => ipcRenderer.invoke('files:open-dir', dir),
   pickDir: (): Promise<string | null> => ipcRenderer.invoke('dialog:pick-dir'),
+  pickFilePath: (filters?: { name: string; extensions: string[] }[]): Promise<string | null> =>
+    ipcRenderer.invoke('dialog:pick-file-path', filters),
   pickFile: (filters?: { name: string; extensions: string[] }[]) =>
     ipcRenderer.invoke('dialog:pick-file', filters) as Promise<{ path: string; content: string; error?: string } | null>,
   pickFiles: (filters?: { name: string; extensions: string[] }[]) =>

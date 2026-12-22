@@ -1752,14 +1752,43 @@ body {
 }
 
 [data-theme='dark'] .overview-ind-name,
+[data-theme='dark'] .overview-corner-title,
 [data-theme='dark'] .overview-group-row td.col-ind,
 [data-theme='dark'] .overview-ctx-title,
 [data-theme='dark'] .overview-cart-group-title {
   color: #e6ebf2;
 }
 
+[data-theme='dark'] .overview-corner-title.is-public,
+[data-theme='dark'] .overview-group-title {
+  color: #60a5fa;
+}
+
+[data-theme='dark'] .overview-corner-meta,
+[data-theme='dark'] .overview-group-count {
+  color: #94a3b8;
+}
+
 [data-theme='dark'] .overview-group-row td.col-ind,
-[data-theme='dark'] .overview-group-row td.group-fill,
+[data-theme='dark'] .overview-group-row td.group-fill {
+  background: #1f2530;
+  border-top-color: #2b3342;
+  border-bottom-color: #2b3342;
+}
+
+[data-theme='dark'] .overview-group-row.is-public td.col-ind,
+[data-theme='dark'] .overview-group-row.is-public td.group-fill {
+  background: #1a263a;
+  border-top-color: #263a59;
+  border-bottom-color: #263a59;
+}
+
+[data-theme='dark'] .overview-group-badge.is-private {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
 [data-theme='dark'] .overview-ctx-header {
   border-bottom-color: #262c36;
 }
