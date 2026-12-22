@@ -83,7 +83,26 @@ const INITIAL_FUTURE_DAYS = 21
 const SCROLL_CHUNK_DAYS = 60
 const MAX_WINDOW_DAYS = 365
 
+const DATE_KIND_SORT_ORDER: Record<string, number> = {
+  day: 0,
+  week: 1,
+  month: 2,
+  year: 3
+}
+
+function sortRowsByDimension(rows: OverviewRow[]): OverviewRow[] {
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => {
+      const ra = DATE_KIND_SORT_ORDER[(a.row.date_kind || 'day').toLowerCase()] ?? 4
+      const rb = DATE_KIND_SORT_ORDER[(b.row.date_kind || 'day').toLowerCase()] ?? 4
+      return ra !== rb ? ra - rb : a.index - b.index
+    })
+    .map((entry) => entry.row)
+}
+
 function formatOffsetLabel(lag: number, dateKind?: string): string {
+  if (dateKind === 'year') return lag === 0 ? 'Y' : lag > 0 ? `Y+${lag}` : `Y${lag}`
   if (dateKind === 'month') return lag === 0 ? 'M' : lag > 0 ? `M+${lag}` : `M${lag}`
   if (lag === 0) return 'D'
   return lag > 0 ? `D+${lag}` : `D${lag}`
@@ -128,7 +147,7 @@ function mergeMatrices(
       if (!prev) byId.set(r.id, { ...r, cells: { ...r.cells } })
       else byId.set(r.id, { ...r, cells: { ...prev.cells, ...r.cells } })
     }
-    mergedData[sid] = { rows: Array.from(byId.values()) }
+    mergedData[sid] = { rows: sortRowsByDimension(Array.from(byId.values())) }
   }
 
   return {
@@ -458,18 +477,23 @@ export default function DataOverview(): JSX.Element {
       return matrix.scopes
         .map((sc) => ({
           scope: sc,
-          rows: (matrix.data[sc.id]?.rows || []).filter((r) =>
-            todayOverview.issueRowKeys.has(`${sc.id}|${r.id}`)
+          rows: sortRowsByDimension(
+            (matrix.data[sc.id]?.rows || []).filter((r) =>
+              todayOverview.issueRowKeys.has(`${sc.id}|${r.id}`)
+            )
           )
         }))
         .filter((g) => g.rows.length > 0)
     }
     if (currentScope === 'all_all') {
-      return matrix.scopes.map((sc) => ({ scope: sc, rows: matrix.data[sc.id]?.rows || [] }))
+      return matrix.scopes.map((sc) => ({
+        scope: sc,
+        rows: sortRowsByDimension(matrix.data[sc.id]?.rows || [])
+      }))
     }
     const sc = matrix.scopes.find((s) => s.id === currentScope)
     if (!sc) return []
-    return [{ scope: sc, rows: matrix.data[sc.id]?.rows || [] }]
+    return [{ scope: sc, rows: sortRowsByDimension(matrix.data[sc.id]?.rows || []) }]
   }, [matrix, currentScope, onlyTodayIssues, todayOverview.issueRowKeys])
 
   const flatRows = useMemo<FlatVisibleRow[]>(() => {

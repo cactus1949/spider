@@ -1061,6 +1061,9 @@ def build_overview_matrix(
                 "task_id": ind["task_id"],
                 "cells": cells,
             })
+        # 首页矩阵按维度顺序排列：日 → 周 → 月 → 年（同维度保持原配置顺序）
+        _dim_order = {"day": 0, "week": 1, "month": 2, "year": 3}
+        rows_out.sort(key=lambda item: _dim_order.get(str(item.get("date_kind") or "day").lower(), 4))
         matrix_scopes[sid] = {"rows": rows_out}
 
     return {
