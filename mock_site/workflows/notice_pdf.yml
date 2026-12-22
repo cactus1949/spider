@@ -6,12 +6,20 @@ date_window:
   end: -1
 steps:
   - action: navigate
-    url: http://127.0.0.1:8000/mock/portal/notice
+    url: http://127.0.0.1:8000/portal/#/notice
   - action: wait
-    selector: "#notice-date"
+    selector: "#noticeTitle"
   - action: fill
-    selector: "#notice-date"
+    selector: "#noticeTitle"
     value: "{date}"
+  - action: click
+    selector: "#noticeSearchBtn"
+  - action: wait
+    selector: "tr.ant-table-row .notice-title-link"
+  - action: click
+    selector: "tr.ant-table-row .notice-title-link"
+  - action: wait
+    selector: "#noticeDownloadBtn"
   - action: export
-    selector: "#notice-download"
+    selector: "#noticeDownloadBtn"
     save_as: "演练运行日报PDF_{date}.pdf"

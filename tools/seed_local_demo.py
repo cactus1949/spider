@@ -273,7 +273,7 @@ def main() -> int:
 
             # 3. 写入本地模拟站 + 6 座虚拟场站 + 虚拟工作台设置
             new_settings = {
-                "siteUrl": f"{mock_base}/mock/portal/login",
+                "siteUrl": f"{mock_base}/portal/#/home",
                 "hardwareMode": "auto",
                 "loginMode": "cert",
                 "workbenchEnabled": "true",

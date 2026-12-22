@@ -99,9 +99,10 @@
     const SHORTS = BOOT.shorts || {};
     const EMPTY = new Set(BOOT.empty || []);
     const DOW = ['一', '二', '三', '四', '五', '六', '日'];
-    const state = { view: 'month', anchor: new Date(2026, 9, 26) };
-    let panelYear = 2026;
-    let panelMonth = 10;
+    const _initNow = new Date();
+    const state = { view: 'month', anchor: new Date(_initNow.getFullYear(), _initNow.getMonth(), _initNow.getDate()) };
+    let panelYear = _initNow.getFullYear();
+    let panelMonth = _initNow.getMonth() + 1;
 
     function parseISO(iso) {
       const parts = iso.split('-').map(Number);
@@ -362,11 +363,17 @@
       panelMonth = base.getMonth() + 1;
       renderPanel();
     }
+    function notifyFindTradeCalendar() {
+      const start = fmt(mondayOf(state.anchor));
+      const end = addDays(start, 6);
+      fetch('/pfjy/tradeCalendarOut/findTradeCalendar?start=' + encodeURIComponent(start) + '&end=' + encodeURIComponent(end), { cache: 'no-store' }).catch(() => {});
+    }
     function pickDay(iso) {
       const dt = parseISO(iso);
       state.anchor = state.view === 'week' ? mondayOf(dt) : dt;
       closePanel();
       render();
+      notifyFindTradeCalendar();
     }
     function pickMonth(month) {
       const last = new Date(panelYear, month, 0).getDate();
@@ -374,6 +381,7 @@
       state.anchor = new Date(panelYear, month - 1, day);
       closePanel();
       render();
+      notifyFindTradeCalendar();
     }
 
     document.addEventListener('click', (event) => {
@@ -403,9 +411,11 @@
       state.view = radio.dataset.view;
       if (state.view === 'week') state.anchor = mondayOf(state.anchor);
       render();
+      notifyFindTradeCalendar();
     });
 
     render();
+    notifyFindTradeCalendar();
   </script>
 </body>
 </html>

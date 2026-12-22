@@ -7,17 +7,19 @@ date_window:
   end: -1
 steps:
   - action: navigate
-    url: http://127.0.0.1:8000/mock/portal/private
+    url: http://127.0.0.1:8000/pfjs/stc/check?code=mock
   - action: wait
-    selector: ".el-date-editor input"
+    selector: ".menu-list-warp"
+  - action: click
+    selector: ".menu-list-warp:has-text('日清算结果查询')"
+  - action: wait
+    selector: ".el-form-item:has-text('开始日期') input"
   - action: pick_date
-    selector: ".el-date-editor input"
+    selector: ".el-form-item:has-text('开始日期') input"
     value: "{date}"
     verify_value: true
   - action: click
-    selector: "#market-query"
-  - action: wait
-    selector: "#market-export:not([disabled])"
+    selector: "[data-settle-panel='daily_result'] button:has-text('查询')"
   - action: export
-    selector: "#market-export"
+    selector: "[data-settle-panel='daily_result'] button:text-is('导出')"
     save_as: "场站私有结算单（ElementUI日历）_{date}.xlsx"

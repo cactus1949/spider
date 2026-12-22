@@ -35,7 +35,7 @@ def is_local_mock_url(url: str) -> bool:
 
 
 def is_mock_portal_url(url: str) -> bool:
-    """判断是否为模拟交易站点地址（本机或部署在测试服务器上的 /mock/... 入口）。"""
+    """判断是否为模拟交易站点地址（本机、/mock/...，或非 csg.cn 生产域名的 HTTP 模拟门户）。"""
     raw = (url or "").strip()
     if not raw:
         return False
@@ -43,8 +43,14 @@ def is_mock_portal_url(url: str) -> bool:
         return True
     try:
         parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").lower()
         path = (parsed.path or "").strip().lower()
-        return path.startswith("/mock/") or path == "/mock"
+        if path.startswith("/mock/") or path == "/mock":
+            return True
+        if parsed.scheme.lower() == "http" and host and not host.endswith(".csg.cn") and host != "csg.cn":
+            if path.startswith("/portal") or path in ("", "/"):
+                return True
+        return False
     except Exception:
         return False
 

@@ -1271,7 +1271,9 @@ class TaskRunner:
                         # WiFi 连上后，若当前页仍停留在断网产生的 chrome-error 页，先重新打开业务入口页
                         cur_bound = self._shared_pages[self._current_page_idx] if self._shared_pages else None
                         if cur_bound is not None and is_browser_error_page(self._url(cur_bound)):
-                            entry_url = str(self.config.get("start_page") or "https://pm.gd.csg.cn/portal/#/home")
+                            entry_url = self._rewrite_mock_origin(
+                                str(self.config.get("start_page") or "https://pm.gd.csg.cn/portal/#/home")
+                            )
                             with contextlib.suppress(Exception):
                                 await cur_bound.goto(entry_url, wait_until="domcontentloaded", timeout=15000)
 
@@ -2129,6 +2131,33 @@ class TaskRunner:
         })
         return "skip"
 
+    def _effective_target_origin(self) -> str:
+        session = getattr(self, "_shared_session", None)
+        if session is not None:
+            cfg = getattr(session, "_config", None)
+            if isinstance(cfg, dict):
+                origin = str(cfg.get("target_origin") or "").strip().rstrip("/")
+                if origin:
+                    return origin
+        return str(self.config.get("_target_origin") or "").strip().rstrip("/")
+
+    def _rewrite_mock_origin(self, url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            return raw
+        target_origin = self._effective_target_origin()
+        if not target_origin or not target_origin.startswith(("http://", "https://")):
+            return raw
+        from urllib.parse import urlsplit
+
+        target_host = (urlsplit(target_origin).hostname or "").lower()
+        if not target_host or target_host == "pm.gd.csg.cn":
+            return raw
+        for prod_prefix in ("https://pm.gd.csg.cn", "http://pm.gd.csg.cn"):
+            if raw.startswith(prod_prefix):
+                return target_origin + raw[len(prod_prefix):]
+        return raw
+
     async def _return_to_login_page(self) -> None:
         """打开任务入口页，让下一场站重新走登录。
 
@@ -2142,7 +2171,9 @@ class TaskRunner:
         session = self._shared_session
         if session is None or getattr(session, "page", None) is None:
             return
-        url = str(self.config.get("start_page") or "https://pm.gd.csg.cn/portal/#/home")
+        url = self._rewrite_mock_origin(
+            str(self.config.get("start_page") or "https://pm.gd.csg.cn/portal/#/home")
+        )
         try:
             await session.page.goto(url, wait_until="domcontentloaded")
             self._on_event({
@@ -2179,15 +2210,16 @@ class TaskRunner:
             self._kept_pages = set(self._shared_pages)
             self._protected_pages = set(self._kept_pages)
             return
+        origin_opt = self._effective_target_origin()
         pages = [
             page for page in list(getattr(context, "pages", []) or [])
             if self._page_open(page)
         ]
-        workbenches = [page for page in pages if page_role(self._url(page)) == "workbench"]
+        workbenches = [page for page in pages if page_role(self._url(page), allowed_origin=origin_opt) == "workbench"]
         scored = [(page, await self._workbench_score(page)) for page in workbenches]
         chosen = choose_workbench(scored)
         for page in pages:
-            role = page_role(self._url(page))
+            role = page_role(self._url(page), allowed_origin=origin_opt)
             if page is chosen:
                 continue
             if role == "business" or role == "workbench":
@@ -2202,10 +2234,10 @@ class TaskRunner:
                 page for page in self._shared_pages
                 if page in remaining
                 and self._url(page) not in ("", "about:blank")
-                and page_role(self._url(page)) != "business"
+                and page_role(self._url(page), allowed_origin=origin_opt) != "business"
             ]
             blanks = [page for page in remaining if self._url(page) in ("", "about:blank")]
-            others = [page for page in remaining if page_role(self._url(page)) != "business"]
+            others = [page for page in remaining if page_role(self._url(page), allowed_origin=origin_opt) != "business"]
             if portals:
                 chosen = portals[0]
             elif bound_non_blank:
@@ -2217,7 +2249,7 @@ class TaskRunner:
             else:
                 chosen = await self._open_fresh_page()
         self._workbench_page = (
-            chosen if chosen is not None and page_role(self._url(chosen)) == "workbench" else None
+            chosen if chosen is not None and page_role(self._url(chosen), allowed_origin=origin_opt) == "workbench" else None
         )
         live = [
             page for page in list(getattr(context, "pages", []) or [])
@@ -2263,9 +2295,10 @@ class TaskRunner:
         if workbench is not None and not self._page_open(workbench):
             workbench = None
             self._workbench_page = None
+        origin_opt = self._effective_target_origin()
         if workbench is None:
             for page in self._kept_pages:
-                if self._page_open(page) and page_role(self._url(page)) == "workbench":
+                if self._page_open(page) and page_role(self._url(page), allowed_origin=origin_opt) == "workbench":
                     workbench = page
                     self._workbench_page = page
                     break
@@ -2299,7 +2332,7 @@ class TaskRunner:
         if page is None and self._shared_pages:
             index = min(self._current_page_idx, len(self._shared_pages) - 1)
             page = self._shared_pages[index]
-        if page is None or not self._page_open(page) or not is_workbench_url(self._url(page)):
+        if page is None or not self._page_open(page) or not is_workbench_url(self._url(page), allowed_origin=self._effective_target_origin()):
             return
         runner = WorkflowRunner(
             {"name": "工作台", "steps": []}, download_dir=self.download_dir,
@@ -2478,7 +2511,7 @@ class TaskRunner:
             except ValueError:
                 return False
             return ((parts.scheme, parts.netloc) == (target.scheme, target.netloc)
-                    and page_role(url) in {"workbench", "business"})
+                    and page_role(url, allowed_origin=session._config["target_origin"]) in {"workbench", "business"})
 
         # 未绑定或公开登录页仍走原有登录流程，不以其它标签绕过。
         if bound is not None and not candidate(bound):
@@ -3237,11 +3270,12 @@ class TaskRunner:
         page = self._shared_pages[0] if self._shared_pages else None
         from workbench_tabs import page_role
 
-        if page is None or not self._page_open(page) or page_role(self._url(page)) == "business":
+        origin_opt = self._effective_target_origin()
+        if page is None or not self._page_open(page) or page_role(self._url(page), allowed_origin=origin_opt) == "business":
             page = await self._open_fresh_page()
         if page is None:
             raise WorkflowExecutionError("没有可复位的页面")
-        url = str(self.config.get("workbench_url") or DEFAULT_WORKBENCH_URL)
+        url = self._rewrite_mock_origin(str(self.config.get("workbench_url") or DEFAULT_WORKBENCH_URL))
         _emit("page_recovery", message=f"正在回到工作台：{url}")
         await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         self._workbench_page = page

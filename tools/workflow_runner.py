@@ -3381,6 +3381,39 @@ class WorkflowRunner:
             )
         return value
 
+    def _effective_target_origin(self) -> str:
+        """返回当前配置的业务站点 origin（生产为 https://pm.gd.csg.cn，演练时为 mock 站）。"""
+        origin = ""
+        session = getattr(self, "_shared_session", None)
+        if session is not None:
+            cfg = getattr(session, "_config", None)
+            if isinstance(cfg, dict):
+                origin = str(cfg.get("target_origin") or "").strip()
+        if not origin:
+            origin = str(self.config.get("_target_origin") or "").strip()
+        return origin.rstrip("/")
+
+    def _rewrite_mock_origin(self, url: str) -> str:
+        """当站点地址指向非 pm.gd.csg.cn 的演练/mock 站时，透明改写工作流中的官方域名。
+
+        生产环境（target_origin 为 https://pm.gd.csg.cn 或未配置）保持原样，零副作用。
+        """
+        raw = str(url or "").strip()
+        if not raw:
+            return raw
+        target_origin = self._effective_target_origin()
+        if not target_origin or not target_origin.startswith(("http://", "https://")):
+            return raw
+        from urllib.parse import urlsplit
+
+        target_host = (urlsplit(target_origin).hostname or "").lower()
+        if not target_host or target_host == "pm.gd.csg.cn":
+            return raw
+        for prod_prefix in ("https://pm.gd.csg.cn", "http://pm.gd.csg.cn"):
+            if raw.startswith(prod_prefix):
+                return target_origin + raw[len(prod_prefix):]
+        return raw
+
     async def _do_ensure_login(self, step: dict) -> None:
         """只验证现有页面并等待手工登录；不导航、不清存储、不提交表单。"""
         session = self._shared_session
@@ -3396,7 +3429,7 @@ class WorkflowRunner:
             while True:
                 reason = ""
                 hard_error = False
-                expected_origin = step.get("origin", "")
+                expected_origin = self._rewrite_mock_origin(step.get("origin", ""))
                 if expected_origin and not self._same_origin(self._page_url(self.page), expected_origin):
                     reason = "请在绑定的浏览器页面手工打开业务门户并登录"
                 elif is_public_portal_url(self._page_url(self.page)):
@@ -3435,7 +3468,7 @@ class WorkflowRunner:
             await self._do_ensure_login(step)
             self._skip_remaining_login_steps = True
             return
-        url = step.get("url", "https://pm.gd.csg.cn/portal/#/home")
+        url = self._rewrite_mock_origin(step.get("url", "https://pm.gd.csg.cn/portal/#/home"))
         state_file = step.get("restore_state", None)
 
         if self._shared_session is not None:
@@ -3498,7 +3531,7 @@ class WorkflowRunner:
             ... )
             True
         """
-        url = step.get("url", "")
+        url = self._rewrite_mock_origin(step.get("url", ""))
         expect = step.get("expect", "")
 
         if expect == "new_tab":
@@ -3734,7 +3767,7 @@ class WorkflowRunner:
         from workbench_tabs import is_workbench_url
 
         # 只收重复的门户工作台。业务页留到本次指标结束再关，避免在 pfjy 上多做探测。
-        if not is_workbench_url(url):
+        if not is_workbench_url(url, allowed_origin=self._effective_target_origin()):
             return
         workbench = getattr(self, "_workbench_page", None)
         duplicates = [
@@ -4056,11 +4089,12 @@ class WorkflowRunner:
         """
         from workbench_tabs import is_workbench_url
 
+        origin_opt = self._effective_target_origin()
         before = getattr(self, "_login_pages_before", set())
         for page in self._iter_known_pages():
             if page in before or not self._page_is_open(page):
                 continue
-            if is_workbench_url(self._page_url(page)):
+            if is_workbench_url(self._page_url(page), allowed_origin=origin_opt):
                 return page
         origin = getattr(self, "_login_origin_page", None)
         url = self._page_url(origin)
@@ -4092,10 +4126,11 @@ class WorkflowRunner:
         bind = getattr(session, "_bind_page", None) if session is not None else None
         if callable(bind) and getattr(page, "context", None) is not None:
             bind(page)
+        origin_opt = self._effective_target_origin()
         for other in list(self._iter_known_pages()):
             if other is page or other in self._protected_pages or not self._page_is_open(other):
                 continue
-            if not is_workbench_url(self._page_url(other)):
+            if not is_workbench_url(self._page_url(other), allowed_origin=origin_opt):
                 continue
             close = getattr(other, "close", None)
             if not callable(close):
@@ -4175,7 +4210,7 @@ class WorkflowRunner:
         """
         from workbench_tabs import is_workbench_url
 
-        on_workbench = is_workbench_url(self._page_url(self.page))
+        on_workbench = is_workbench_url(self._page_url(self.page), allowed_origin=self._effective_target_origin())
         preliminary = login_submit_decision(
             force_login=bool(self.config.get("_force_login")),
             is_login=self.config.get("type") == "login",

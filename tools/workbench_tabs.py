@@ -19,11 +19,13 @@ __all__ = [
 BUSINESS_ROOTS = ("/pfjy/", "/pfxh/", "/pfjs/")
 
 
-def page_role(url: str) -> str:
+def page_role(url: str, *, allowed_origin: str = "") -> str:
     """判断这个地址在任务里扮演什么角色。
 
     Args:
         url: 标签页地址。
+        allowed_origin: 可选站点 origin（如本地/测试 mock 站 ``http://127.0.0.1:18800``），
+            配置后同源的 ``/portal/#/powerEnterprise`` 与业务根路径视同官方站点。
 
     Returns:
         str: ``workbench`` 是门户工作台，``business`` 是本系统打开的业务页，
@@ -42,7 +44,13 @@ def page_role(url: str) -> str:
     except ValueError:
         return "other"
     host = parts.netloc.lower()
-    if "pm.gd.csg.cn" not in host:
+    allowed_host = ""
+    if allowed_origin:
+        try:
+            allowed_host = urlsplit(str(allowed_origin)).netloc.lower()
+        except ValueError:
+            allowed_host = ""
+    if "pm.gd.csg.cn" not in host and (not allowed_host or host != allowed_host):
         return "other"
     if "powerenterprise" in parts.fragment.lower():
         return "workbench"
@@ -52,7 +60,7 @@ def page_role(url: str) -> str:
     return "other"
 
 
-def is_workbench_url(url: str) -> bool:
+def is_workbench_url(url: str, *, allowed_origin: str = "") -> bool:
     """是不是门户工作台地址。
 
     Args:
@@ -65,10 +73,10 @@ def is_workbench_url(url: str) -> bool:
         >>> is_workbench_url("https://pm.gd.csg.cn/portal#/powerEnterprise")
         True
     """
-    return page_role(url) == "workbench"
+    return page_role(url, allowed_origin=allowed_origin) == "workbench"
 
 
-def is_business_url(url: str) -> bool:
+def is_business_url(url: str, *, allowed_origin: str = "") -> bool:
     """是不是任务会打开的业务系统页。
 
     Args:
@@ -81,7 +89,7 @@ def is_business_url(url: str) -> bool:
         >>> is_business_url("https://pm.gd.csg.cn/pfjy/stc/index")
         True
     """
-    return page_role(url) == "business"
+    return page_role(url, allowed_origin=allowed_origin) == "business"
 
 
 def choose_workbench(scored: list[tuple[object, int]]) -> object | None:

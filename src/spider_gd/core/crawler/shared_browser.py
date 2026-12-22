@@ -266,12 +266,12 @@ def is_browser_error_page(url: str) -> bool:
 
 
 def is_public_portal_url(url: str) -> bool:
-    """广东门户首页和登录页也有导航菜单，不能据此认定已登录。"""
+    """广东门户首页和登录页也有导航菜单，不能据此认定已登录（含本地/演练 mock 站 /portal/#/home）。"""
     from urllib.parse import urlsplit
 
     parts = urlsplit(url)
     route = parts.fragment.split("?", 1)[0].rstrip("/")
-    return (parts.hostname == "pm.gd.csg.cn" and parts.path.rstrip("/") == "/portal"
+    return (parts.path.rstrip("/") == "/portal"
             and route in ("", "/home", "/login", "/user/login"))
 
 

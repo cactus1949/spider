@@ -6,16 +6,17 @@ date_window:
   end: -1
 steps:
   - action: navigate
-    url: http://127.0.0.1:8000/mock/portal/public
+    url: http://127.0.0.1:8000/pfxh/stc/check?code=mock
   - action: wait
-    selector: "#market-date"
-  - action: fill
-    selector: "#market-date"
+    selector: ".dateBox .el-input__inner"
+  - action: pick_date
+    selector: ".dateBox .el-input__inner"
     value: "{date}"
+    verify_value: true
   - action: click
-    selector: "#market-query"
-  - action: wait
-    selector: "#market-export:not([disabled])"
+    selector: ".el-submenu__title:has-text('组织中心')"
+  - action: click
+    selector: ".el-menu-item:has-text('日前节点电价查询')"
   - action: export
-    selector: "#market-export"
+    selector: "[data-spot-panel='dayahead_price'] .exportBtnColor"
     save_as: "演练公有数据_{date}.xlsx"

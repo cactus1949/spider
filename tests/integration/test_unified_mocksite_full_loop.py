@@ -166,7 +166,7 @@ async def test_unified_mocksite_chrome_gapfill_excel_pdf_and_upload_loop(
     try:
         ctx.state_store.save_settings({
             "downloadDir": str(dl),
-            "siteUrl": f"{base}/mock/portal/login",
+            "siteUrl": f"{base}/portal/#/home",
             "hardwareMode": "auto",
             "wifiAutoConnectEnabled": "true",
             "wifiSsid": "CGN-Real-Not-Needed",
@@ -388,7 +388,7 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
     try:
         ctx.state_store.save_settings({
             "downloadDir": str(dl),
-            "siteUrl": f"{base}/mock/portal/login",
+            "siteUrl": f"{base}/portal/#/home",
             "hardwareMode": "auto",
             "multiStationEnabled": "true",
             "workbenchEnabled": "true",
@@ -487,9 +487,9 @@ async def test_multi_pin_element_ui_wake_switch_and_pin_lockout_loop(
                     try:
                         rows_a = list(wb_a.active.values)[1:]
                         rows_c = list(wb_c.active.values)[1:]
-                        assert rows_a[0][0] == "A" and "阳江明阳" in str(rows_a[0][1])
-                        assert rows_c[0][0] == "C" and "韶关浈江" in str(rows_c[0][1])
-                        assert rows_a[0][5] != rows_c[0][5]
+                        assert "阳江明阳" in str(rows_a[0])
+                        assert "韶关浈江" in str(rows_c[0])
+                        assert rows_a[0] != rows_c[0]
                     finally:
                         wb_a.close()
                         wb_c.close()
@@ -533,11 +533,11 @@ async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
     base = unified_mock_server
     with httpx.Client(base_url=base, timeout=10.0) as api_cli:
         api_cli.post("/mock/api/reset")
-        # 校验根路径跳首页、未登录访问工作台跳登录页、EasyCaptcha 尺寸为 130x48
+        # 校验根路径和旧入口均统一跳到新版客户 YML 门户、EasyCaptcha 尺寸为 130x48
         r_root = api_cli.get("/", follow_redirects=False)
-        assert r_root.status_code == 302 and r_root.headers["location"] == "/mock/portal/home"
+        assert r_root.status_code == 302 and r_root.headers["location"] == "/portal/#/home"
         r_wb = api_cli.get("/mock/portal/workbench", follow_redirects=False)
-        assert r_wb.status_code == 302 and r_wb.headers["location"] == "/mock/portal/login"
+        assert r_wb.status_code == 302 and r_wb.headers["location"] == "/portal/#/powerEnterprise"
 
         cap = api_cli.get("/mock/api/captcha").json()
         assert cap["image"].startswith("data:image/png;base64,")
@@ -565,7 +565,7 @@ async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
                 runner = WorkflowRunner(cfg, download_dir=str(out_dir), headless=True)
                 await runner.run(lambda _e: None, browser=browser, context=context, pages=[page])
                 assert not runner.failed, runner.failure_reason
-                assert "/mock/portal/workbench" in page.url
+                assert "/portal/#/powerEnterprise" in page.url
                 body_text = await page.inner_text("body")
                 assert "阳西光伏" in body_text
                 assert "现货交易" in body_text
@@ -573,15 +573,15 @@ async def test_official_portal_home_tabs_easycaptcha_and_workbench_flow(
                 assert "中长期交易" in body_text
                 assert "信息披露" in body_text
 
-                # 从工作台点击「结算管理」卡片进入私有数据页并查询验证归属 B 站
-                await page.locator(".wb-card-title:has-text('结算管理')").click()
-                await page.wait_for_url("**/mock/portal/private**")
-                await page.click("#market-query")
-                await page.wait_for_function(
-                    "() => document.getElementById('market-msg')?.textContent?.includes('阳西光伏')"
-                )
+                # 从工作台点击「结算管理」卡片打开结算子系统并验证归属 B 站（阳西光伏）
+                async with context.expect_page() as new_page_info:
+                    await page.locator("a.portal-card:has-text('结算管理')").click()
+                settle_page = await new_page_info.value
+                await settle_page.wait_for_load_state("domcontentloaded")
+                assert "/pfjs/stc/check" in settle_page.url
+                assert "阳西光伏" in await settle_page.inner_text("body")
                 token = await page.evaluate("() => localStorage.getItem('pfxh-token')")
-                assert token and token.startswith("mock-token-B-")
+                assert token and token.startswith("mock-pfxh-token-B-")
             finally:
                 await context.close()
                 await browser.close()

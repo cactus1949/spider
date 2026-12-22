@@ -7,17 +7,17 @@ require_storage_keys:
   - pfxh-token
 steps:
   - action: navigate
-    url: http://127.0.0.1:8000/mock/portal/home
+    url: http://127.0.0.1:8000/portal/#/home
   - action: click
     selector: "button:has-text('登 录')"
   - action: wait
-    ms: 800
+    ms: 500
   - action: click
     selector: "text=证书登录"
   - action: wait
     ms: 300
   - action: fill
-    selector: "input[placeholder*='证书密码'], input[placeholder*='PIN'], #mock-pin"
+    selector: "input[placeholder*='证书密码'], input[placeholder*='PIN'], #certPinInput"
     value: "${CERT_PASSWORD}"
   - action: captcha
     captcha_img: "img[src^='data:image']"
@@ -29,7 +29,7 @@ steps:
   - action: click
     selector: "button:has-text('立即登录')"
   - action: wait
-    ms: 800
+    ms: 500
   - action: wait
     selector: "text=现货交易"
     timeout: 10000
