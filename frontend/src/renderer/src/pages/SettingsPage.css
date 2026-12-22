@@ -48,7 +48,7 @@
 
 /* ── Left Sidebar (macOS System Settings) ── */
 .settings-nav {
-  width: 224px;
+  width: 244px;
   flex-shrink: 0;
   max-height: 100%;
   overflow-y: auto;
@@ -150,9 +150,9 @@
   background: transparent;
   color: var(--apple-label);
   font-size: 13.5px;
-  font-weight: 450;
-  min-height: 36px;
-  padding: 5px 9px;
+  font-weight: 500;
+  min-height: 44px;
+  padding: 6px 9px;
   display: flex;
   align-items: center;
   gap: 10px;

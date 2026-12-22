@@ -395,10 +395,16 @@ class RealHardwareProvider:
         connector = WifiConnector()
         return connector.current_ssid(interface_name) if interface_name else connector.current_ssid()
 
-    def list_wifi_networks(self, interface_name: str = "") -> list[Any]:
+    def list_wifi_networks(self, interface_name: str = "", *, force_scan: bool = False) -> list[Any]:
         from spider_gd.infrastructure.network import WifiConnector
 
         connector = WifiConnector()
+        if force_scan:
+            return (
+                connector.list_networks(interface_name, force_scan=True)
+                if interface_name
+                else connector.list_networks(force_scan=True)
+            )
         return connector.list_networks(interface_name) if interface_name else connector.list_networks()
 
     def prepare_wifi(self, ctx: Any) -> tuple[bool, str, list[str]]:

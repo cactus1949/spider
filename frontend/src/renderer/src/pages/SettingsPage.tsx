@@ -55,14 +55,15 @@ export type SettingsTabKey =
   | 'workbench'
   | 'advanced'
 
-export type PrimarySettingsTab = 'site' | 'upload' | 'notify' | 'basic' | 'about' | 'ops'
-export type OpsSubTab = 'dual_nic' | 'workbench' | 'strategy' | 'maintenance'
+export type PrimarySettingsTab = 'site' | 'dual_nic' | 'upload' | 'notify' | 'basic' | 'about' | 'ops'
+export type OpsSubTab = 'workbench' | 'strategy' | 'maintenance'
 
 const LAST_TAB_STORAGE_KEY = 'spider-gd:settings-last-tab-v2'
 const LAST_OPS_SUB_STORAGE_KEY = 'spider-gd:settings-last-ops-sub-v2'
 
 const VALID_PRIMARY_TABS = new Set<PrimarySettingsTab>([
   'site',
+  'dual_nic',
   'upload',
   'notify',
   'basic',
@@ -71,7 +72,6 @@ const VALID_PRIMARY_TABS = new Set<PrimarySettingsTab>([
 ])
 
 const VALID_OPS_SUBS = new Set<OpsSubTab>([
-  'dual_nic',
   'workbench',
   'strategy',
   'maintenance'
@@ -88,40 +88,52 @@ interface NavItemDef {
 
 const USER_NAV_GROUPS: { title: string; items: NavItemDef[] }[] = [
   {
-    title: '采集与分发',
+    title: '网络与采集',
     items: [
       {
         key: 'site',
         label: '站点与场站',
+        sub: '站点登录 · 场站与随身 WiFi',
         icon: <GlobalOutlined />,
         badgeBg: 'linear-gradient(145deg, #2563eb, #1f5fff)'
       },
       {
+        key: 'dual_nic',
+        label: '双网卡分流',
+        sub: '专网/外网网卡 · /32 路由',
+        icon: <WifiOutlined />,
+        badgeBg: 'linear-gradient(145deg, #10b981, #059669)'
+      },
+      {
         key: 'upload',
         label: '数据上传',
+        sub: '上传接口 · 请求头与参数',
         icon: <CloudUploadOutlined />,
         badgeBg: 'linear-gradient(145deg, #0ea5e9, #0284c7)'
       },
       {
         key: 'notify',
         label: '通知推送',
+        sub: '企微 · 钉钉 · 邮件告警',
         icon: <BellOutlined />,
         badgeBg: 'linear-gradient(145deg, #ff5e57, #ef4444)'
       }
     ]
   },
   {
-    title: '偏好设置',
+    title: '偏好与版本',
     items: [
       {
         key: 'basic',
         label: '通用与外观',
+        sub: '下载目录 · 主题 · 字号',
         icon: <SlidersOutlined />,
         badgeBg: 'linear-gradient(145deg, #6366f1, #4f46e5)'
       },
       {
         key: 'about',
         label: '版本与关于',
+        sub: '检查更新 · 历史安装包',
         icon: <InfoCircleOutlined />,
         badgeBg: 'linear-gradient(145deg, #8e8e93, #64748b)'
       }
@@ -132,6 +144,7 @@ const USER_NAV_GROUPS: { title: string; items: NavItemDef[] }[] = [
 const OPS_NAV_ITEM: NavItemDef = {
   key: 'ops',
   label: '运维中心',
+  sub: '工作站 · 采集策略 · 备份',
   opsTag: true,
   icon: <ToolOutlined />,
   badgeBg: 'linear-gradient(145deg, #475569, #334155)'
@@ -157,7 +170,7 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
   { title: '主题模式、强调色与字号', path: '通用与外观', keywords: '外观 主题 浅色 深色 暗黑 主题色 颜色 密度 紧凑 字号 字体', tab: 'basic' },
   { title: '运行边缘光效与动效样式', path: '通用与外观', keywords: '边缘 动效 流光 光效 极光 预览', tab: 'basic' },
   { title: '当前版本、检查更新与历史包', path: '版本与关于', keywords: '版本 关于 更新 升级 下载 历史 发布日志', tab: 'about' },
-  { title: '双网卡分流与专网路由', path: '运维中心 · 双网卡分流', keywords: '双网卡 网卡 专网 外网 路由 /32 域名 切网 分流 断网 超时', tab: 'ops', opsSub: 'dual_nic' },
+  { title: '双网卡分流与专网路由', path: '双网卡分流', keywords: '双网卡 网卡 专网 外网 办公wifi 路由 /32 域名 切网 分流 断网 超时', tab: 'dual_nic' },
   { title: '硬件适配模式（自动 / 真实 / 纯软件）', path: '运维中心 · 硬件与工作站', keywords: '硬件模式 适配 纯软件 无硬件 真实硬件', tab: 'ops', opsSub: 'workbench' },
   { title: '硬件自检、UKey 检测与诊断包', path: '运维中心 · 硬件与工作站', keywords: '自检 ukey usb 诊断包 预览弹窗', tab: 'ops', opsSub: 'workbench' },
   { title: 'WifiRack 工作站联动与 3D 状态', path: '运维中心 · 硬件与工作站', keywords: '工作站 wifirack 串口 http token 认槽 3d 唤醒', tab: 'ops', opsSub: 'workbench' },
@@ -188,16 +201,18 @@ function resolveRouteState(
   const storedOpsSub = (() => {
     try {
       const v = window.localStorage.getItem(LAST_OPS_SUB_STORAGE_KEY) as OpsSubTab | null
-      return v && VALID_OPS_SUBS.has(v) ? v : 'dual_nic'
+      return v && VALID_OPS_SUBS.has(v) ? v : 'workbench'
     } catch {
-      return 'dual_nic'
+      return 'workbench'
     }
   })()
 
   const subParam = rawSub && VALID_OPS_SUBS.has(rawSub as OpsSubTab) ? (rawSub as OpsSubTab) : storedOpsSub
 
   const effective = rawTab || storedTab || defaultTab
-  if (effective === 'dual_nic') return { tab: 'ops', opsSub: 'dual_nic' }
+  if (effective === 'dual_nic' || (effective === 'ops' && rawSub === 'dual_nic')) {
+    return { tab: 'dual_nic', opsSub: subParam }
+  }
   if (effective === 'workbench') return { tab: 'ops', opsSub: 'workbench' }
   if (effective === 'advanced') return { tab: 'ops', opsSub: 'strategy' }
   if (VALID_PRIMARY_TABS.has(effective as PrimarySettingsTab)) {
@@ -368,7 +383,6 @@ function GeneralAppearancePanel(): JSX.Element {
           </span>
           <Button
             type="text"
-            size="small"
             icon={<UndoOutlined />}
             disabled={isDefaultAppearance}
             onClick={() => {
@@ -486,7 +500,6 @@ function GeneralAppearancePanel(): JSX.Element {
             </div>
             <div className="apple-row-control">
               <Button
-                size="small"
                 icon={<EyeOutlined />}
                 disabled={!appearance.runGlowEnabled}
                 onClick={() => triggerRunGlowPreview(3500)}
@@ -633,9 +646,11 @@ export default function SettingsPage({
   const currentSiteTab: SiteTab | null =
     activeTab === 'site'
       ? 'site'
-      : activeTab === 'ops' && (activeOpsSub === 'dual_nic' || activeOpsSub === 'workbench')
-        ? activeOpsSub
-        : null
+      : activeTab === 'dual_nic'
+        ? 'dual_nic'
+        : activeTab === 'ops' && activeOpsSub === 'workbench'
+          ? 'workbench'
+          : null
 
   const [lastSiteTab, setLastSiteTab] = useState<SiteTab>(currentSiteTab ?? 'site')
   const mainRef = useRef<HTMLDivElement | null>(null)
@@ -706,7 +721,7 @@ export default function SettingsPage({
     )
   }
 
-  const isOpsDualOrBench = activeTab === 'ops' && (activeOpsSub === 'dual_nic' || activeOpsSub === 'workbench')
+  const isOpsWorkbench = activeTab === 'ops' && activeOpsSub === 'workbench'
 
   return (
     <div className="settings-shell">
@@ -795,7 +810,6 @@ export default function SettingsPage({
                   value={activeOpsSub}
                   onChange={(val) => selectTab('ops', val as OpsSubTab, false)}
                   options={[
-                    { value: 'dual_nic', label: '双网卡分流', icon: <WifiOutlined /> },
                     { value: 'workbench', label: '硬件与工作站', icon: <ControlOutlined /> },
                     { value: 'strategy', label: '采集策略', icon: <SlidersOutlined /> },
                     { value: 'maintenance', label: '维护与备份', icon: <DatabaseOutlined /> }
@@ -809,7 +823,7 @@ export default function SettingsPage({
         {/* SiteSettings 保持常驻挂载，防止切换标签时丢失站点/双网卡/工作站未保存编辑 */}
         <div
           style={{
-            display: activeTab === 'site' || isOpsDualOrBench ? 'flex' : 'none',
+            display: activeTab === 'site' || activeTab === 'dual_nic' || isOpsWorkbench ? 'flex' : 'none',
             flexDirection: 'column',
             gap: 18,
             maxWidth: 860
@@ -817,10 +831,10 @@ export default function SettingsPage({
         >
           <SiteSettings
             embeddedTab={currentSiteTab ?? lastSiteTab}
-            opsEmbedded={isOpsDualOrBench}
+            opsEmbedded={isOpsWorkbench}
             onGoToSite={() => selectTab('site')}
           />
-          {activeTab === 'ops' && activeOpsSub === 'workbench' && <Workstation3DCard />}
+          {isOpsWorkbench && <Workstation3DCard />}
         </div>
 
         {activeTab === 'upload' && <UploadProfilesPanel open pageMode />}

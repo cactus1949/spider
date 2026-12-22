@@ -27,9 +27,11 @@ import {
   settingsStore,
   type RouteApplyResult,
   type RouteRule,
+  type SerialPortOption,
   type UsbDeviceOption,
   type WifiNetwork
 } from '../services/api'
+import { RefreshIconButton, buildWifiAutoCompleteOptions } from '../components/RefreshIconButton'
 import './SiteSettings.css'
 
 export type SiteTab = 'site' | 'dual_nic' | 'workbench'
@@ -227,6 +229,7 @@ export default function SiteSettings({
   const [usbLoading, setUsbLoading] = useState(false)
   const [wifiNetworks, setWifiNetworks] = useState<WifiNetwork[]>([])
   const [wifiScanning, setWifiScanning] = useState(false)
+  const [wifiError, setWifiError] = useState('')
   const [publicWifiNetworks, setPublicWifiNetworks] = useState<WifiNetwork[]>([])
   const [publicWifiScanning, setPublicWifiScanning] = useState(false)
   const [publicWifiError, setPublicWifiError] = useState('')
@@ -235,6 +238,9 @@ export default function SiteSettings({
   const [interfaces, setInterfaces] = useState<NetInterfaceOption[]>([])
   const [interfaceError, setInterfaceError] = useState('')
   const [interfacesLoading, setInterfacesLoading] = useState(false)
+  const [serialPorts, setSerialPorts] = useState<SerialPortOption[]>([])
+  const [serialPortsLoading, setSerialPortsLoading] = useState(false)
+  const [serialPortsError, setSerialPortsError] = useState('')
 
   // 双网卡路由规则与验证
   const [routeRules, setRouteRules] = useState<RouteRule[]>([])
@@ -319,27 +325,30 @@ export default function SiteSettings({
     }).filter((group) => group.options.length > 0)
   ), [usbDevices])
 
-  const wifiOptions = useMemo(() => (
-    wifiNetworks.map((item) => ({
-      value: item.ssid,
-      label: [
-        item.ssid,
-        item.current ? '当前' : '',
-        item.signal ? `信号 ${item.signal}` : ''
-      ].filter(Boolean).join(' · ')
-    }))
-  ), [wifiNetworks])
+  const wifiOptions = useMemo(
+    () => buildWifiAutoCompleteOptions(wifiNetworks, currentWifi),
+    [wifiNetworks, currentWifi]
+  )
 
-  const publicWifiOptions = useMemo(() => (
-    publicWifiNetworks.map((item) => ({
-      value: item.ssid,
-      label: [
-        item.ssid,
-        item.current ? '当前' : '',
-        item.signal ? `信号 ${item.signal}` : ''
-      ].filter(Boolean).join(' · ')
-    }))
-  ), [publicWifiNetworks])
+  const publicWifiOptions = useMemo(
+    () => buildWifiAutoCompleteOptions(publicWifiNetworks),
+    [publicWifiNetworks]
+  )
+
+  const serialPortOptions = useMemo(() => {
+    const out: { value: string; label: string }[] = [
+      { value: 'auto', label: 'auto · 自动探测工作站串口' }
+    ]
+    const seen = new Set<string>(['auto'])
+    for (const port of serialPorts) {
+      const dev = (port.device || '').trim()
+      if (!dev || seen.has(dev)) continue
+      seen.add(dev)
+      const desc = port.description && port.description !== dev ? ` · ${port.description}` : ''
+      out.push({ value: dev, label: `${dev}${desc}` })
+    }
+    return out
+  }, [serialPorts])
 
   const interfaceSelectOptions = useMemo(() => (
     interfaces.map((iface) => ({
@@ -449,28 +458,48 @@ export default function SiteSettings({
     }
   }, [applyLoadedSettings])
 
-  const refreshWifiNetworks = useCallback(async (ifaceOverride?: string): Promise<void> => {
+  const refreshWifiNetworks = useCallback(async (
+    ifaceOverride?: string,
+    options?: { forceScan?: boolean; toast?: boolean }
+  ): Promise<void> => {
     setWifiScanning(true)
+    setWifiError('')
     try {
       const iface = ifaceOverride !== undefined
         ? ifaceOverride
         : String(form.getFieldValue('wifiInterfaceName') || '')
       const [listRes, curRes] = await Promise.all([
-        api.listWifiNetworks(iface),
+        api.listWifiNetworks(iface, { forceScan: Boolean(options?.forceScan) }),
         api.currentWifi().catch(() => ({ ssid: '' }))
       ])
       if (!mountedRef.current) return
-      setWifiNetworks(listRes.networks || [])
-      setCurrentWifi(curRes.ssid || '')
-    } catch {
+      const nets = listRes.networks || []
+      const cur = listRes.current_ssid || curRes.ssid || ''
+      setWifiNetworks(nets)
+      setCurrentWifi(cur)
+      const errText = listRes.error && nets.length === 0 ? listRes.error : ''
+      setWifiError(errText)
+      if (options?.toast) {
+        if (errText) message.warning(`扫描 WiFi 异常：${errText}`)
+        else if (nets.length > 0) message.success(`已刷新附近 WiFi（共 ${nets.length} 个）`)
+        else if (cur) message.info(`仅检测到当前 WiFi「${cur}」，也可手动输入 SSID`)
+        else message.info('未扫到可用 WiFi，可确认随身 WiFi 已唤醒后重试或手动输入')
+      }
+    } catch (err: unknown) {
       if (!mountedRef.current) return
+      const errText = err instanceof Error ? err.message : '扫描失败'
       setWifiNetworks([])
+      setWifiError(errText)
+      if (options?.toast) message.error(`扫描 WiFi 失败：${errText}`)
     } finally {
       if (mountedRef.current) setWifiScanning(false)
     }
-  }, [form])
+  }, [form, message])
 
-  const refreshPublicWifiNetworks = useCallback(async (ifaceOverride?: string): Promise<void> => {
+  const refreshPublicWifiNetworks = useCallback(async (
+    ifaceOverride?: string,
+    options?: { forceScan?: boolean; toast?: boolean }
+  ): Promise<void> => {
     const gen = ++publicWifiScanGenRef.current
     setPublicWifiScanning(true)
     setPublicWifiError('')
@@ -478,77 +507,134 @@ export default function SiteSettings({
       const iface = ifaceOverride !== undefined
         ? ifaceOverride
         : String(form.getFieldValue('publicInterfaceName') || '')
-      const listRes = await api.listWifiNetworks(iface, { realOnly: true })
+      const listRes = await api.listWifiNetworks(iface, {
+        realOnly: true,
+        forceScan: Boolean(options?.forceScan)
+      })
       if (!mountedRef.current || gen !== publicWifiScanGenRef.current) return
-      setPublicWifiNetworks(listRes.networks || [])
-      if (listRes.error && (!listRes.networks || listRes.networks.length === 0)) {
-        setPublicWifiError(listRes.error)
+      const nets = listRes.networks || []
+      setPublicWifiNetworks(nets)
+      const errText = listRes.error && nets.length === 0 ? listRes.error : ''
+      if (errText) setPublicWifiError(errText)
+      if (options?.toast) {
+        if (errText) message.warning(`扫描办公 WiFi 异常：${errText}`)
+        else if (nets.length > 0) message.success(`已刷新办公 WiFi（共 ${nets.length} 个）`)
+        else message.info('未扫到办公 WiFi，可确认网卡已开启后重试或手动输入')
       }
     } catch (err: unknown) {
       if (!mountedRef.current || gen !== publicWifiScanGenRef.current) return
+      const errText = err instanceof Error ? err.message : '扫描失败'
       setPublicWifiNetworks([])
-      setPublicWifiError(err instanceof Error ? err.message : '扫描失败')
+      setPublicWifiError(errText)
+      if (options?.toast) message.error(`扫描办公 WiFi 失败：${errText}`)
     } finally {
       if (mountedRef.current && gen === publicWifiScanGenRef.current) {
         setPublicWifiScanning(false)
       }
     }
-  }, [form])
+  }, [form, message])
 
-  const refreshUsbDevices = useCallback(async (): Promise<void> => {
+  const refreshUsbDevices = useCallback(async (showToast = false): Promise<void> => {
     setUsbLoading(true)
     try {
       const res = await api.listUsbDevices()
       if (!mountedRef.current) return
-      setUsbDevices(res.devices || [])
+      const devs = res.devices || []
+      setUsbDevices(devs)
       setUsbError(res.error || '')
+      if (showToast) {
+        if (res.error) message.warning(`扫描 USB 设备异常：${res.error}`)
+        else if (devs.length > 0) message.success(`已扫描到 ${devs.length} 个 USB / UKey 设备`)
+        else message.info('未检测到外部 USB / UKey 设备，请插稳后重试')
+      }
     } catch (e: unknown) {
       if (!mountedRef.current) return
+      const errText = e instanceof Error ? e.message : String(e)
       setUsbDevices([])
-      setUsbError(e instanceof Error ? e.message : String(e))
+      setUsbError(errText)
+      if (showToast) message.error(`扫描 USB 设备失败：${errText}`)
     } finally {
       if (mountedRef.current) setUsbLoading(false)
     }
-  }, [])
+  }, [message])
 
-  const refreshNetworkResources = useCallback(async (): Promise<void> => {
+  const refreshSerialPorts = useCallback(async (showToast = false): Promise<void> => {
+    setSerialPortsLoading(true)
+    setSerialPortsError('')
+    try {
+      const res = await api.listSerialPorts()
+      if (!mountedRef.current) return
+      const ports = res.ports || []
+      setSerialPorts(ports)
+      setSerialPortsError(res.error || '')
+      if (showToast) {
+        if (res.error) message.warning(`扫描串口异常：${res.error}`)
+        else if (ports.length > 0) message.success(`已检测到 ${ports.length} 个可用串口`)
+        else message.info('未检测到 USB 串口，可填写 auto 自动探测')
+      }
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const errText = e instanceof Error ? e.message : String(e)
+      setSerialPorts([])
+      setSerialPortsError(errText)
+      if (showToast) message.error(`扫描串口失败：${errText}`)
+    } finally {
+      if (mountedRef.current) setSerialPortsLoading(false)
+    }
+  }, [message])
+
+  const refreshNetworkResources = useCallback(async (
+    options?: { interfacesOnly?: boolean; toast?: boolean }
+  ): Promise<void> => {
     setInterfacesLoading(true)
     try {
       const [ifaceRes, rulesRes] = await Promise.all([
         api.listInterfaces(),
-        api.listRouteRules().catch(() => ({ rules: [] as RouteRule[] }))
+        options?.interfacesOnly
+          ? Promise.resolve(null)
+          : api.listRouteRules().catch(() => ({ rules: [] as RouteRule[] }))
       ])
       if (!mountedRef.current) return
-      setInterfaces(ifaceRes.interfaces || [])
+      const ifaceList = ifaceRes.interfaces || []
+      setInterfaces(ifaceList)
       setInterfaceError(ifaceRes.error || '')
-      const loadedRules = rulesRes.rules || []
-      setRouteRules(loadedRules)
-      setRouteRulesDirty(false)
-      // 若数据库里已有路由规则但未显式保存 privateDomains/wifiInterfaceName，同步进快捷视图
-      if (loadedRules.length > 0) {
-        const curDomains = String(form.getFieldValue('privateDomains') || '').trim()
-        const curNic = String(form.getFieldValue('wifiInterfaceName') || '').trim()
-        const enabledRules = loadedRules.filter((r) => r.enabled && r.domain_pattern.trim())
-        if (!curNic && enabledRules[0]?.interface_name) {
-          form.setFieldValue('wifiInterfaceName', enabledRules[0].interface_name)
-          setPrivateNicState(enabledRules[0].interface_name)
-          if (!baselineRef.current.wifiInterfaceName) {
-            baselineRef.current.wifiInterfaceName = enabledRules[0].interface_name
+      if (rulesRes) {
+        const loadedRules = rulesRes.rules || []
+        setRouteRules(loadedRules)
+        setRouteRulesDirty(false)
+        // 若数据库里已有路由规则但未显式保存 privateDomains/wifiInterfaceName，同步进快捷视图
+        if (loadedRules.length > 0) {
+          const curDomains = String(form.getFieldValue('privateDomains') || '').trim()
+          const curNic = String(form.getFieldValue('wifiInterfaceName') || '').trim()
+          const enabledRules = loadedRules.filter((r) => r.enabled && r.domain_pattern.trim())
+          if (!curNic && enabledRules[0]?.interface_name) {
+            form.setFieldValue('wifiInterfaceName', enabledRules[0].interface_name)
+            setPrivateNicState(enabledRules[0].interface_name)
+            if (!baselineRef.current.wifiInterfaceName) {
+              baselineRef.current.wifiInterfaceName = enabledRules[0].interface_name
+            }
+          }
+          if (!curDomains && enabledRules.length > 0) {
+            const joined = Array.from(new Set(enabledRules.map((r) => r.domain_pattern.trim()))).join(', ')
+            form.setFieldValue('privateDomains', joined)
+            setPrivateDomainsState(joined)
           }
         }
-        if (!curDomains && enabledRules.length > 0) {
-          const joined = Array.from(new Set(enabledRules.map((r) => r.domain_pattern.trim()))).join(', ')
-          form.setFieldValue('privateDomains', joined)
-          setPrivateDomainsState(joined)
-        }
+      }
+      if (options?.toast) {
+        if (ifaceRes.error) message.warning(`读取网卡列表异常：${ifaceRes.error}`)
+        else if (ifaceList.length > 0) message.success(`已刷新本机网卡（共 ${ifaceList.length} 张）`)
+        else message.info('未检测到可用网卡')
       }
     } catch (e: unknown) {
       if (!mountedRef.current) return
-      setInterfaceError(e instanceof Error ? e.message : String(e))
+      const errText = e instanceof Error ? e.message : String(e)
+      setInterfaceError(errText)
+      if (options?.toast) message.error(`刷新网卡失败：${errText}`)
     } finally {
       if (mountedRef.current) setInterfacesLoading(false)
     }
-  }, [form])
+  }, [form, message])
 
   useEffect(() => {
     mountedRef.current = true
@@ -556,6 +642,7 @@ export default function SiteSettings({
     void loadSettings()
     void refreshWifiNetworks()
     void refreshUsbDevices()
+    void refreshSerialPorts()
     void refreshNetworkResources()
     const onImported = (): void => {
       void loadSettings(true)
@@ -567,7 +654,7 @@ export default function SiteSettings({
       settingsLoadGeneration.current += 1
       window.removeEventListener('settings-imported', onImported)
     }
-  }, [loadSettings, refreshWifiNetworks, refreshUsbDevices, refreshNetworkResources])
+  }, [loadSettings, refreshWifiNetworks, refreshUsbDevices, refreshSerialPorts, refreshNetworkResources])
 
   useEffect(() => {
     if (!settingsLoaded) return
@@ -1102,12 +1189,13 @@ export default function SiteSettings({
             </Button>
           )}
           <Button
-            icon={<SyncOutlined spin={usbLoading || wifiScanning || publicWifiScanning || interfacesLoading} />}
+            icon={<SyncOutlined spin={usbLoading || wifiScanning || publicWifiScanning || interfacesLoading || serialPortsLoading} />}
             onClick={() => {
               void refreshUsbDevices()
-              void refreshWifiNetworks()
-              void refreshPublicWifiNetworks()
-              void refreshNetworkResources()
+              void refreshWifiNetworks(undefined, { forceScan: true })
+              void refreshPublicWifiNetworks(undefined, { forceScan: true })
+              void refreshSerialPorts()
+              void refreshNetworkResources({ interfacesOnly: routeRulesDirty })
             }}
           >
             刷新
@@ -1228,7 +1316,6 @@ export default function SiteSettings({
                 </span>
                 <Button
                   type="primary"
-                  size="small"
                   icon={<PlusOutlined />}
                   onClick={openCreateStationDrawer}
                 >
@@ -1401,7 +1488,6 @@ export default function SiteSettings({
               </div>
               <div className="nic-card-body">
                 <Form.Item
-                  name="wifiInterfaceName"
                   label={
                     <span className="site-label-with-tip">
                       <span>无线网卡</span>
@@ -1409,13 +1495,24 @@ export default function SiteSettings({
                     </span>
                   }
                 >
-                  <Select
-                    allowClear
-                    showSearch
-                    loading={interfacesLoading}
-                    placeholder="选择无线网卡"
-                    options={interfaceSelectOptions}
-                  />
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Form.Item name="wifiInterfaceName" noStyle>
+                      <Select
+                        allowClear
+                        showSearch
+                        loading={interfacesLoading}
+                        style={{ flex: 1, minWidth: 0 }}
+                        placeholder="选择无线网卡"
+                        options={interfaceSelectOptions}
+                        notFoundContent={interfacesLoading ? '正在读取本机网卡…' : '未检测到网卡，可点右侧刷新'}
+                      />
+                    </Form.Item>
+                    <RefreshIconButton
+                      loading={interfacesLoading}
+                      tooltip="刷新本机网卡列表"
+                      onClick={() => { void refreshNetworkResources({ interfacesOnly: true, toast: true }) }}
+                    />
+                  </Space.Compact>
                 </Form.Item>
 
                 <Form.Item
@@ -1469,7 +1566,6 @@ export default function SiteSettings({
                 ) : (
                   <div className="site-grid-2">
                     <Form.Item
-                      name="wifiSsid"
                       label={
                         <span className="site-label-with-tip">
                           <span>默认随身 WiFi</span>
@@ -1477,20 +1573,37 @@ export default function SiteSettings({
                         </span>
                       }
                     >
-                      <AutoComplete
-                        allowClear
-                        popupMatchSelectWidth={false}
-                        placeholder={wifiScanning ? '扫描中...' : '选择或输入 SSID'}
-                        options={wifiOptions}
-                        onFocus={() => {
-                          if (!wifiScanning && wifiNetworks.length === 0) {
-                            void refreshWifiNetworks(privateNicState)
-                          }
-                        }}
-                        filterOption={(input, option) =>
-                          String(option?.value || '').toLowerCase().includes(input.toLowerCase())
-                        }
-                      />
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Form.Item name="wifiSsid" noStyle>
+                          <AutoComplete
+                            allowClear
+                            style={{ flex: 1, minWidth: 0 }}
+                            popupMatchSelectWidth={false}
+                            placeholder={wifiScanning ? '扫描中...' : '选择或输入 SSID'}
+                            options={wifiOptions}
+                            notFoundContent={
+                              wifiScanning
+                                ? '正在扫描附近 WiFi…'
+                                : wifiError
+                                  ? `扫描失败：${wifiError}`
+                                  : '未扫到 WiFi，可点右侧刷新重试或手动输入'
+                            }
+                            onFocus={() => {
+                              if (!wifiScanning && wifiNetworks.length === 0) {
+                                void refreshWifiNetworks(privateNicState)
+                              }
+                            }}
+                            filterOption={(input, option) =>
+                              String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                            }
+                          />
+                        </Form.Item>
+                        <RefreshIconButton
+                          loading={wifiScanning}
+                          tooltip="重新扫描附近随身 WiFi"
+                          onClick={() => { void refreshWifiNetworks(privateNicState, { forceScan: true, toast: true }) }}
+                        />
+                      </Space.Compact>
                     </Form.Item>
                     <Form.Item
                       name="wifiPassword"
@@ -1547,7 +1660,6 @@ export default function SiteSettings({
               </div>
               <div className="nic-card-body">
                 <Form.Item
-                  name="publicInterfaceName"
                   label={
                     <span className="site-label-with-tip">
                       <span>{publicNetworkTypeState === 'wifi' ? '办公无线网卡' : '有线网卡'}</span>
@@ -1561,19 +1673,29 @@ export default function SiteSettings({
                     </span>
                   }
                 >
-                  <Select
-                    allowClear
-                    showSearch
-                    loading={interfacesLoading}
-                    placeholder={publicNetworkTypeState === 'wifi' ? '选择办公无线网卡' : '选择以太网网卡'}
-                    options={interfaceSelectOptions}
-                  />
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Form.Item name="publicInterfaceName" noStyle>
+                      <Select
+                        allowClear
+                        showSearch
+                        loading={interfacesLoading}
+                        style={{ flex: 1, minWidth: 0 }}
+                        placeholder={publicNetworkTypeState === 'wifi' ? '选择办公无线网卡' : '选择以太网网卡'}
+                        options={interfaceSelectOptions}
+                        notFoundContent={interfacesLoading ? '正在读取本机网卡…' : '未检测到网卡，可点右侧刷新'}
+                      />
+                    </Form.Item>
+                    <RefreshIconButton
+                      loading={interfacesLoading}
+                      tooltip="刷新本机网卡列表"
+                      onClick={() => { void refreshNetworkResources({ interfacesOnly: true, toast: true }) }}
+                    />
+                  </Space.Compact>
                 </Form.Item>
 
                 {publicNetworkTypeState === 'wifi' && (
                   <div className="site-grid-2">
                     <Form.Item
-                      name="publicWifiSsid"
                       label={
                         <span className="site-label-with-tip">
                           <span>办公 WiFi</span>
@@ -1581,27 +1703,37 @@ export default function SiteSettings({
                         </span>
                       }
                     >
-                      <AutoComplete
-                        allowClear
-                        popupMatchSelectWidth={false}
-                        placeholder={publicWifiScanning ? '扫描中...' : '选择或输入 SSID'}
-                        options={publicWifiOptions}
-                        notFoundContent={
-                          publicWifiScanning
-                            ? '正在扫描本机 WiFi...'
-                            : publicWifiError
-                              ? `扫描失败：${publicWifiError}`
-                              : '未扫到 WiFi，可直接输入 SSID'
-                        }
-                        onFocus={() => {
-                          if (!publicWifiScanning && publicWifiNetworks.length === 0) {
-                            void refreshPublicWifiNetworks(publicNicState)
-                          }
-                        }}
-                        filterOption={(input, option) =>
-                          String(option?.value || '').toLowerCase().includes(input.toLowerCase())
-                        }
-                      />
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Form.Item name="publicWifiSsid" noStyle>
+                          <AutoComplete
+                            allowClear
+                            style={{ flex: 1, minWidth: 0 }}
+                            popupMatchSelectWidth={false}
+                            placeholder={publicWifiScanning ? '扫描中...' : '选择或输入 SSID'}
+                            options={publicWifiOptions}
+                            notFoundContent={
+                              publicWifiScanning
+                                ? '正在扫描本机 WiFi…'
+                                : publicWifiError
+                                  ? `扫描失败：${publicWifiError}`
+                                  : '未扫到 WiFi，可点右侧刷新重试或手动输入'
+                            }
+                            onFocus={() => {
+                              if (!publicWifiScanning && publicWifiNetworks.length === 0) {
+                                void refreshPublicWifiNetworks(publicNicState)
+                              }
+                            }}
+                            filterOption={(input, option) =>
+                              String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                            }
+                          />
+                        </Form.Item>
+                        <RefreshIconButton
+                          loading={publicWifiScanning}
+                          tooltip="重新扫描附近办公 WiFi"
+                          onClick={() => { void refreshPublicWifiNetworks(publicNicState, { forceScan: true, toast: true }) }}
+                        />
+                      </Space.Compact>
                     </Form.Item>
                     <Form.Item
                       name="publicWifiPassword"
@@ -1790,29 +1922,60 @@ export default function SiteSettings({
                             setDirtyHint(true)
                           }}
                         />
-                        <Select
-                          placeholder="网卡"
-                          value={rule.interface_name || undefined}
-                          options={interfaces.map((i) => ({ label: i.name, value: i.name }))}
-                          onChange={(v) => {
-                            const next = [...routeRules]
-                            next[idx] = { ...next[idx], interface_name: v }
-                            setRouteRules(next)
-                            setRouteRulesDirty(true)
-                            setDirtyHint(true)
-                          }}
-                        />
-                        <Input
-                          placeholder="SSID（可选）"
-                          value={rule.expected_ssid || ''}
-                          onChange={(e) => {
-                            const next = [...routeRules]
-                            next[idx] = { ...next[idx], expected_ssid: e.target.value }
-                            setRouteRules(next)
-                            setRouteRulesDirty(true)
-                            setDirtyHint(true)
-                          }}
-                        />
+                        <Space.Compact style={{ width: '100%' }}>
+                          <Select
+                            allowClear
+                            showSearch
+                            loading={interfacesLoading}
+                            style={{ flex: 1, minWidth: 0 }}
+                            placeholder="网卡"
+                            value={rule.interface_name || undefined}
+                            options={interfaces.map((i) => ({ label: i.name, value: i.name }))}
+                            onChange={(v) => {
+                              const next = [...routeRules]
+                              next[idx] = { ...next[idx], interface_name: v || '' }
+                              setRouteRules(next)
+                              setRouteRulesDirty(true)
+                              setDirtyHint(true)
+                            }}
+                          />
+                          <RefreshIconButton
+                            loading={interfacesLoading}
+                            tooltip="刷新本机网卡列表"
+                            onClick={() => { void refreshNetworkResources({ interfacesOnly: true, toast: true }) }}
+                          />
+                        </Space.Compact>
+                        <Space.Compact style={{ width: '100%' }}>
+                          <AutoComplete
+                            allowClear
+                            style={{ flex: 1, minWidth: 0 }}
+                            popupMatchSelectWidth={false}
+                            placeholder={wifiScanning ? '扫描中...' : 'SSID（可选）'}
+                            value={rule.expected_ssid || ''}
+                            options={wifiOptions}
+                            notFoundContent={wifiScanning ? '正在扫描附近 WiFi…' : '未扫到 WiFi，可点右侧刷新或手填'}
+                            filterOption={(input, option) =>
+                              String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                            }
+                            onChange={(val) => {
+                              const next = [...routeRules]
+                              next[idx] = { ...next[idx], expected_ssid: String(val ?? '') }
+                              setRouteRules(next)
+                              setRouteRulesDirty(true)
+                              setDirtyHint(true)
+                            }}
+                          />
+                          <RefreshIconButton
+                            loading={wifiScanning}
+                            tooltip="重新扫描附近 WiFi"
+                            onClick={() => {
+                              void refreshWifiNetworks(rule.interface_name || privateNicState, {
+                                forceScan: true,
+                                toast: true
+                              })
+                            }}
+                          />
+                        </Space.Compact>
                         <Popconfirm
                           title="确认删除此条分流规则？"
                           okText="删除"
@@ -1973,12 +2136,41 @@ export default function SiteSettings({
                     label={
                       <span className="site-label-with-tip">
                         <span>USB 串口</span>
-                        <Tip title="留空或填 auto 自动探测串口号，也可指定如 COM5" />
+                        <Tip title="留空或填 auto 自动探测串口号，也可从下拉选择或手填如 COM5" />
                       </span>
                     }
-                    name="workbenchSerialPort"
                   >
-                    <Input placeholder="auto / COM5" />
+                    <Space.Compact style={{ width: '100%' }}>
+                      <Form.Item name="workbenchSerialPort" noStyle>
+                        <AutoComplete
+                          allowClear
+                          style={{ flex: 1, minWidth: 0 }}
+                          popupMatchSelectWidth={false}
+                          placeholder={serialPortsLoading ? '扫描串口中...' : 'auto / COM5'}
+                          options={serialPortOptions}
+                          notFoundContent={
+                            serialPortsLoading
+                              ? '正在扫描本机串口…'
+                              : serialPortsError
+                                ? `扫描失败：${serialPortsError}`
+                                : '未检测到串口，可填 auto 或点右侧刷新'
+                          }
+                          onFocus={() => {
+                            if (!serialPortsLoading && serialPorts.length === 0) {
+                              void refreshSerialPorts(false)
+                            }
+                          }}
+                          filterOption={(input, option) =>
+                            String(option?.label || option?.value || '').toLowerCase().includes(input.toLowerCase())
+                          }
+                        />
+                      </Form.Item>
+                      <RefreshIconButton
+                        loading={serialPortsLoading}
+                        tooltip="重新扫描本机 USB 串口"
+                        onClick={() => { void refreshSerialPorts(true) }}
+                      />
+                    </Space.Compact>
                   </Form.Item>
                   <Form.Item label="唤醒超时" name="workbenchWakeTimeoutSec">
                     <Input placeholder="45" addonAfter="秒" />
@@ -2096,35 +2288,79 @@ export default function SiteSettings({
                   <Tip title="选择外部 USB / UKey 特征码；同型号无序列号 UKey 请固定 USB 口" />
                 </span>
               </span>
-              <AutoComplete
-                allowClear
-                style={{ width: '100%' }}
-                value={stationDraft.deviceId}
-                placeholder={usbLoading ? '读取中...' : '选择或粘贴'}
-                options={usbOptions}
-                virtual={false}
-                filterOption={(input, option) => {
-                  if (!option || !('searchText' in option)) return false
-                  return typeof option.searchText === 'string'
-                    && option.searchText.includes(input.toLowerCase())
-                }}
-                onChange={(value) => updateStationDraft({ deviceId: String(value ?? '') })}
-              />
+              <Space.Compact style={{ width: '100%' }}>
+                <AutoComplete
+                  allowClear
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={stationDraft.deviceId}
+                  placeholder={usbLoading ? '读取中...' : '选择或粘贴'}
+                  options={usbOptions}
+                  virtual={false}
+                  notFoundContent={
+                    usbLoading
+                      ? '正在扫描 USB / UKey…'
+                      : usbError
+                        ? `读取失败：${usbError}`
+                        : '未检测到外部 USB / UKey，插稳后可点右侧刷新'
+                  }
+                  onFocus={() => {
+                    if (!usbLoading && usbDevices.length === 0) {
+                      void refreshUsbDevices(false)
+                    }
+                  }}
+                  filterOption={(input, option) => {
+                    if (!option || !('searchText' in option)) return false
+                    return typeof option.searchText === 'string'
+                      && option.searchText.includes(input.toLowerCase())
+                  }}
+                  onChange={(value) => updateStationDraft({ deviceId: String(value ?? '') })}
+                />
+                <RefreshIconButton
+                  loading={usbLoading}
+                  tooltip="重新扫描已插入的 USB / UKey"
+                  onClick={() => { void refreshUsbDevices(true) }}
+                />
+              </Space.Compact>
             </div>
 
             <div className="site-field">
-              <span className="site-field-label">随身 WiFi</span>
-              <AutoComplete
-                allowClear
-                style={{ width: '100%' }}
-                value={stationDraft.wifiSsid}
-                placeholder={wifiScanning ? '扫描中...' : '选择或输入 SSID'}
-                options={wifiOptions}
-                filterOption={(input, option) =>
-                  String(option?.value || '').toLowerCase().includes(input.toLowerCase())
-                }
-                onChange={(value) => updateStationDraft({ wifiSsid: String(value ?? '') })}
-              />
+              <span className="site-field-label">
+                <span className="site-label-with-tip">
+                  <span>随身 WiFi</span>
+                  <Tip title="未看到目标随身 WiFi 时，点击右侧刷新按钮重新扫描附近热点，也可直接手动输入 SSID" />
+                </span>
+              </span>
+              <Space.Compact style={{ width: '100%' }}>
+                <AutoComplete
+                  allowClear
+                  style={{ flex: 1, minWidth: 0 }}
+                  popupMatchSelectWidth={false}
+                  value={stationDraft.wifiSsid}
+                  placeholder={wifiScanning ? '扫描中...' : '选择或输入 SSID'}
+                  options={wifiOptions}
+                  notFoundContent={
+                    wifiScanning
+                      ? '正在扫描附近 WiFi…'
+                      : wifiError
+                        ? `扫描失败：${wifiError}`
+                        : '未扫到 WiFi，可点右侧刷新重试或手动输入'
+                  }
+                  onFocus={() => {
+                    if (!wifiScanning && wifiNetworks.length === 0) {
+                      void refreshWifiNetworks(privateNicState)
+                    }
+                  }}
+                  filterOption={(input, option) =>
+                    String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                  }
+                  onChange={(value) => updateStationDraft({ wifiSsid: String(value ?? '') })}
+                />
+                <RefreshIconButton
+                  loading={wifiScanning}
+                  tooltip="重新扫描附近随身 WiFi"
+                  onClick={() => { void refreshWifiNetworks(privateNicState, { forceScan: true, toast: true }) }}
+                />
+              </Space.Compact>
             </div>
 
             <div className="site-field">

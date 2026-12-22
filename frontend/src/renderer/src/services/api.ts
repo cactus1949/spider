@@ -249,6 +249,83 @@ export interface OverviewCellCooldown {
   reason: string
 }
 
+export interface TaskScheduleInfo {
+  task_id: string
+  task_name: string
+  enabled: boolean
+  scheduler_armed: boolean
+  channel: string
+  primary_time: string
+  retry_times: string[]
+  maintenance_window: string
+  next_run_at: string
+  next_run_hhmm: string
+  next_run_day_label: string
+  next_run_kind: string
+  next_run_label: string
+  countdown_text: string
+  skipped_retry_slots: string[]
+}
+
+export interface BuiltinTaskScopeSummary {
+  scope_id: string
+  scope_name: string
+  total: number
+  ok: number
+  miss: number
+  incomplete: number
+  gaps: number
+  has_t0?: boolean
+  indicator_dates?: Record<string, string[]>
+  indicator_months?: Record<string, string[]>
+  t0_indicator_dates?: Record<string, string[]>
+  t1_indicator_dates?: Record<string, string[]>
+  t0_indicator_months?: Record<string, string[]>
+  t1_indicator_months?: Record<string, string[]>
+}
+
+export interface BuiltinTaskStatusItem {
+  task_id: string
+  role: string
+  retention_days: number
+  start_date: string
+  end_date: string
+  total_cells: number
+  ok_cells: number
+  missing_cells: number
+  incomplete_cells: number
+  no_data_cells?: number
+  cooldown_skipped?: number
+  total_gaps: number
+  t0_gaps?: number
+  t1_gaps?: number
+  t1_selected?: number
+  t1_deferred?: number
+  hot_days?: number
+  max_historical_days?: number
+  max_run_minutes?: number
+  date_order?: string
+  fill_rate_pct: number
+  indicators_with_gaps: string[]
+  indicator_dates?: Record<string, string[]>
+  indicator_months?: Record<string, string[]>
+  t0_indicator_dates?: Record<string, string[]>
+  t1_indicator_dates?: Record<string, string[]>
+  t0_indicator_months?: Record<string, string[]>
+  t1_indicator_months?: Record<string, string[]>
+  needed_station_ids: string[]
+  scopes?: BuiltinTaskScopeSummary[]
+  schedule?: TaskScheduleInfo
+}
+
+export interface BuiltinTaskStatusResponse {
+  items: Record<string, BuiltinTaskStatusItem>
+  schedules?: Record<string, TaskScheduleInfo>
+  scheduler_armed?: boolean
+  channel?: string
+  next_overall?: TaskScheduleInfo | null
+}
+
 export interface OverviewCell {
   status: 'ok' | 'partial' | 'empty' | 'miss' | 'future' | 'no_data'
   size?: number
@@ -493,6 +570,12 @@ export interface UsbDeviceOption {
   pid?: string
   ukeyCandidate?: boolean
   serial?: string
+}
+
+export interface SerialPortOption {
+  device: string
+  description?: string
+  hwid?: string
 }
 
 export interface UkeyCertificate {
@@ -761,23 +844,7 @@ export const api = {
   // ---- 任务配置（SQLite 存储，替代 localStorage） ----
   listTaskConfigs: () => req<Record<string, unknown>[]>('/api/task-configs'),
   getBuiltinTaskStatus: () =>
-    req<{
-      items: Record<string, {
-        task_id: string
-        role: string
-        retention_days: number
-        start_date: string
-        end_date: string
-        total_cells: number
-        ok_cells: number
-        missing_cells: number
-        incomplete_cells: number
-        total_gaps: number
-        fill_rate_pct: number
-        indicators_with_gaps: string[]
-        needed_station_ids: string[]
-      }>
-    }>('/api/task-configs/builtin-status'),
+    req<BuiltinTaskStatusResponse>('/api/task-configs/builtin-status'),
   saveTaskConfig: (id: string, body: Record<string, unknown>) =>
     req<{ status: string }>(`/api/task-configs/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -1028,13 +1095,15 @@ export const api = {
       body: JSON.stringify(body)
     }),
   currentWifi: () => req<CurrentWifiResult>('/api/network/wifi/current'),
-  listWifiNetworks: (interfaceName = '', options?: { realOnly?: boolean }) => {
+  listWifiNetworks: (interfaceName = '', options?: { realOnly?: boolean; forceScan?: boolean }) => {
     const params = new URLSearchParams()
     if (interfaceName.trim()) params.set('interface_name', interfaceName.trim())
     if (options?.realOnly) params.set('real_only', 'true')
+    if (options?.forceScan) params.set('force_scan', 'true')
     const qs = params.toString()
     return req<WifiNetworksResult>(`/api/network/wifi/networks${qs ? `?${qs}` : ''}`)
   },
+  listSerialPorts: () => req<{ ports: SerialPortOption[]; error?: string }>('/api/network/serial-ports'),
   applyRouteRules: () =>
     req<RouteApplyResult>('/api/network/route-rules/apply', { method: 'POST' }),
 

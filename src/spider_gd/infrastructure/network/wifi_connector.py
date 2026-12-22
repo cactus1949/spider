@@ -27,7 +27,7 @@ _WINDOWS_WLAN_SCAN_SETTLE_SEC = 2.2
 _last_windows_wlan_scan_ts: float = 0.0
 
 
-def _trigger_windows_wlan_scan() -> bool:
+def _trigger_windows_wlan_scan(force: bool = False) -> bool:
     """调用 Windows 原生 wlanapi.dll WlanScan 触发一次无干扰主动射频扫描。
 
     Windows 无线网卡在已连某个热点时，``netsh wlan show networks`` 默认只读过期缓存
@@ -38,7 +38,7 @@ def _trigger_windows_wlan_scan() -> bool:
     if sys.platform != "win32":
         return False
     now = time.monotonic()
-    if now - _last_windows_wlan_scan_ts < _WINDOWS_WLAN_SCAN_COOLDOWN_SEC:
+    if not force and now - _last_windows_wlan_scan_ts < _WINDOWS_WLAN_SCAN_COOLDOWN_SEC:
         return False
     try:
         wlanapi = ctypes.WinDLL("wlanapi.dll")
@@ -181,26 +181,39 @@ def _try_decode(raw: bytes, encoding: str) -> str:
     return "" if _has_control_char(text) else text
 
 
-def windows_wlan_profile_name(ssid: str) -> str:
-    """为 SSID 生成只含 ASCII 的 WLAN 配置名。
+_SAFE_ASCII_PROFILE_RE = re.compile(r"\A[A-Za-z0-9._ -]{1,32}\Z")
 
-    netsh 用配置名查找配置，再用配置里的 SSID 去连网络。配置名如果直接用中文，
-    和 ``ssid=`` 参数对不上时会报「配置文件中不存在 SSID」。
+
+def windows_wlan_profile_name(ssid: str) -> str:
+    """为 SSID 生成 Windows WLAN 配置名（与真实 SSID 对应、避免难懂的哈希名）。
+
+    - 纯英文/数字等安全 ASCII SSID（如 ``mFi_2BB870``、``free``）直接使用原名，
+      Windows「已知网络」中显示原 WiFi 名，不会多出陌生别名；
+    - 含中文或特殊字符的 SSID（如 ``iPhone什么``）因 ``netsh`` 命令行编码限制，
+      使用带可读前缀的纯 ASCII 别名 ``gdpower-<英文前缀>-<6位摘要>``。
 
     Args:
         ssid: 已还原的 WiFi 名称。
 
     Returns:
-        str: ``spider-gd-`` 加 SSID 的稳定短摘要。
+        str: 安全且稳定的 Windows WLAN 配置名。
 
     Examples:
-        >>> windows_wlan_profile_name("iPhone什么").startswith("spider-gd-")
+        >>> windows_wlan_profile_name("mFi_2BB870")
+        'mFi_2BB870'
+        >>> windows_wlan_profile_name("iPhone什么").startswith("gdpower-iPhone-")
         True
-        >>> windows_wlan_profile_name("WiFiA") != windows_wlan_profile_name("WiFiB")
+        >>> windows_wlan_profile_name("WiFi甲") != windows_wlan_profile_name("WiFi乙")
         True
     """
-    digest = hashlib.sha256(ssid.encode("utf-8")).hexdigest()[:12]
-    return f"spider-gd-{digest}"
+    clean = (ssid or "").strip()
+    if clean and _SAFE_ASCII_PROFILE_RE.match(clean):
+        return clean
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:6]
+    ascii_part = re.sub(r"[^A-Za-z0-9_-]+", "", clean)[:12].strip("-_")
+    if ascii_part:
+        return f"gdpower-{ascii_part}-{digest}"
+    return f"gdpower-wifi-{digest}"
 
 
 def ssid_utf8_hex(ssid: str) -> str:
@@ -441,7 +454,7 @@ class WifiConnector:
         return ""
 
     def scan_networks(
-        self, interface_name: str = "", *, active_scan: bool = False,
+        self, interface_name: str = "", *, active_scan: bool = True, force_scan: bool = False,
     ) -> tuple[list[WifiNetwork], str]:
         """单次扫描可用 WiFi 并返回 ``(networks, current_ssid)``，避免重复触发系统扫描命令。"""
         if self.platform == "unsupported":
@@ -449,7 +462,9 @@ class WifiConnector:
         if self.platform == "macos":
             return self._scan_macos_networks(interface_name)
         if self.platform == "windows":
-            networks = self._list_windows_networks(interface_name, active_scan=active_scan)
+            networks = self._list_windows_networks(
+                interface_name, active_scan=active_scan, force_scan=force_scan,
+            )
         elif self.platform == "linux":
             networks = self._list_linux_networks(interface_name)
         else:
@@ -462,8 +477,12 @@ class WifiConnector:
             item.current = bool(current and item.ssid == current)
         return networks, current
 
-    def list_networks(self, interface_name: str = "", *, active_scan: bool = False) -> list[WifiNetwork]:
-        networks, _ = self.scan_networks(interface_name, active_scan=active_scan)
+    def list_networks(
+        self, interface_name: str = "", *, active_scan: bool = True, force_scan: bool = False,
+    ) -> list[WifiNetwork]:
+        networks, _ = self.scan_networks(
+            interface_name, active_scan=active_scan, force_scan=force_scan,
+        )
         return networks
 
     def _connect(self, options: WifiConnectOptions) -> list[str]:
@@ -846,14 +865,14 @@ class WifiConnector:
         return networks
 
     def _list_windows_networks(
-        self, interface_name: str = "", *, active_scan: bool = False,
+        self, interface_name: str = "", *, active_scan: bool = True, force_scan: bool = False,
     ) -> list[WifiNetwork]:
         cmd = ["netsh", "wlan", "show", "networks", "mode=bssid"]
         if interface_name.strip():
             cmd.append(f"interface={interface_name.strip()}")
         is_real_windows = sys.platform == "win32" and self.runner is subprocess.run
-        if active_scan and is_real_windows:
-            if _trigger_windows_wlan_scan():
+        if (active_scan or force_scan) and is_real_windows:
+            if _trigger_windows_wlan_scan(force=force_scan):
                 self.sleeper(_WINDOWS_WLAN_SCAN_SETTLE_SEC)
         result = self._run(cmd, timeout=12, decode=_decode_netsh_output)
         if result.returncode != 0:
@@ -861,7 +880,7 @@ class WifiConnector:
         networks = self._parse_windows_networks(result.stdout)
         # Windows 无线网卡处于已连接状态时，netsh 默认只返回 1 条过期缓存（当前热点）；
         # 若结果 <= 1 条，自动补发一次非侵入式 WlanScan 刷新附近所有可用热点。
-        if not active_scan and is_real_windows and len(networks) <= 1:
+        if not active_scan and not force_scan and is_real_windows and len(networks) <= 1:
             if _trigger_windows_wlan_scan():
                 self.sleeper(_WINDOWS_WLAN_SCAN_SETTLE_SEC)
                 retry = self._run(cmd, timeout=12, decode=_decode_netsh_output)

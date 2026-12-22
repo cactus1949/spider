@@ -110,6 +110,7 @@ class WorkflowRunRequest(BaseModel):
     skip_steps: str = ""
     reference_date: str = ""
     slots: list[str] = Field(default_factory=list)
+    force_rerun: bool = False
 
 
 class DateProfileRequest(BaseModel):
@@ -1661,27 +1662,92 @@ def create_app(
 
     @app.get("/api/task-configs/builtin-status")
     async def builtin_task_status() -> dict[str, Any]:
-        """返回内置「公有 / 私有」全量填满任务在当前保留期内的到位率与缺口概览。"""
+        """返回内置「公有 / 私有」全量填满任务在当前保留期内的到位率、缺口与下次自动执行计划。"""
         from spider_gd.core.builtin_tasks import (
             BUILTIN_PRIVATE_ID,
             BUILTIN_PUBLIC_ID,
+            compute_task_next_run,
             ensure_builtin_tasks,
             plan_task_gap_fill,
         )
+        from spider_gd.core.runtime_ops import load_runtime_ops_config
+        from spider_gd.release_channel import runtime_release
 
         ensure_builtin_tasks(service._ctx.state_store)
         default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+        ops_cfg = load_runtime_ops_config(service._ctx.state_store)
+        channel = str(runtime_release().get("channel") or "stable")
+        scheduler_armed = True
+
         statuses: dict[str, Any] = {}
+        schedules: dict[str, dict[str, Any]] = {}
         for tid in (BUILTIN_PUBLIC_ID, BUILTIN_PRIVATE_ID):
             cfg = service._ctx.state_store.get_task_config(tid)
             if cfg:
-                statuses[tid] = await asyncio.to_thread(
+                plan = await asyncio.to_thread(
                     plan_task_gap_fill,
                     service._ctx.state_store,
                     cfg,
                     default_download_dir=default_dl,
                 )
-        return {"items": statuses}
+                sched_info = compute_task_next_run(
+                    cfg,
+                    maintenance_cfg=ops_cfg,
+                    total_gaps=int(plan.get("total_gaps") or 0),
+                    scheduler_armed=scheduler_armed,
+                    channel=channel,
+                )
+                plan["schedule"] = sched_info
+                statuses[tid] = plan
+                schedules[tid] = sched_info
+
+        # 也为其他自定义任务计算下次执行时间，并汇总全局最早一次计划执行
+        all_configs = service._ctx.state_store.list_task_configs()
+        for cfg in all_configs:
+            tid = str(cfg.get("id") or "")
+            if not tid or tid in schedules:
+                continue
+            gaps: int | None = None
+            plan: dict[str, Any] | None = None
+            if cfg.get("auto_fill_gaps"):
+                try:
+                    plan = await asyncio.to_thread(
+                        plan_task_gap_fill,
+                        service._ctx.state_store,
+                        cfg,
+                        default_download_dir=default_dl,
+                    )
+                    gaps = int(plan.get("total_gaps") or 0)
+                except Exception:
+                    plan = None
+                    gaps = None
+            sched_info = compute_task_next_run(
+                cfg,
+                maintenance_cfg=ops_cfg,
+                total_gaps=gaps,
+                scheduler_armed=scheduler_armed,
+                channel=channel,
+            )
+            if plan is not None:
+                plan["schedule"] = sched_info
+                statuses[tid] = plan
+            schedules[tid] = sched_info
+
+        next_overall: dict[str, Any] | None = None
+        for sched_info in schedules.values():
+            at = str(sched_info.get("next_run_at") or "")
+            if not sched_info.get("enabled") or not at:
+                continue
+            if next_overall is None or at < str(next_overall.get("next_run_at") or ""):
+                next_overall = sched_info
+
+        return {
+            "items": statuses,
+            "schedules": schedules,
+            "scheduler_armed": scheduler_armed,
+            "channel": channel,
+            "next_overall": next_overall,
+        }
 
     @app.get("/api/task-configs/export-all")
     async def export_all_task_configs() -> Any:
@@ -1993,6 +2059,7 @@ def create_app(
         reference_date: str = "",
         prepared: dict | None = None,
         wait_for_hardware: bool = False,
+        force_rerun: bool = False,
     ):
         from spider_gd.infrastructure.hardware_lease import (
             HardwareLease,
@@ -2200,8 +2267,9 @@ def create_app(
             if reference_date.strip():
                 cfg["reference_date"] = reference_date.strip()
 
-            # 保留期全量补缺模式：按本地缺口精确展开日期/月份清单；若已 100% 到位则直接回报完成
-            if cfg.get("auto_fill_gaps"):
+            # 保留期全量补缺模式：按本地缺口精确展开日期/月份清单；若已 100% 到位则直接回报完成。
+            # 手动「试跑一次」显式传 force_rerun=True 时跳过缺口短路，直接按当期日常窗口重跑。
+            if cfg.get("auto_fill_gaps") and not force_rerun:
                 from spider_gd.core.builtin_tasks import prepare_gap_fill_task_config
 
                 ref_day = None
@@ -4605,11 +4673,14 @@ def create_app(
             }
 
     @app.get("/api/network/wifi/networks")
-    async def list_wifi_networks(interface_name: str = "", real_only: bool = False) -> dict[str, Any]:
+    async def list_wifi_networks(
+        interface_name: str = "", real_only: bool = False, force_scan: bool = False,
+    ) -> dict[str, Any]:
         """扫描附近可用 WiFi，供设置页选择目标 SSID。
 
         当 ``real_only=True``（如「外网网卡 → 办公 WiFi」）时，始终扫描本机真实无线网卡，
         即使站点指向本地模拟站也不返回虚拟工作台热点。
+        当 ``force_scan=True``（手动点击刷新图标）时，绕过 5 秒扫描冷却立即主动重扫。
         """
         from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
         from spider_gd.infrastructure.network import WifiConnector
@@ -4620,13 +4691,25 @@ def create_app(
                     interface_name.strip()
                     or str(service._ctx.state_store.get_setting("publicInterfaceName") or "").strip()
                 )
-                return WifiConnector().scan_networks(iface)
+                connector = WifiConnector()
+                if force_scan:
+                    try:
+                        return connector.scan_networks(iface, force_scan=True)
+                    except TypeError:
+                        return connector.scan_networks(iface)
+                return connector.scan_networks(iface)
             hw_provider = resolve_hardware_provider(service._ctx)
             iface = (
                 interface_name.strip()
                 or str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
             )
-            nets = hw_provider.list_wifi_networks(iface)
+            if force_scan:
+                try:
+                    nets = hw_provider.list_wifi_networks(iface, force_scan=True)
+                except TypeError:
+                    nets = hw_provider.list_wifi_networks(iface)
+            else:
+                nets = hw_provider.list_wifi_networks(iface)
             try:
                 cur = hw_provider.current_ssid(iface)
             except Exception:
@@ -4654,6 +4737,65 @@ def create_app(
                 "current_ssid": "",
                 "error": str(exc),
             }
+
+    @app.get("/api/network/serial-ports")
+    async def list_serial_ports() -> dict[str, Any]:
+        """扫描本机可用 USB 串口（COM / cu.usb*），供工作站串口下拉选择。"""
+        def _probe() -> list[dict[str, str]]:
+            out: list[dict[str, str]] = []
+            try:
+                from serial.tools import list_ports
+            except ImportError:
+                list_ports = None
+
+            if list_ports is not None:
+                for p in list_ports.comports():
+                    dev = str(getattr(p, "device", "") or "").strip()
+                    if not dev:
+                        continue
+                    out.append({
+                        "device": dev,
+                        "description": str(getattr(p, "description", "") or "").strip(),
+                        "hwid": str(getattr(p, "hwid", "") or "").strip(),
+                    })
+                return out
+
+            if sys.platform == "win32":
+                try:
+                    import winreg  # type: ignore[import-not-found]
+
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM"
+                    ) as key:
+                        idx = 0
+                        while True:
+                            try:
+                                name, val, _ = winreg.EnumValue(key, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            dev = str(val or "").strip()
+                            if dev:
+                                out.append({
+                                    "device": dev,
+                                    "description": str(name or "").strip(),
+                                    "hwid": "",
+                                })
+                except Exception:
+                    pass
+                out.sort(key=lambda item: item["device"])
+                return out
+
+            for pattern in ("/dev/cu.usb*", "/dev/ttyUSB*", "/dev/ttyACM*"):
+                for path in sorted(Path("/").glob(pattern.lstrip("/"))):
+                    out.append({"device": str(path), "description": "USB 串口", "hwid": ""})
+            return out
+
+        try:
+            ports = await asyncio.to_thread(_probe)
+            return {"ports": ports, "error": ""}
+        except Exception as exc:
+            return {"ports": [], "error": str(exc)}
 
     # ---- WifiRack 移动工作台联动接口（按 SSID 动态唤醒 / 动态认槽 / 档案同步） ----
 
@@ -5702,16 +5844,17 @@ def create_app(
             download_dir=body.download_dir, headless=body.headless, minimized=body.minimized)
 
     @app.get("/api/tasks/{name}/run/stream")
-    async def get_task_stream(name: str, cert_password: str = "", account: str = "", account_password: str = "", download_dir: str = "", headless: str = "false", minimized: str = "false", reference_date: str = ""):
+    async def get_task_stream(name: str, cert_password: str = "", account: str = "", account_password: str = "", download_dir: str = "", headless: str = "false", minimized: str = "false", reference_date: str = "", force_rerun: bool = False):
         return await run_task_stream(name, cert_password=cert_password, account=account,
             account_password=account_password, download_dir=download_dir, headless=headless,
-            minimized=minimized, reference_date=reference_date)
+            minimized=minimized, reference_date=reference_date, force_rerun=force_rerun)
 
     @app.post("/api/tasks/{name}/run/stream")
     async def post_task_stream(name: str, body: WorkflowRunRequest):
         return await run_task_stream(name, cert_password=body.cert_password,
             account=body.account, account_password=body.account_password,
-            download_dir=body.download_dir, headless=body.headless, minimized=body.minimized, reference_date=body.reference_date)
+            download_dir=body.download_dir, headless=body.headless, minimized=body.minimized,
+            reference_date=body.reference_date, force_rerun=bool(body.force_rerun))
 
     @app.post("/api/diagnostics/bundle")
     async def download_diagnostics_bundle(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
@@ -5920,30 +6063,93 @@ def create_app(
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
-    def _next_scheduled_run_info() -> dict[str, str] | None:
+    def _next_scheduled_run_info() -> dict[str, Any] | None:
+        from spider_gd.core.builtin_tasks import (
+            BUILTIN_PRIVATE_ID,
+            BUILTIN_PUBLIC_ID,
+            compute_task_next_run,
+            plan_task_gap_fill,
+        )
+        from spider_gd.core.runtime_ops import load_runtime_ops_config
+        from spider_gd.release_channel import runtime_release
+
+        channel = str(runtime_release().get("channel") or "stable")
+        default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+        # 优先按真实任务配置 + 保留期缺口计算（已 100% 到位的任务自动跳过今日补缺重试点，
+        # 确保全局顶栏、首页总览和任务卡片三处看到的下次执行时间完全一致）
+        try:
+            ops_cfg = load_runtime_ops_config(service._ctx.state_store)
+            best: dict[str, Any] | None = None
+            best_gaps: int | None = None
+            for cfg in service._ctx.state_store.list_task_configs():
+                if not cfg.get("enabled"):
+                    continue
+                gaps: int | None = None
+                if cfg.get("auto_fill_gaps"):
+                    try:
+                        plan = plan_task_gap_fill(
+                            service._ctx.state_store,
+                            cfg,
+                            default_download_dir=default_dl,
+                        )
+                        gaps = int(plan.get("total_gaps") or 0)
+                    except Exception:
+                        gaps = None
+                info = compute_task_next_run(
+                    cfg,
+                    maintenance_cfg=ops_cfg,
+                    total_gaps=gaps,
+                    scheduler_armed=True,
+                    channel=channel,
+                )
+                if info.get("next_run_at") and (
+                    best is None or str(info["next_run_at"]) < str(best["next_run_at"])
+                ):
+                    best = info
+                    best_gaps = gaps
+            if best:
+                return {
+                    "job_id": best.get("task_id") or "",
+                    "task_name": best.get("task_name") or "",
+                    "next_run_at": best.get("next_run_at") or "",
+                    "next_run_hhmm": best.get("next_run_hhmm") or "",
+                    "next_run_day_label": best.get("next_run_day_label") or "",
+                    "next_run_kind": best.get("next_run_kind") or "",
+                    "next_run_label": best.get("next_run_label") or "",
+                    "total_gaps": best_gaps,
+                    "countdown_text": best.get("countdown_text") or "",
+                    "scheduler_armed": True,
+                    "channel": channel,
+                }
+        except Exception:
+            pass
+
         sched = getattr(service._ctx, "scheduler", None)
         inner = getattr(sched, "_scheduler", None)
-        if inner is None:
-            return None
-        try:
-            jobs = inner.get_jobs()
-        except Exception:
-            return None
-        earliest = None
-        for job in jobs:
-            nrt = getattr(job, "next_run_time", None)
-            if nrt is None:
-                continue
-            if earliest is None or nrt < earliest[0]:
-                earliest = (nrt, str(getattr(job, "id", "") or ""))
-        if earliest is None:
-            return None
-        nrt, job_id = earliest
-        return {
-            "job_id": job_id,
-            "next_run_at": nrt.strftime("%Y-%m-%d %H:%M"),
-            "next_run_hhmm": nrt.strftime("%H:%M"),
-        }
+        if inner is not None:
+            try:
+                jobs = inner.get_jobs()
+            except Exception:
+                jobs = []
+            earliest = None
+            for job in jobs:
+                nrt = getattr(job, "next_run_time", None)
+                if nrt is None:
+                    continue
+                if earliest is None or nrt < earliest[0]:
+                    earliest = (nrt, str(getattr(job, "id", "") or ""), str(getattr(job, "name", "") or ""))
+            if earliest is not None:
+                nrt, job_id, job_name = earliest
+                return {
+                    "job_id": job_id,
+                    "task_name": job_name,
+                    "next_run_at": nrt.strftime("%Y-%m-%d %H:%M"),
+                    "next_run_hhmm": nrt.strftime("%H:%M"),
+                    "next_run_kind": "daily",
+                    "scheduler_armed": True,
+                    "channel": channel,
+                }
+        return None
 
     @app.get("/api/browser/status")
     async def shared_browser_status() -> dict[str, Any]:

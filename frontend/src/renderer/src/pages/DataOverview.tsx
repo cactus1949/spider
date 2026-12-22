@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Alert, App as AntApp, Button, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
+import { useNavigate } from 'react-router-dom'
+import { Alert, App as AntApp, Button, Dropdown, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
 import {
   AimOutlined,
+  ClockCircleOutlined,
   CloseOutlined,
   CloudUploadOutlined,
   CopyOutlined,
@@ -10,6 +12,7 @@ import {
   DownloadOutlined,
   FileExcelOutlined,
   FolderOpenOutlined,
+  PlayCircleOutlined,
   ReloadOutlined,
   SyncOutlined,
   UpOutlined
@@ -18,12 +21,17 @@ import dayjs from 'dayjs'
 import {
   api,
   backendUrl,
+  type BuiltinTaskScopeSummary,
+  type BuiltinTaskStatusItem,
+  type BuiltinTaskStatusResponse,
   type OverviewCell,
   type OverviewMatrixResult,
   type OverviewRow,
-  type OverviewScope
+  type OverviewScope,
+  type TaskScheduleInfo
 } from '../services/api'
 import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
+import SchedulePlanPopover from '../components/SchedulePlanPopover'
 import './DataOverview.css'
 
 type Density = 'compact' | 'normal' | 'large'
@@ -135,8 +143,10 @@ function mergeMatrices(
 }
 
 export default function DataOverview(): JSX.Element {
+  const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
   const todayIso = useMemo(() => dayjs().format('YYYY-MM-DD'), [])
+  const [builtinStatusResp, setBuiltinStatusResp] = useState<BuiltinTaskStatusResponse | null>(null)
   const [range, setRange] = useState(() => ({
     start: dayjs().subtract(INITIAL_PAST_DAYS, 'day').format('YYYY-MM-DD'),
     end: dayjs().add(INITIAL_FUTURE_DAYS, 'day').format('YYYY-MM-DD')
@@ -144,7 +154,7 @@ export default function DataOverview(): JSX.Element {
   const [matrix, setMatrix] = useState<OverviewMatrixResult | null>(null)
   const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [currentScope, setCurrentScope] = useState<string>('public')
+  const [currentScope, setCurrentScope] = useState<string>('all_all')
   const [onlyTodayIssues, setOnlyTodayIssues] = useState(false)
   const [density, setDensity] = useState<Density>('normal')
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set())
@@ -163,6 +173,57 @@ export default function DataOverview(): JSX.Element {
   const [catchupProgressOpen, setCatchupProgressOpen] = useState(false)
   const [refetchQueue, setRefetchQueue] = useState<Array<{ title: string; run: CatchupRun }>>([])
   const [refetchIdx, setRefetchIdx] = useState(0)
+  const [quickTaskQueue, setQuickTaskQueue] = useState<Array<{ id: string; title: string }>>([])
+  const [quickTaskIdx, setQuickTaskIdx] = useState(0)
+  const activeQuickTask = quickTaskQueue[quickTaskIdx] || null
+
+  const startBuiltinQueue = (queue: Array<{ id: string; title: string }>): void => {
+    if (queue.length === 0) return
+    setQuickTaskQueue(queue)
+    setQuickTaskIdx(0)
+  }
+
+  const runSingleStationGapFill = (scopeSummary: BuiltinTaskScopeSummary): void => {
+    const indDates = scopeSummary.indicator_dates || {}
+    const indMonths = scopeSummary.indicator_months || {}
+    const indicators = Array.from(new Set([...Object.keys(indDates), ...Object.keys(indMonths)]))
+    if (indicators.length === 0) {
+      message.info(`${scopeSummary.scope_name} 当前无待补缺口`)
+      return
+    }
+    setRefetchQueue([
+      {
+        title: `补当前场站 · ${scopeSummary.scope_name}（${scopeSummary.gaps} 项）`,
+        run: {
+          login: '',
+          indicators,
+          indicatorDates: indDates,
+          indicatorMonths: indMonths,
+          outputDates: {},
+          uploadProfileId: '',
+          autoUpload: false,
+          downloadDir: matrix?.download_dir || '',
+          stationMode: 'all',
+          ukeyStationIds: scopeSummary.scope_id === 'private_default' ? undefined : [scopeSummary.scope_id],
+          waitForHardware: true,
+          storageOverridden: false
+        }
+      }
+    ])
+    setRefetchIdx(0)
+    setCatchupProgressOpen(true)
+  }
+
+  const indicatorLabels = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {}
+    if (!matrix?.data) return map
+    for (const bucket of Object.values(matrix.data)) {
+      for (const row of bucket.rows || []) {
+        if (row.id && row.name) map[row.id] = row.name
+      }
+    }
+    return map
+  }, [matrix])
 
   // 无感横向滚动 refs（滑动窗口 + 像素锚定，支持向左滑至 2000-01-01、向右无限加载未来）
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -256,8 +317,18 @@ export default function DataOverview(): JSX.Element {
     [applyMatrixUpdate]
   )
 
+  const loadBuiltinSchedule = useCallback(async () => {
+    try {
+      const st = await api.getBuiltinTaskStatus()
+      setBuiltinStatusResp(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
   useEffect(() => {
     void loadRange(range.start, range.end, 'replace')
+    void loadBuiltinSchedule()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -266,15 +337,19 @@ export default function DataOverview(): JSX.Element {
     const timer = window.setInterval(() => {
       if (catchupProgressOpen || dragRectRef.current?.active || extendingRef.current) return
       void loadRange(rangeRef.current.start, rangeRef.current.end, 'replace', undefined, true)
+      void loadBuiltinSchedule()
     }, 30000)
     return () => window.clearInterval(timer)
-  }, [catchupProgressOpen, loadRange])
+  }, [catchupProgressOpen, loadRange, loadBuiltinSchedule])
 
   useEffect(() => {
     if (!matrix || !matrix.scopes.length) return
-    if (currentScope === 'all_all') return
+    if (currentScope === 'all_all') {
+      if (matrix.scopes.length <= 1) setCurrentScope(matrix.scopes[0].id)
+      return
+    }
     if (!matrix.scopes.some((s) => s.id === currentScope)) {
-      setCurrentScope(matrix.scopes[0].id)
+      setCurrentScope(matrix.scopes.length > 1 ? 'all_all' : matrix.scopes[0].id)
     }
   }, [matrix, currentScope])
 
@@ -1036,6 +1111,29 @@ export default function DataOverview(): JSX.Element {
       {/* 顶部控制条 */}
       <div className="overview-toolbar">
         <div className="overview-scopes">
+          {(matrix?.scopes.length || 0) > 1 && (() => {
+            const allStats = Object.values(todayOverview.scopeStats)
+            const hasMiss = allStats.some((s) => s.miss > 0)
+            const hasPart = allStats.some((s) => s.part > 0)
+            const allLvl: 'err' | 'warn' | 'ok' = hasMiss ? 'err' : hasPart ? 'warn' : 'ok'
+            return (
+              <>
+                <button
+                  type="button"
+                  title={`全部总览 · 今日到位 ${todayOverview.ok}/${todayOverview.total}`}
+                  className={`overview-scope-btn${!onlyTodayIssues && currentScope === 'all_all' ? ' active' : ''}`}
+                  onClick={() => {
+                    setOnlyTodayIssues(false)
+                    setCurrentScope('all_all')
+                  }}
+                >
+                  <i className={`overview-dot ${allLvl}`} />
+                  全部总览
+                </button>
+                <span className="overview-scope-sep" />
+              </>
+            )
+          })()}
           {(matrix?.scopes || []).map((sc, idx) => {
             const prev = idx > 0 ? matrix?.scopes[idx - 1] : null
             const needSep = prev && prev.kind !== sc.kind
@@ -1062,21 +1160,6 @@ export default function DataOverview(): JSX.Element {
               </span>
             )
           })}
-          {(matrix?.scopes.length || 0) > 1 && (
-            <>
-              <span className="overview-scope-sep" />
-              <button
-                type="button"
-                className={`overview-scope-btn${!onlyTodayIssues && currentScope === 'all_all' ? ' active' : ''}`}
-                onClick={() => {
-                  setOnlyTodayIssues(false)
-                  setCurrentScope('all_all')
-                }}
-              >
-                全部总览
-              </button>
-            </>
-          )}
         </div>
 
         <Space size={8} wrap>
@@ -1126,34 +1209,239 @@ export default function DataOverview(): JSX.Element {
             <span className="overview-lg"><i className="overview-lg-box future" /> 未到水位期</span>
             <span className="overview-lg"><i className="overview-lg-box upd" /> 今日覆盖更新</span>
           </div>
-          {todayOverview.total > 0 && (
-            <div className="overview-legend-right">
-              <span className="overview-today-text">
-                今日到位 <strong>{todayOverview.ok}/{todayOverview.total}</strong>
-              </span>
-              {todayOverview.issueCount > 0 && (
-                <>
-                  <button
-                    type="button"
-                    className={`overview-anomaly-btn${onlyTodayIssues ? ' active' : ''}`}
-                    onClick={() => setOnlyTodayIssues((v) => !v)}
+          <div className="overview-legend-right">
+            {(() => {
+              const items = builtinStatusResp?.items || {}
+              const pubPlan = items.builtin_public
+              const privPlan = items.builtin_private
+              const pubHasGap = Boolean(pubPlan && pubPlan.total_gaps > 0)
+              const privHasGap = Boolean(privPlan && privPlan.total_gaps > 0)
+              const privGapScopes = (privPlan?.scopes || []).filter((s) => s.gaps > 0)
+              const privStationCount = privGapScopes.length
+
+              let activeSched: TaskScheduleInfo | null | undefined = null
+              let activePlan: BuiltinTaskStatusItem | null | undefined = null
+              let extraPlans: Array<{ title: string; plan: BuiltinTaskStatusItem }> | undefined = undefined
+              let prefix = ''
+              let focusScope: string | undefined = undefined
+
+              if (currentScope === 'public') {
+                activePlan = pubPlan
+                activeSched = pubPlan?.schedule
+                prefix = '公有'
+              } else if (currentScope === 'all_all') {
+                activeSched = builtinStatusResp?.next_overall || privPlan?.schedule || pubPlan?.schedule
+                if (pubHasGap && privHasGap && pubPlan && privPlan) {
+                  activePlan = activeSched?.task_id === 'builtin_private' ? privPlan : pubPlan
+                  extraPlans = activePlan === pubPlan
+                    ? [{ title: '私有', plan: privPlan }]
+                    : [{ title: '公有', plan: pubPlan }]
+                } else {
+                  activePlan = privHasGap ? privPlan : (pubHasGap ? pubPlan : (privPlan || pubPlan))
+                }
+                prefix = activeSched?.task_name || ''
+              } else {
+                activePlan = privPlan
+                activeSched = privPlan?.schedule
+                prefix = '私有'
+                focusScope = currentScope
+              }
+              if (!activeSched) return null
+
+              const hasGapFill = currentScope === 'all_all'
+                ? (pubHasGap || privHasGap)
+                : (activeSched.next_run_kind === 'gap_retry' || activeSched.next_run_kind === 'daily_fill')
+
+              let chipText = ''
+              if (!activeSched.enabled) {
+                chipText = `${prefix}自动调度已停用`
+              } else if (currentScope === 'all_all' && pubHasGap && privHasGap) {
+                const privSummary = privStationCount > 1
+                  ? `私有${privStationCount}站缺${privPlan!.total_gaps}`
+                  : `私有缺${privPlan!.total_gaps}`
+                chipText = `下次 ${activeSched.next_run_label}（公有缺${pubPlan!.total_gaps} · ${privSummary}）`
+              } else {
+                chipText = `${prefix}下次 ${activeSched.next_run_label}${activeSched.countdown_text ? `（${activeSched.countdown_text}）` : ''}`
+              }
+
+              // 构造 Bambu Studio 风格的「主按钮 + 下拉选项」补缺动作
+              const runPublic = (): void => startBuiltinQueue([{ id: 'builtin_public', title: '公有补缺' }])
+              const runAllPrivate = (): void => startBuiltinQueue([{ id: 'builtin_private', title: '全部私有补缺' }])
+              const runBoth = (): void => startBuiltinQueue([
+                { id: 'builtin_public', title: '(1/2) 公有补缺' },
+                { id: 'builtin_private', title: '(2/2) 全部私有补缺' }
+              ])
+
+              type BackfillAction = { key: string; label: string; onRun: () => void }
+              let primaryBtn: { label: string; tip: string; onRun: () => void } | null = null
+              let menuActions: BackfillAction[] = []
+
+              if (currentScope === 'all_all') {
+                if (pubHasGap && privHasGap) {
+                  primaryBtn = {
+                    label: '全部补缺',
+                    tip: `依次补采公有（${pubPlan!.total_gaps} 项）与全部私有（${privPlan!.total_gaps} 项）`,
+                    onRun: runBoth
+                  }
+                  menuActions = [
+                    { key: 'both', label: `全部补缺（公有 ${pubPlan!.total_gaps} + 私有 ${privPlan!.total_gaps}）`, onRun: runBoth },
+                    { key: 'public', label: `仅补公有（${pubPlan!.total_gaps} 项）`, onRun: runPublic },
+                    { key: 'private', label: `仅补全部私有（${privStationCount > 0 ? `${privStationCount} 站 · ` : ''}${privPlan!.total_gaps} 项）`, onRun: runAllPrivate }
+                  ]
+                } else if (pubHasGap) {
+                  primaryBtn = { label: '补公有数据', tip: `立即补采公有缺口（${pubPlan!.total_gaps} 项）`, onRun: runPublic }
+                } else if (privHasGap) {
+                  primaryBtn = { label: '补全部私有', tip: `立即补采全部私有场站缺口（${privPlan!.total_gaps} 项）`, onRun: runAllPrivate }
+                }
+              } else if (currentScope === 'public') {
+                if (pubHasGap) {
+                  primaryBtn = { label: '补公有数据', tip: `立即补采公有缺口（${pubPlan!.total_gaps} 项）`, onRun: runPublic }
+                  if (privHasGap) {
+                    menuActions = [
+                      { key: 'public', label: `仅补公有数据（${pubPlan!.total_gaps} 项）`, onRun: runPublic },
+                      { key: 'private', label: `补全部私有（${privStationCount > 0 ? `${privStationCount} 站 · ` : ''}${privPlan!.total_gaps} 项）`, onRun: runAllPrivate },
+                      { key: 'both', label: `全部补缺（公有 + 私有）`, onRun: runBoth }
+                    ]
+                  }
+                }
+              } else {
+                const curStationScope = (privPlan?.scopes || []).find((s) => s.scope_id === currentScope)
+                const curStationGaps = curStationScope?.gaps || 0
+                const otherStations = privGapScopes.filter((s) => s.scope_id !== currentScope)
+                if (curStationScope && curStationGaps > 0) {
+                  const runCurrent = (): void => runSingleStationGapFill(curStationScope)
+                  primaryBtn = {
+                    label: '补当前场站',
+                    tip: `仅补「${curStationScope.scope_name}」缺口（${curStationGaps} 项），不影响其他场站`,
+                    onRun: runCurrent
+                  }
+                  if (otherStations.length > 0 || pubHasGap) {
+                    menuActions = [
+                      { key: 'current', label: `补当前场站（${curStationScope.scope_name} · ${curStationGaps} 项）`, onRun: runCurrent },
+                      { key: 'all_private', label: `补全部私有（${privStationCount} 站 · ${privPlan!.total_gaps} 项）`, onRun: runAllPrivate },
+                      ...(pubHasGap
+                        ? [{ key: 'both', label: `全部补缺（公有 + 私有）`, onRun: runBoth }]
+                        : [])
+                    ]
+                  }
+                } else if (privHasGap) {
+                  const label = otherStations.length > 0 ? `补其余 ${otherStations.length} 站` : '补全部私有'
+                  primaryBtn = {
+                    label,
+                    tip: `当前场站已 100% 到位；点击补采其余待补场站（共 ${privPlan!.total_gaps} 项）`,
+                    onRun: runAllPrivate
+                  }
+                  if (pubHasGap) {
+                    menuActions = [
+                      { key: 'all_private', label: `${label}（${privPlan!.total_gaps} 项）`, onRun: runAllPrivate },
+                      { key: 'both', label: `全部补缺（公有 + 私有）`, onRun: runBoth }
+                    ]
+                  }
+                }
+              }
+
+              return (
+                <Space size={6}>
+                  <SchedulePlanPopover
+                    schedule={activeSched}
+                    plan={activePlan}
+                    extraPlans={extraPlans}
+                    focusScopeId={focusScope}
+                    indicatorLabels={indicatorLabels}
+                    placement="bottomRight"
+                    onRunNow={primaryBtn?.onRun}
+                    onGoToTasks={() => navigate('/tasks')}
                   >
-                    <i className={`overview-dot ${todayOverview.miss > 0 ? 'err' : 'warn'}`} />
-                    {onlyTodayIssues ? '返回全部' : `只看今日异常 (${todayOverview.issueCount})`}
-                  </button>
-                  {onlyTodayIssues && (
+                    {({ openModal }) => (
+                      <button
+                        type="button"
+                        className="overview-anomaly-btn"
+                        style={{
+                          color: !activeSched!.enabled
+                            ? '#8c929a'
+                            : hasGapFill
+                              ? '#1d4ed8'
+                              : '#047857',
+                          borderColor: !activeSched!.enabled
+                            ? 'var(--app-border, #e5e7eb)'
+                            : hasGapFill
+                              ? '#bfdbfe'
+                              : '#a7f3d0',
+                          background: !activeSched!.enabled
+                            ? 'var(--app-surface-subtle, #f8fafc)'
+                            : hasGapFill
+                              ? '#eff6ff'
+                              : '#ecfdf5'
+                        }}
+                        onClick={openModal}
+                      >
+                        <ClockCircleOutlined />
+                        {chipText}
+                      </button>
+                    )}
+                  </SchedulePlanPopover>
+                  {primaryBtn && (
+                    menuActions.length > 1 ? (
+                      <Tooltip title={primaryBtn.tip}>
+                        <Dropdown.Button
+                          type="primary"
+                          icon={<DownOutlined />}
+                          onClick={primaryBtn.onRun}
+                          menu={{
+                            items: menuActions.map((a) => ({ key: a.key, label: a.label })),
+                            onClick: ({ key }) => {
+                              const found = menuActions.find((a) => a.key === key)
+                              found?.onRun()
+                            }
+                          }}
+                        >
+                          <PlayCircleOutlined /> {primaryBtn.label}
+                        </Dropdown.Button>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip title={primaryBtn.tip}>
+                        <Button
+                          type="primary"
+                          icon={<PlayCircleOutlined />}
+                          onClick={primaryBtn.onRun}
+                        >
+                          {primaryBtn.label}
+                        </Button>
+                      </Tooltip>
+                    )
+                  )}
+                </Space>
+              )
+            })()}
+            {todayOverview.total > 0 && (
+              <>
+                <span className="overview-today-text">
+                  今日到位 <strong>{todayOverview.ok}/{todayOverview.total}</strong>
+                </span>
+                {todayOverview.issueCount > 0 && (
+                  <>
                     <button
                       type="button"
-                      className="overview-anomaly-btn"
-                      onClick={() => triggerCatchupForItems(todayOverview.catchupTargets)}
+                      className={`overview-anomaly-btn${onlyTodayIssues ? ' active' : ''}`}
+                      onClick={() => setOnlyTodayIssues((v) => !v)}
                     >
-                      <SyncOutlined /> 重采全部 ({todayOverview.catchupTargets.length})
+                      <i className={`overview-dot ${todayOverview.miss > 0 ? 'err' : 'warn'}`} />
+                      {onlyTodayIssues ? '返回全部' : `只看今日异常 (${todayOverview.issueCount})`}
                     </button>
-                  )}
-                </>
-              )}
-            </div>
-          )}
+                    {onlyTodayIssues && (
+                      <button
+                        type="button"
+                        className="overview-anomaly-btn"
+                        onClick={() => triggerCatchupForItems(todayOverview.catchupTargets)}
+                      >
+                        <SyncOutlined /> 重采全部 ({todayOverview.catchupTargets.length})
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         <div
@@ -1617,6 +1905,34 @@ export default function DataOverview(): JSX.Element {
           setRefetchQueue([])
           setRefetchIdx(0)
           void loadRange(range.start, range.end, 'replace')
+          void loadBuiltinSchedule()
+        }}
+      />
+
+      <ProgressModal
+        open={Boolean(activeQuickTask)}
+        workflowName={activeQuickTask?.id || ''}
+        title={activeQuickTask?.title || '执行任务'}
+        headless={false}
+        minimized={false}
+        isTask={true}
+        suppressResultModal={quickTaskQueue.length > 1 && quickTaskIdx + 1 < quickTaskQueue.length}
+        autoCloseOnFinish={quickTaskQueue.length > 1 && quickTaskIdx + 1 < quickTaskQueue.length}
+        onAutoFinish={() => {
+          if (quickTaskIdx + 1 < quickTaskQueue.length) {
+            setQuickTaskIdx((i) => i + 1)
+          } else {
+            setQuickTaskQueue([])
+            setQuickTaskIdx(0)
+            void loadRange(range.start, range.end, 'replace')
+            void loadBuiltinSchedule()
+          }
+        }}
+        onClose={() => {
+          setQuickTaskQueue([])
+          setQuickTaskIdx(0)
+          void loadRange(range.start, range.end, 'replace')
+          void loadBuiltinSchedule()
         }}
       />
     </div>

@@ -440,7 +440,7 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
           <div style={{ minWidth: 0 }}>
             <h3 id="section-upload" style={{ fontSize: 18, fontWeight: 600, margin: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <span>数据上传</span>
-              <Tooltip title="使用 multipart/form-data 上传（默认文件字段 file，文件夹自动打包为 zip）。网络自动沿用「网站与网络 → 双网卡分流」配置的外网（网线或办公 WiFi），修改后点右下角保存生效。">
+              <Tooltip title="使用 multipart/form-data 上传（默认文件字段 file，文件夹自动打包为 zip）。网络自动沿用「设置 → 双网卡分流」配置的外网（网线或办公 WiFi），修改后点右下角保存生效。">
                 <InfoCircleOutlined style={{ color: '#8c95a2', fontSize: 14, cursor: 'help' }} />
               </Tooltip>
             </h3>

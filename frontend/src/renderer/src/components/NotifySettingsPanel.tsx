@@ -759,7 +759,6 @@ export default function NotifySettingsPanel(): JSX.Element {
                   <Tooltip title="发送测试消息">
                     <Button
                       type="text"
-                      size="small"
                       icon={<SendOutlined />}
                       loading={testingChannel === ch.key}
                       disabled={!loaded || Boolean(testingChannel) || Boolean(togglingChannel)}
@@ -771,7 +770,6 @@ export default function NotifySettingsPanel(): JSX.Element {
                 )}
                 <Button
                   type="text"
-                  size="small"
                   style={{ color: 'var(--apple-label-2)' }}
                   disabled={!loaded}
                   onClick={() => openChannelDrawer(ch.key, false)}
@@ -836,7 +834,6 @@ export default function NotifySettingsPanel(): JSX.Element {
                 {SMTP_PRESETS.map((preset) => (
                   <Button
                     key={preset.label}
-                    size="small"
                     onClick={() => {
                       form.setFieldsValue({
                         deliveryEmailSmtpHost: preset.host,

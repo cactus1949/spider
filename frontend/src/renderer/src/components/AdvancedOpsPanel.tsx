@@ -817,7 +817,7 @@ export default function AdvancedOpsPanel({
                 <DatabaseOutlined />
                 <span>运行缓存与存量诊断</span>
               </span>
-              <Button size="small" type="text" icon={<ReloadOutlined spin={loading} />} onClick={() => void loadOps()}>
+              <Button type="text" icon={<ReloadOutlined spin={loading} />} onClick={() => void loadOps()}>
                 刷新计数
               </Button>
             </div>

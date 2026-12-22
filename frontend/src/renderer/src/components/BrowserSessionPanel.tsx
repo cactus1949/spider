@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Alert, App, Button, Dropdown, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Alert, App, Button, Dropdown, Form, Input, Modal, Select, Space, Tag, Tooltip, Typography } from 'antd'
 import {
   ChromeOutlined,
   ClockCircleOutlined,
   DownOutlined,
   EllipsisOutlined,
   FolderOpenOutlined,
+  PlayCircleOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
   UpOutlined
@@ -14,6 +15,7 @@ import {
 
 import { api, backendUrl, settingsStore, type PinGuardEntry, type RuishuFuseState } from '../services/api'
 import ActiveRunOverlay, { ActiveRunDock, type OverlayMode } from './ActiveRunOverlay'
+import ProgressModal from './ProgressModal'
 
 const PAGE_LOAD_FAILED = '业务页面加载失败（chrome-error），请在专用浏览器中刷新并确认 U-Key 证书客户端已运行后重新登录'
 
@@ -54,8 +56,16 @@ type Run = {
 
 type NextRunInfo = {
   job_id?: string
+  task_name?: string
   next_run_at?: string
   next_run_hhmm?: string
+  next_run_day_label?: string
+  next_run_kind?: string
+  next_run_label?: string
+  total_gaps?: number | null
+  countdown_text?: string
+  scheduler_armed?: boolean
+  channel?: string
 }
 
 type ActiveSessionInfo = {
@@ -83,6 +93,8 @@ type State = {
 
 export default function BrowserSessionPanel(): JSX.Element {
   const navigate = useNavigate()
+  const location = useLocation()
+  const hideTopSchedule = location.pathname === '/' || location.pathname === '/tasks'
   const { message, modal, notification } = App.useApp()
   const [state, setState] = useState<State | null>(null)
   const [pages, setPages] = useState<Page[]>([])
@@ -90,6 +102,7 @@ export default function BrowserSessionPanel(): JSX.Element {
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [loading, setLoading] = useState(false)
   const [diagWorking, setDiagWorking] = useState(false)
+  const [quickRun, setQuickRun] = useState<{ id: string; title: string } | null>(null)
   const [form] = Form.useForm()
 
   const notifiedPauseRef = useRef('')
@@ -394,20 +407,50 @@ export default function BrowserSessionPanel(): JSX.Element {
                 {currentPage.title || currentPage.url}
               </Typography.Text>
             )}
-            {!isBusy && state?.next_run?.next_run_hhmm && (
-              <Tag
-                className="browser-status-tag"
-                icon={<ClockCircleOutlined />}
-                style={{
-                  background: 'var(--app-surface-subtle, #f8fafc)',
-                  borderColor: 'var(--app-border, #e2e8f0)',
-                  color: 'var(--app-text-secondary, #475569)'
-                }}
-                title={`下次计划执行：${state.next_run.next_run_at || state.next_run.next_run_hhmm} (${state.next_run.job_id || ''})`}
-              >
-                下次定时 {state.next_run.next_run_hhmm}
-              </Tag>
-            )}
+            {!isBusy && !hideTopSchedule && state?.next_run?.next_run_hhmm && (() => {
+              const nr = state.next_run!
+              const namePrefix = nr.task_name ? `${nr.task_name} ` : ''
+              const timeSummary = nr.next_run_day_label
+                ? `${nr.next_run_day_label} ${nr.next_run_hhmm}`
+                : nr.next_run_hhmm
+              const countdownSuffix = nr.countdown_text ? `（${nr.countdown_text}）` : ''
+              const tip = `下次自动执行：${namePrefix}${nr.next_run_label || nr.next_run_at || nr.next_run_hhmm}${countdownSuffix}，点击前往任务配置`
+              const hasGapFill = nr.next_run_kind === 'gap_retry' || nr.next_run_kind === 'daily_fill'
+              const gapTip = typeof nr.total_gaps === 'number' && nr.total_gaps > 0
+                ? `当前有 ${nr.total_gaps} 项缺失/历史数据待补，点击立即补采`
+                : '当前有待补缺口数据，点击立即补采'
+              return (
+                <Space size={4}>
+                  <Tag
+                    className="browser-status-tag"
+                    icon={<ClockCircleOutlined />}
+                    onClick={() => navigate('/tasks')}
+                    style={{
+                      cursor: 'pointer',
+                      marginInlineEnd: 0,
+                      background: 'var(--app-surface-subtle, #f8fafc)',
+                      borderColor: 'var(--app-border, #e2e8f0)',
+                      color: 'var(--app-text-secondary, #475569)'
+                    }}
+                    title={tip}
+                  >
+                    下次 {namePrefix}{timeSummary}{countdownSuffix}
+                  </Tag>
+                  {nr.job_id && hasGapFill && (
+                    <Tooltip title={gapTip}>
+                      <Button
+                        type="primary"
+                        ghost
+                        icon={<PlayCircleOutlined />}
+                        onClick={() => setQuickRun({ id: nr.job_id!, title: `${nr.task_name || nr.job_id}补缺` })}
+                      >
+                        立即补缺
+                      </Button>
+                    </Tooltip>
+                  )}
+                </Space>
+              )
+            })()}
           </Space>
 
           <Space size={6}>
@@ -603,6 +646,18 @@ export default function BrowserSessionPanel(): JSX.Element {
           </Form>
         </Modal>
       </div>
+      <ProgressModal
+        open={Boolean(quickRun)}
+        workflowName={quickRun?.id || ''}
+        title={quickRun?.title || '执行任务'}
+        headless={false}
+        minimized={false}
+        isTask={true}
+        onClose={() => {
+          setQuickRun(null)
+          void refresh()
+        }}
+      />
     </>
   )
 }

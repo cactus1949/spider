@@ -554,9 +554,30 @@
 
 .nic-adv-row {
   display: grid;
-  grid-template-columns: 1.2fr 1fr 0.9fr auto;
+  grid-template-columns: 1.15fr 1.05fr 1.05fr auto;
   gap: 8px;
   align-items: center;
+}
+
+.field-refresh-btn.ant-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--apple-label-2, #59606b);
+}
+
+.field-refresh-btn.ant-btn:hover,
+.field-refresh-btn.ant-btn:focus-visible {
+  color: var(--app-primary, #1f5fff);
+}
+
+[data-theme='dark'] .field-refresh-btn.ant-btn {
+  color: rgba(235, 235, 245, 0.72);
+}
+
+[data-theme='dark'] .field-refresh-btn.ant-btn:hover,
+[data-theme='dark'] .field-refresh-btn.ant-btn:focus-visible {
+  color: var(--app-primary, #5b8cff);
 }
 
 @media (max-width: 960px) {

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import {
   Card,
   Button,
+  Dropdown,
   Input,
   InputNumber,
   Tag,
@@ -24,6 +25,7 @@ import {
 import {
   PlusOutlined,
   EditOutlined,
+  EllipsisOutlined,
   DeleteOutlined,
   PlayCircleOutlined,
   ClockCircleOutlined,
@@ -36,7 +38,7 @@ import {
   ExclamationCircleOutlined
 } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
-import { api, settingsStore, type WorkflowInfo, type WorkflowGroup, type WorkflowOutput } from '../services/api'
+import { api, settingsStore, type BuiltinTaskStatusItem, type TaskScheduleInfo, type WorkflowInfo, type WorkflowGroup, type WorkflowOutput } from '../services/api'
 import IndicatorTreeSelect from '../components/IndicatorTreeSelect'
 import StoragePathModal, {
   DEFAULT_PATH_TEMPLATE,
@@ -46,6 +48,7 @@ import StoragePathModal, {
 import type { CustomFileNames } from '../components/customFilename'
 import { workflowPath } from '../components/workflowTree'
 import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
+import SchedulePlanPopover from '../components/SchedulePlanPopover'
 import TaskUploadFields from '../components/TaskUploadFields'
 import CatchupModal from '../components/CatchupModal'
 import { formatPeriodSummary, type PeriodKind } from '../components/catchupDates'
@@ -101,21 +104,7 @@ interface AutoTask {
   createdAt: number
 }
 
-interface BuiltinFillStatus {
-  task_id: string
-  role: string
-  retention_days: number
-  start_date: string
-  end_date: string
-  total_cells: number
-  ok_cells: number
-  missing_cells: number
-  incomplete_cells: number
-  total_gaps: number
-  fill_rate_pct: number
-  indicators_with_gaps: string[]
-  needed_station_ids: string[]
-}
+type BuiltinFillStatus = BuiltinTaskStatusItem
 
 function parseRetryTimesInput(raw: string | undefined, primaryTime: string): string[] {
   if (!raw?.trim()) return []
@@ -395,6 +384,7 @@ export default function Tasks(): JSX.Element {
   const { message, modal } = AntApp.useApp()
   const [tasks, setTasks] = useState<AutoTask[]>([])
   const [builtinStatus, setBuiltinStatus] = useState<Record<string, BuiltinFillStatus>>({})
+  const [taskSchedules, setTaskSchedules] = useState<Record<string, TaskScheduleInfo>>({})
   const [keyword, setKeyword] = useState('')
   const [stationOptions, setStationOptions] = useState<{ value: string; label: string }[]>([])
   useEffect(() => {
@@ -443,10 +433,15 @@ export default function Tasks(): JSX.Element {
   const [step, setStep] = useState(0)
   const [workflows, setWorkflows] = useState<WorkflowInfo[]>([])
   const [groups, setGroups] = useState<WorkflowGroup[]>([])
+  const workflowLabels = useMemo<Record<string, string>>(
+    () => Object.fromEntries(workflows.map((item) => [item.name, item.label || item.name])),
+    [workflows]
+  )
   const [downloadRoot, setDownloadRoot] = useState('')
   const [taskProgressOpen, setTaskProgressOpen] = useState(false)
   const [taskProgressName, setTaskProgressName] = useState('')
   const [taskProgressTitle, setTaskProgressTitle] = useState('')
+  const [taskProgressForceRerun, setTaskProgressForceRerun] = useState(false)
   const [catchupOpen, setCatchupOpen] = useState(false)
   const [catchupSeed, setCatchupSeed] = useState(0)
   const [catchupProgressOpen, setCatchupProgressOpen] = useState(false)
@@ -501,21 +496,25 @@ export default function Tasks(): JSX.Element {
     })
   }, [modalOpen, indicatorsWatch, workflows, editing])
 
-  // 用于刷新"下次执行"显示
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    const t = setInterval(() => setTick((x) => x + 1), 60_000)
-    return () => clearInterval(t)
-  }, [])
-
   const refreshBuiltinStatus = useCallback(async () => {
     try {
       const res = await api.getBuiltinTaskStatus()
       setBuiltinStatus(res.items || {})
+      setTaskSchedules(res.schedules || {})
     } catch {
       // ignore if backend not ready
     }
   }, [])
+
+  // 每分钟刷新「下次执行」倒计时与缺口状态
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const t = setInterval(() => {
+      setTick((x) => x + 1)
+      void refreshBuiltinStatus()
+    }, 60_000)
+    return () => clearInterval(t)
+  }, [refreshBuiltinStatus])
 
   useEffect(() => {
     const init = async () => {
@@ -790,13 +789,15 @@ export default function Tasks(): JSX.Element {
     void persist(tasks.map((t) => (t.id === task.id ? updated : t)), [updated])
   }
 
-  const startTaskProgress = (task: AutoTask): void => {
+  const startTaskProgress = (task: AutoTask, forceRerun = false): void => {
     setTaskProgressName(task.id)
-    setTaskProgressTitle(task.name)
+    setTaskProgressTitle(forceRerun ? `${task.name}（手动试跑）` : task.name)
+    setTaskProgressForceRerun(forceRerun)
     setTaskProgressOpen(true)
   }
 
-  const runNow = async (task: AutoTask): Promise<void> => {
+  const runNow = async (task: AutoTask, options?: { forceRerun?: boolean }): Promise<void> => {
+    const forceRerun = Boolean(options?.forceRerun)
     try {
       const pre = await api.checkPreflight(task.id)
       if (!pre.ok && pre.issues.length > 0) {
@@ -827,14 +828,27 @@ export default function Tasks(): JSX.Element {
               ))}
             </div>
           ),
-          onOk: () => startTaskProgress(task)
+          onOk: () => startTaskProgress(task, forceRerun)
         })
         return
       }
     } catch {
       // 检查接口不可用时不阻断用户执行
     }
-    startTaskProgress(task)
+    startTaskProgress(task, forceRerun)
+  }
+
+  const confirmManualTestRun = (task: AutoTask): void => {
+    modal.confirm({
+      title: `手动试跑「${task.name}」一次？`,
+      width: 440,
+      okText: '开始试跑',
+      cancelText: '取消',
+      content: task.autoFillGaps
+        ? '仅用于联调验证或平台订正后强制重采当期日常窗口（不会修改定时计划，也不会重采全部历史保留期）。'
+        : '仅按本任务配置的指标日期与上传设置临时执行一次，用于联调验证或强制重跑，不会修改定时计划。',
+      onOk: () => { void runNow(task, { forceRerun: true }) }
+    })
   }
 
   // ---- 导入任务配置（多文件 JSON） ----
@@ -948,6 +962,14 @@ export default function Tasks(): JSX.Element {
             const dateLines = describeTaskDateLines(task, workflows, groups)
             const isBuiltin = Boolean(task.builtinRole)
             const fillStat = builtinStatus[task.id]
+            const cardSched = fillStat?.schedule || taskSchedules[task.id]
+            const hasGapWork = Boolean(
+              task.autoFillGaps && (
+                (fillStat ? fillStat.total_gaps > 0 : false)
+                || cardSched?.next_run_kind === 'gap_retry'
+                || cardSched?.next_run_kind === 'daily_fill'
+              )
+            )
             const retentionDays = task.retentionDays || (task.builtinRole === 'private' ? 60 : 30)
             const fillPct = fillStat && fillStat.total_cells > 0 ? fillStat.fill_rate_pct : 0
             const fillFull = Boolean(fillStat && fillStat.total_gaps === 0 && fillStat.total_cells > 0)
@@ -1032,6 +1054,30 @@ export default function Tasks(): JSX.Element {
                       />
                     </Tooltip>
                   )}
+                  {!hasGapWork && (
+                    <Dropdown
+                      trigger={['click']}
+                      placement="bottomRight"
+                      menu={{
+                        items: [
+                          {
+                            key: 'manual-test-run',
+                            icon: <PlayCircleOutlined />,
+                            label: '手动试跑一次',
+                            onClick: () => confirmManualTestRun(task)
+                          }
+                        ]
+                      }}
+                    >
+                      <Tooltip title="更多">
+                        <Button
+                          type="text"
+                          icon={<EllipsisOutlined />}
+                          aria-label="更多操作"
+                        />
+                      </Tooltip>
+                    </Dropdown>
+                  )}
                 </div>
 
                 {/* 标题 + 内置标签 + 紧凑到位率数字 */}
@@ -1043,7 +1089,7 @@ export default function Tasks(): JSX.Element {
                     flexWrap: 'nowrap',
                     minWidth: 0,
                     marginBottom: 12,
-                    paddingRight: isBuiltin ? 38 : 72
+                    paddingRight: isBuiltin ? (hasGapWork ? 38 : 74) : (hasGapWork ? 74 : 110)
                   }}
                 >
                   <Tooltip title={task.name}>
@@ -1118,13 +1164,48 @@ export default function Tasks(): JSX.Element {
                     label="存储"
                     value={task.pathStructure?.trim() ? '自定义结构（YAML）' : describeStorage(task.pathTemplate)}
                   />
-                  <InfoLine
-                    icon={<ClockCircleOutlined />}
-                    label="下次执行"
-                    value={
-                      task.enabled && next ? next.format('YYYY-MM-DD HH:mm') : '已禁用'
+                  {(() => {
+                    const sched = cardSched
+                    const fallbackText = task.enabled && next ? next.format('YYYY-MM-DD HH:mm') : '已禁用'
+                    const nextText = !task.enabled
+                      ? '已禁用'
+                      : sched?.next_run_label
+                        ? `${sched.next_run_label}${sched.countdown_text ? ` · ${sched.countdown_text}` : ''}`
+                        : fallbackText
+                    if (!task.enabled || !sched) {
+                      return (
+                        <InfoLine
+                          icon={<ClockCircleOutlined />}
+                          label="下次执行"
+                          value={nextText}
+                        />
+                      )
                     }
-                  />
+                    return (
+                      <SchedulePlanPopover
+                        schedule={sched}
+                        plan={fillStat}
+                        indicatorLabels={workflowLabels}
+                        fallbackLines={!task.autoFillGaps ? dateLines : undefined}
+                        placement="bottomLeft"
+                        onRunNow={hasGapWork ? () => { void runNow(task) } : undefined}
+                      >
+                        {({ openModal }) => (
+                          <div
+                            onClick={openModal}
+                            style={{ cursor: 'pointer', width: '100%' }}
+                          >
+                            <InfoLine
+                              icon={<ClockCircleOutlined />}
+                              label="下次执行"
+                              value={nextText}
+                              disableTooltip
+                            />
+                          </div>
+                        )}
+                      </SchedulePlanPopover>
+                    )
+                  })()}
                 </div>
 
                 {/* 状态 + 操作 */}
@@ -1158,13 +1239,23 @@ export default function Tasks(): JSX.Element {
                         到位图
                       </Button>
                     )}
-                    <Button
-                      type="primary"
-                      icon={<PlayCircleOutlined />}
-                      onClick={() => { void runNow(task) }}
-                    >
-                      {task.autoFillGaps ? '立即补缺' : '立即执行'}
-                    </Button>
+                    {hasGapWork && (
+                      <Tooltip
+                        title={
+                          fillStat && fillStat.total_gaps > 0
+                            ? `保留期当前缺 ${fillStat.total_gaps} 项，点击立即补采`
+                            : '存在待补缺口或历史数据，点击立即补采'
+                        }
+                      >
+                        <Button
+                          type="primary"
+                          icon={<PlayCircleOutlined />}
+                          onClick={() => { void runNow(task) }}
+                        >
+                          立即补缺
+                        </Button>
+                      </Tooltip>
+                    )}
                   </Space>
                 </div>
 
@@ -1561,8 +1652,10 @@ export default function Tasks(): JSX.Element {
         headless={false}
         minimized={false}
         isTask={true}
+        forceRerun={taskProgressForceRerun}
         onClose={() => {
           setTaskProgressOpen(false)
+          setTaskProgressForceRerun(false)
           void refreshBuiltinStatus()
         }}
       />
@@ -1688,10 +1781,11 @@ interface InfoLineProps {
   label: string
   value: React.ReactNode
   tooltip?: React.ReactNode
+  disableTooltip?: boolean
 }
 
-function InfoLine({ icon, label, value, tooltip }: InfoLineProps): JSX.Element {
-  const tipContent = tooltip ?? (typeof value === 'string' ? value : undefined)
+function InfoLine({ icon, label, value, tooltip, disableTooltip }: InfoLineProps): JSX.Element {
+  const tipContent = disableTooltip ? undefined : (tooltip ?? (typeof value === 'string' ? value : undefined))
   const textNode = (
     <span
       style={{

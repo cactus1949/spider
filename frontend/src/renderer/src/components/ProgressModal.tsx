@@ -69,6 +69,8 @@ interface Props {
   indicatorLabels?: Record<string, string>
   /** 从某次执行继续。空则按原入口新跑。 */
   resumeExecId?: string
+  /** 手动试跑一次时绕过 auto_fill_gaps 已全满短路，直接按当期日常窗口重跑 */
+  forceRerun?: boolean
   /** 结束后不弹出额外的执行结果汇总弹窗 */
   suppressResultModal?: boolean
   /** 执行结束后自动关闭进度弹窗（无论成功还是失败，均不残留） */
@@ -96,6 +98,7 @@ export default function ProgressModal({
   title,
   indicatorLabels = {},
   resumeExecId = '',
+  forceRerun = false,
   suppressResultModal = false,
   autoCloseOnFinish = false,
   onAutoFinish,
@@ -230,7 +233,10 @@ export default function ProgressModal({
               ...(catchup.stationMode ? { station_mode: catchup.stationMode } : {}),
               wait_for_hardware: Boolean(catchup.waitForHardware)
             }
-          : Object.fromEntries(params)
+          : {
+              ...Object.fromEntries(params),
+              ...(forceRerun && isTask ? { force_rerun: true } : {})
+            }
         const res = await fetch(url, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
         })
@@ -291,7 +297,7 @@ export default function ProgressModal({
       abortedRef.current = true
       readerRef.current?.cancel()
     }
-  }, [open, workflowName, headless, minimized, isTask, catchup, resumeExecId, resumeToken])
+  }, [open, workflowName, headless, minimized, isTask, catchup, resumeExecId, forceRerun, resumeToken])
 
   const handleEvent = (data: Record<string, unknown>): void => {
     if (data.run_id) runRef.current = { run_id: String(data.run_id), pause_version: Number(data.pause_version || 0) }

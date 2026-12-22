@@ -1898,7 +1898,8 @@ body {
 
 /* ── Global UI Size Scaling for Custom Non-AntD Controls ── */
 [data-ui-size='small'] .browser-status-tag.ant-tag,
-[data-ui-size='small'] .health-status-pill {
+[data-ui-size='small'] .health-status-pill,
+[data-ui-size='small'] .overview-anomaly-btn {
   height: 24px;
   line-height: 22px;
   padding: 0 8px;
@@ -1906,7 +1907,6 @@ body {
   font-size: 12px;
 }
 
-[data-ui-size='small'] .overview-anomaly-btn,
 [data-ui-size='small'] .overview-scope-btn,
 [data-ui-size='small'] .site-pill,
 [data-ui-size='small'] .catchup-summary-more {
@@ -1916,7 +1916,8 @@ body {
 }
 
 [data-ui-size='large'] .browser-status-tag.ant-tag,
-[data-ui-size='large'] .health-status-pill {
+[data-ui-size='large'] .health-status-pill,
+[data-ui-size='large'] .overview-anomaly-btn {
   height: 40px;
   line-height: 38px;
   padding: 0 15px;
@@ -1924,7 +1925,6 @@ body {
   font-size: calc(var(--app-font-size, 14px) + 1px);
 }
 
-[data-ui-size='large'] .overview-anomaly-btn,
 [data-ui-size='large'] .overview-scope-btn,
 [data-ui-size='large'] .site-pill,
 [data-ui-size='large'] .catchup-summary-more {
