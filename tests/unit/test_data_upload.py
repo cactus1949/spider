@@ -572,28 +572,10 @@ async def test_imported_auto_upload_runs_only_in_stable(tmp_path, monkeypatch, c
         assert offer["paths"] == [str(target)]
         assert store.get_task_config("imported")["auto_upload"] is True
         assert store.get_setting(SETTINGS_KEY) == saved_profiles
-        if channel == "beta":
-            assert offer["auto"] is False, "测试版不能按导入配置自动上传"
-            assert offer["ok"] is None
-            assert offer["message"] == "等待手动上传"
-            assert wifi.calls == []
-            assert route.call_count == 0
-            assert [event["event"] for event in events] == ["upload_offer", "upload_settled"]
-            from spider_gd.gateway.data_upload_flow import upload_selected_paths
-            from spider_gd.gateway.upload_profiles import get_profile
-
-            result = await upload_selected_paths(
-                store, get_profile(store, "up_test"), offer["paths"], wifi=wifi,
-                retry_delay_sec=0,
-            )
-            assert result.ok is True
-            assert [call.ssid for call in wifi.calls] == ["office", "trading"]
-            assert route.call_count == 1
-        else:
-            assert offer["auto"] is True
-            assert offer["ok"] is True
-            assert [call.ssid for call in wifi.calls] == ["office", "trading"]
-            assert route.call_count == 1
+        assert offer["auto"] is True
+        assert offer["ok"] is True
+        assert [call.ssid for call in wifi.calls] == ["office", "trading"]
+        assert route.call_count == 1
     finally:
         store.close()
 

@@ -409,3 +409,55 @@ def test_wifi_networks_real_only_bypasses_virtual_mock_hotspots(
         assert scanned_ifaces == ["en0"]
     finally:
         ctx.state_store.close()
+
+
+@pytest.mark.unit
+def test_compute_task_next_run_distinguishes_full_vs_gaps_and_maintenance() -> None:
+    """公有已满自动跳过今日补缺时段，私有有缺口命中今日下个补缺重试点，且避开维护静默窗。"""
+    from spider_gd.core.builtin_tasks import compute_task_next_run
+    from spider_gd.infrastructure.network.wifi_connector import windows_wlan_profile_name
+
+    now = datetime(2026, 12, 18, 16, 50)
+    ops = RuntimeOpsConfig(
+        maintenance_window_enabled=True,
+        maintenance_window_start="23:00",
+        maintenance_window_end="09:00",
+    )
+
+    pub_cfg = {
+        "id": "builtin_public",
+        "name": "公有",
+        "enabled": True,
+        "repeat": "daily",
+        "time": "09:15",
+        "retry_times": ["11:30", "15:00", "18:30", "21:30", "23:30"],
+        "auto_fill_gaps": True,
+    }
+    pub_full = compute_task_next_run(pub_cfg, now=now, maintenance_cfg=ops, total_gaps=0, scheduler_armed=True)
+    assert pub_full["next_run_at"] == "2026-12-19 09:15"
+    assert pub_full["next_run_day_label"] == "明天"
+    assert pub_full["next_run_kind"] == "daily"
+    assert pub_full["skipped_retry_slots"] == ["18:30", "21:30"]  # 23:30 在维护窗内本来就不跑
+
+    priv_cfg = {
+        "id": "builtin_private",
+        "name": "私有",
+        "enabled": True,
+        "repeat": "daily",
+        "time": "09:30",
+        "retry_times": ["12:00", "15:30", "19:00", "22:00"],
+        "auto_fill_gaps": True,
+    }
+    priv_gap = compute_task_next_run(priv_cfg, now=now, maintenance_cfg=ops, total_gaps=108, scheduler_armed=False, channel="beta")
+    assert priv_gap["next_run_at"] == "2026-12-18 19:00"
+    assert priv_gap["next_run_day_label"] == "今天"
+    assert priv_gap["next_run_kind"] == "gap_retry"
+    assert priv_gap["scheduler_armed"] is False
+    assert "自动补缺" in priv_gap["next_run_label"]
+    assert priv_gap["countdown_text"] == "2小时10分后"
+
+    # WLAN 配置名：纯英文直接用原 SSID，中文用可读 gdpower- 前缀
+    assert windows_wlan_profile_name("mFi_2BB870") == "mFi_2BB870"
+    assert windows_wlan_profile_name("free") == "free"
+    assert windows_wlan_profile_name("iPhone什么").startswith("gdpower-iPhone-")
+

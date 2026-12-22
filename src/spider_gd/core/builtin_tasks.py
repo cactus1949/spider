@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import yaml
 
 from spider_gd.core.dates import normalize_indicator_windows, read_date_profile
 from spider_gd.core.overview_matrix import _shift_month, build_overview_matrix
-from spider_gd.core.runtime_ops import load_runtime_ops_config
+from spider_gd.core.runtime_ops import RuntimeOpsConfig, check_maintenance_window, load_runtime_ops_config
 from spider_gd.core.station_profile import parse_station_profiles
 from spider_gd.core.ukey_plan import configured_ukey_ids
 
@@ -683,3 +683,164 @@ def prepare_gap_fill_task_config(
             prepared["station_mode"] = "all"
 
     return prepared, plan
+
+
+def _format_day_label(target_dt: datetime, now_dt: datetime) -> str:
+    delta_days = (target_dt.date() - now_dt.date()).days
+    if delta_days == 0:
+        return "今天"
+    if delta_days == 1:
+        return "明天"
+    if delta_days == 2:
+        return "后天"
+    return target_dt.strftime("%m-%d")
+
+
+def _format_countdown(target_dt: datetime, now_dt: datetime) -> str:
+    total_mins = int((target_dt - now_dt).total_seconds() // 60)
+    if total_mins <= 0:
+        return "即将执行"
+    if total_mins < 60:
+        return f"{total_mins}分钟后"
+    hours, mins = divmod(total_mins, 60)
+    if hours < 24:
+        return f"{hours}小时{mins}分后" if mins else f"{hours}小时后"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days}天{rem_hours}小时后" if rem_hours else f"{days}天后"
+
+
+def compute_task_next_run(
+    task_cfg: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    maintenance_cfg: RuntimeOpsConfig | None = None,
+    total_gaps: int | None = None,
+    scheduler_armed: bool = True,
+    channel: str = "stable",
+) -> dict[str, Any]:
+    """计算任务的下一次真实有效自动执行时间、类型与倒计时。
+
+    - 避开夜间维护静默时段（如 ``23:00-09:00``）。
+    - 开启 ``auto_fill_gaps`` 且当前缺口为 0（已全满）时，今日剩余的补缺重试时段会自动跳过，
+      下一次实际执行为下一次主调度（日常采集）。
+    - 开启 ``auto_fill_gaps`` 且仍有缺口时，下一次执行为最近到来的主调度或补缺重试时段。
+    """
+    cur = (now or datetime.now()).replace(second=0, microsecond=0)
+    enabled = bool(task_cfg.get("enabled", True))
+    repeat = str(task_cfg.get("repeat") or "daily").strip().lower()
+    raw_weekdays = task_cfg.get("weekdays") or []
+    weekdays: set[int] = set()
+    for wd in raw_weekdays:
+        try:
+            weekdays.add(int(wd) % 7)
+        except Exception:
+            continue
+
+    primary_time = _normalize_hhmm(str(task_cfg.get("time") or ""))
+    retry_times = normalize_retry_times(task_cfg.get("retry_times"), primary_time)
+    auto_fill = bool(task_cfg.get("auto_fill_gaps", False))
+    mw_label = (
+        f"{maintenance_cfg.maintenance_window_start}-{maintenance_cfg.maintenance_window_end}"
+        if maintenance_cfg and maintenance_cfg.maintenance_window_enabled
+        else ""
+    )
+
+    base_info: dict[str, Any] = {
+        "task_id": str(task_cfg.get("id") or ""),
+        "task_name": str(task_cfg.get("name") or ""),
+        "enabled": enabled,
+        "scheduler_armed": bool(scheduler_armed),
+        "channel": channel,
+        "primary_time": primary_time,
+        "retry_times": retry_times,
+        "maintenance_window": mw_label,
+        "next_run_at": "",
+        "next_run_hhmm": "",
+        "next_run_day_label": "",
+        "next_run_kind": "disabled",
+        "next_run_label": "已禁用",
+        "countdown_text": "",
+        "skipped_retry_slots": [],
+    }
+    if not enabled:
+        return base_info
+
+    # 按当前是否存在缺口决定候选时段：
+    # - auto_fill 且已全满（total_gaps == 0）：今日剩余补缺重试时段会自动跳过，只看主调度时间
+    # - 否则：主调度 + 全部补缺重试时段均参与竞选
+    is_full = auto_fill and total_gaps is not None and total_gaps == 0
+    candidate_slots: list[tuple[str, str]] = []
+    if primary_time:
+        candidate_slots.append((primary_time, "daily"))
+    if not is_full:
+        for rt in retry_times:
+            candidate_slots.append((rt, "gap_retry"))
+
+    if not candidate_slots:
+        base_info["next_run_kind"] = "unscheduled"
+        base_info["next_run_label"] = "未设置执行时间"
+        return base_info
+
+    def _in_maintenance(dt: datetime) -> bool:
+        if maintenance_cfg is None or not maintenance_cfg.maintenance_window_enabled:
+            return False
+        return bool(check_maintenance_window(maintenance_cfg, now=dt, include_lead=False).get("in_window"))
+
+    # 若今日已全满，收集今日后续被自动跳过的补缺重试时段，供前端悬停说明
+    if is_full:
+        skipped_today: list[str] = []
+        for rt in retry_times:
+            hh, mm = int(rt[:2]), int(rt[3:])
+            cand = cur.replace(hour=hh, minute=mm)
+            if cand > cur and not _in_maintenance(cand):
+                skipped_today.append(rt)
+        base_info["skipped_retry_slots"] = skipped_today
+
+    earliest: tuple[datetime, str] | None = None
+    for day_offset in range(0, 15):
+        day_dt = cur + timedelta(days=day_offset)
+        if repeat == "weekly":
+            js_wd = (day_dt.weekday() + 1) % 7
+            if not weekdays or js_wd not in weekdays:
+                continue
+        for hhmm, kind in candidate_slots:
+            hh, mm = int(hhmm[:2]), int(hhmm[3:])
+            cand = day_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if cand <= cur:
+                continue
+            if _in_maintenance(cand):
+                continue
+            if earliest is None or cand < earliest[0]:
+                earliest = (cand, kind)
+
+    if earliest is None:
+        base_info["next_run_kind"] = "blocked_by_maintenance"
+        base_info["next_run_label"] = f"计划时间均落在维护静默窗（{mw_label}）内" if mw_label else "无可用执行时段"
+        return base_info
+
+    next_dt, kind = earliest
+    day_label = _format_day_label(next_dt, cur)
+    hhmm = next_dt.strftime("%H:%M")
+    countdown = _format_countdown(next_dt, cur)
+    if auto_fill:
+        if total_gaps is not None and total_gaps > 0:
+            action_text = "自动补缺"
+            if kind == "daily":
+                kind = "daily_fill"
+        else:
+            action_text = "日常采集"
+    else:
+        action_text = "定时采集"
+
+    base_info.update(
+        {
+            "next_run_at": next_dt.strftime("%Y-%m-%d %H:%M"),
+            "next_run_hhmm": hhmm,
+            "next_run_day_label": day_label,
+            "next_run_kind": kind,
+            "next_run_label": f"{day_label} {hhmm} {action_text}",
+            "countdown_text": countdown,
+        }
+    )
+    return base_info
+

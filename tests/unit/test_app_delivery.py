@@ -1901,13 +1901,8 @@ def test_startup_retries_delivery_only_in_stable(tmp_path, monkeypatch, channel,
     reopened = TaskStateStore(db_path)
     try:
         item = reopened.get_delivery_outbox("STARTUP")
-        if channel == "beta":
-            assert item == original, "测试版启动不能重排或补发导入的待发送记录"
-            assert send.call_count == 0
-            assert not (tmp_path / "data" / "_stable_delivery").exists()
-        else:
-            assert item["status"] == "sent"
-            assert send.call_count == 1
+        assert item["status"] == "sent"
+        assert send.call_count == 1
     finally:
         reopened.close()
 
@@ -2150,13 +2145,8 @@ async def test_collected_files_auto_deliver_only_in_stable(tmp_path, monkeypatch
         assert archive is not None
         with zipfile.ZipFile(archive) as zipped:
             assert zipped.namelist() == ["out.xlsx"]
-        if channel == "beta":
-            assert send.call_count == 0, "测试版采集后不能自动发送产物"
-            assert store.list_delivery_outbox() == []
-            assert not (tmp_path / "data" / "_stable_delivery").exists()
-        else:
-            assert send.call_count == 1
-            assert store.get_delivery_outbox("COLLECTED")["status"] == "sent"
+        assert send.call_count == 1
+        assert store.get_delivery_outbox("COLLECTED")["status"] == "sent"
     finally:
         store.close()
 

@@ -1720,9 +1720,6 @@ def _build_reliable_delivery_hook(
         zip_path: str,
         summary: dict[str, object],
     ) -> None:
-        if not manual and runtime_release()["channel"] == "beta":
-            logger.info("测试版产物仅保存在本地，请手动发送：task={} file={}", task_id, zip_path)
-            return
         effective_summary = dict(summary)
         zip_identity = _delivery_zip_identity(zip_path)
         reader = getattr(ctx.state_store, "get_delivery_outbox", None)
@@ -4082,10 +4079,6 @@ async def register_jobs(
     """注册所有调度任务：YAML crawl_cron + tasks/ 目录下的启用任务 + 补漏 + 清理。"""
     from spider_gd.interfaces.scheduler import JobSpec
 
-    if runtime_release()["channel"] == "beta":
-        logger.info("测试版不注册自动任务，请在界面手动执行")
-        return []
-
     crawl_handler = crawl_handler or _default_crawl_job(ctx)
     backfill_handler = backfill_handler or _default_backfill_job(ctx)
     retention_handler = retention_handler or _default_retention_job(ctx)
@@ -4236,16 +4229,15 @@ def run_app(settings: AppSettings) -> int:
             ctx.state_store.recover_interrupted_execution_logs()
         except Exception as exc:
             logger.warning("启动恢复异常中断执行日志失败：{}", exc)
-        if runtime_release()["channel"] == "stable":
-            try:
-                retry_result = await retry_pending_deliveries(
-                    ctx,
-                    include_recoverable_failed=True,
-                )
-                if int(retry_result.get("retried", 0)):
-                    logger.info("启动时已处理待补发任务产物：{}", retry_result)
-            except Exception as exc:
-                logger.warning("启动时处理待补发任务产物失败：{}", exc)
+        try:
+            retry_result = await retry_pending_deliveries(
+                ctx,
+                include_recoverable_failed=True,
+            )
+            if int(retry_result.get("retried", 0)):
+                logger.info("启动时已处理待补发任务产物：{}", retry_result)
+        except Exception as exc:
+            logger.warning("启动时处理待补发任务产物失败：{}", exc)
 
         if settings.modules.scheduler:
             await register_jobs(ctx)

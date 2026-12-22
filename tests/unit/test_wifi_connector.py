@@ -17,7 +17,9 @@ from spider_gd.infrastructure.network.wifi_connector import (
 def _is_profile_connect(args: list[str]) -> bool:
     return (
         args[:3] == ["netsh", "wlan", "connect"]
-        and args[3].startswith("name=spider-gd-")
+        and len(args) >= 4
+        and args[3].startswith("name=")
+        and len(args[3]) > len("name=")
         and not any(part.startswith("ssid=") for part in args)
     )
 
@@ -125,7 +127,7 @@ def test_wifi_connector_adds_windows_profile_without_password_in_command():
     assert result.current_ssid == "CSG-UKEY"
     assert any(args[:4] == ["netsh", "wlan", "add", "profile"] for args in commands)
     connect = next(args for args in commands if args[:3] == ["netsh", "wlan", "connect"])
-    assert connect[3].startswith("name=spider-gd-")
+    assert connect[3] == "name=CSG-UKEY"
     assert not any(part.startswith("ssid=") for part in connect)
     assert "secret-pass" not in " ".join(" ".join(args) for args in commands)
 
@@ -429,7 +431,7 @@ def test_wifi_connector_connects_with_decoded_target_ssid():
             profile_path = args[4].split("=", 1)[1]
             xml = Path(profile_path).read_text(encoding="utf-16")
             assert "<hex>6950686F6E65E4BB80E4B988</hex>" in xml
-            assert "<name>spider-gd-" in xml
+            assert "<name>gdpower-iPhone-" in xml
             return _completed(cmd, stdout="Profile added")
         if _is_profile_connect(args):
             connected = True

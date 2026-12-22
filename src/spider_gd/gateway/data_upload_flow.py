@@ -217,9 +217,6 @@ async def maybe_upload_after_run(
         ... )) is None
         True
     """
-    if auto_upload and runtime_release()["channel"] == "beta":
-        _log(store, exec_id, "测试版不会自动上传，请在结果里手动上传")
-        auto_upload = False
     selected = (profile_id or "").strip()
     if not selected and not auto_upload:
         return None
