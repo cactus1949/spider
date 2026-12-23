@@ -3349,8 +3349,38 @@ class TaskRunner:
                 self.login_name and getattr(self._shared_session, "_station_org_name", "")
             )
         ):
+            # 上个公开门户类指标（如市场运行报告）可能把共享页切到 /portal/#/home，
+            # 离开工作台但登录态仍在；已登录时先切回最近一次工作台页再做鉴权检查。
+            if self._login_done:
+                from spider_gd.core.crawler.shared_browser import is_public_portal_url
+
+                target_wb_url = getattr(self, "_last_workbench_url", "") or self._rewrite_mock_origin(
+                    str(self.config.get("workbench_url") or DEFAULT_WORKBENCH_URL)
+                )
+                with contextlib.suppress(Exception):
+                    cur_page = self._shared_session.page
+                    cur_url = str(getattr(cur_page, "url", "") or "")
+                    if target_wb_url and is_public_portal_url(cur_url):
+                        logger.info(
+                            "上个指标停留在门户公开页({})，先切回工作台({})再校验登录态",
+                            cur_url,
+                            target_wb_url,
+                        )
+                        await cur_page.goto(
+                            target_wb_url,
+                            wait_until="domcontentloaded",
+                            timeout=15000,
+                        )
+                        await asyncio.sleep(0.8)
             # 指标未配置登录流程时，未登录只暂停，不转去自动登录。
             self._login_done = await self._shared_session.require_auth(allow_auto=False)
+            if self._login_done:
+                from spider_gd.core.crawler.shared_browser import is_public_portal_url
+
+                with contextlib.suppress(Exception):
+                    wb_url = str(getattr(self._shared_session.page, "url", "") or "")
+                    if wb_url.startswith("http") and not is_public_portal_url(wb_url):
+                        self._last_workbench_url = wb_url
 
         runner = WorkflowRunner(
             prepared["cfg"],
