@@ -250,3 +250,41 @@ def test_builtin_path_structure_separates_day_and_month_dimensions():
     )
     assert pri_res.assignments["场站-日前交易结果导出::"] == ["私有", "场站一", "场站-日前交易结果导出", "202612"]
     assert pri_res.assignments["结算-月结账单::"] == ["私有", "场站一", "结算-月结账单"]
+
+    # 多输出工作流按每个输出独立建文件夹，保证一目录一类文件
+    from spider_gd.core.workflow_outputs import OutputSpec
+
+    multi_outputs = {
+        "现货交易-完整采集": [
+            OutputSpec(
+                key="市场用电信息",
+                indicator="现货交易-完整采集",
+                step_index=0,
+                action="export",
+                save_as="",
+                label="市场用电信息",
+            ),
+            OutputSpec(
+                key="日前/出清电量",
+                indicator="现货交易-完整采集",
+                step_index=1,
+                action="export",
+                save_as="",
+                label="日前/出清电量",
+            ),
+        ],
+    }
+    multi_struct = build_builtin_path_structure(
+        "public",
+        ["现货交易-完整采集"],
+        {"现货交易-完整采集": "day"},
+        multi_outputs,
+    )
+    multi_res = resolve_structure(
+        multi_struct,
+        ["现货交易-完整采集"],
+        outputs=multi_outputs,
+        when=date(2026, 12, 23),
+    )
+    assert multi_res.assignments["现货交易-完整采集::市场用电信息"] == ["公有", "市场用电信息", "202612"]
+    assert multi_res.assignments["现货交易-完整采集::日前/出清电量"] == ["公有", "日前-出清电量", "202612"]

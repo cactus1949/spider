@@ -23,6 +23,7 @@ from spider_gd.core.overview_matrix import _shift_month, build_overview_matrix
 from spider_gd.core.runtime_ops import RuntimeOpsConfig, check_maintenance_window, load_runtime_ops_config
 from spider_gd.core.station_profile import parse_station_profiles
 from spider_gd.core.ukey_plan import configured_ukey_ids
+from spider_gd.core.workflow_outputs import OutputSpec, workflow_outputs
 
 BUILTIN_PUBLIC_ID = "builtin_public"
 BUILTIN_PRIVATE_ID = "builtin_private"
@@ -130,22 +131,34 @@ def classify_workflow_role(
     return "public"
 
 
+def _sanitize_structure_folder(name: str) -> str:
+    """把指标名或输出名清洗成单级存储结构文件夹名（不含斜杠与方括号）。"""
+    text = str(name or "").strip()
+    text = text.replace("/", "-").replace("\\", "-").replace("[", "（").replace("]", "）")
+    text = re.sub(r'[<>:"|?*]', "_", text).strip(" .")
+    return text or "未命名"
+
+
 def build_builtin_path_structure(
     role: str,
     indicators: list[str],
     date_kinds: dict[str, str] | None = None,
+    outputs_by_indicator: dict[str, list[OutputSpec]] | None = None,
 ) -> str:
-    """按日/月维度为内置「公有 / 私有」任务生成标准 YAML 存储结构树。
+    """按「一目录一类文件 + 日/月维度」为内置「公有 / 私有」任务生成标准 YAML 存储结构树。
 
-    - 公有（日/周维度）：``公有/{指标}/{YYYYMM}/[指标]``
-    - 公有（月维度）：``公有/{指标}/[指标]``（月维度每年仅 12 份，不再嵌套年月目录）
-    - 私有（日/周维度）：``私有/{场站}/{指标}/{YYYYMM}/[指标]``
-    - 私有（月维度）：``私有/{场站}/{指标}/[指标]``
+    - 单输出指标：
+      - 日/周维度：``公有/{指标}/{YYYYMM}/[指标]``、``私有/{场站}/{指标}/{YYYYMM}/[指标]``
+      - 月维度：``公有/{指标}/[指标]``、``私有/{场站}/{指标}/[指标]``
+    - 多输出指标（如一个流程里导出 5 个不同报表）：
+      - 每个输出拆成独立平级文件夹（``公有/{输出名}/{YYYYMM}/[指标::输出key]``），
+        严格保证一个文件夹下只有一种文件。
     """
     clean_inds = [str(x).strip() for x in indicators if str(x).strip()]
     if not clean_inds:
         return ""
     kinds = date_kinds or {}
+    out_map = outputs_by_indicator or {}
     lines: list[str] = []
     if role == "private":
         lines.append("- 私有")
@@ -154,21 +167,54 @@ def build_builtin_path_structure(
     else:
         lines.append("- 公有")
         base_indent = "  "
+
+    used_folders: set[str] = set()
+
+    def _claim_folder(preferred: str, fallback_prefix: str) -> str:
+        folder = _sanitize_structure_folder(preferred)
+        if folder not in used_folders:
+            used_folders.add(folder)
+            return folder
+        alt = _sanitize_structure_folder(f"{fallback_prefix}-{preferred}")
+        if alt not in used_folders:
+            used_folders.add(alt)
+            return alt
+        idx = 2
+        while f"{alt}_{idx}" in used_folders:
+            idx += 1
+        final = f"{alt}_{idx}"
+        used_folders.add(final)
+        return final
+
     for ind in clean_inds:
-        safe_folder = ind.replace("[", "（").replace("]", "）")
-        lines.append(f"{base_indent}- {safe_folder}")
-        if str(kinds.get(ind) or "day").strip().lower() == "month":
-            lines.append(f"{base_indent}  - [{ind}]")
+        is_month = str(kinds.get(ind) or "day").strip().lower() == "month"
+        specs = out_map.get(ind) or []
+        if len(specs) > 1:
+            for spec in specs:
+                label = str(spec.label or spec.key or ind).strip()
+                folder = _claim_folder(label, ind)
+                tag = f"{ind}::{spec.key}" if spec.key else ind
+                lines.append(f"{base_indent}- {folder}")
+                if is_month:
+                    lines.append(f"{base_indent}  - [{tag}]")
+                else:
+                    lines.append(f"{base_indent}  - {{YYYYMM}}")
+                    lines.append(f"{base_indent}    - [{tag}]")
         else:
-            lines.append(f"{base_indent}  - {{YYYYMM}}")
-            lines.append(f"{base_indent}    - [{ind}]")
+            folder = _claim_folder(ind, role)
+            lines.append(f"{base_indent}- {folder}")
+            if is_month:
+                lines.append(f"{base_indent}  - [{ind}]")
+            else:
+                lines.append(f"{base_indent}  - {{YYYYMM}}")
+                lines.append(f"{base_indent}    - [{ind}]")
     return "\n".join(lines)
 
 
 def _collect_workflows_by_role(
     state_store: Any,
-) -> tuple[str, list[str], list[str], dict[str, str]]:
-    """从 SQLite 工作流表中分拣默认登录流程、公有/私有指标列表及各指标日期维度。"""
+) -> tuple[str, list[str], list[str], dict[str, str], dict[str, list[OutputSpec]]]:
+    """从 SQLite 工作流表中分拣默认登录流程、公有/私有指标列表、日期维度及多输出清单。"""
     wf_rows = state_store.list_workflow_configs() if hasattr(state_store, "list_workflow_configs") else []
     groups = state_store.list_workflow_groups() if hasattr(state_store, "list_workflow_groups") else []
     group_names = {str(g.get("id") or ""): str(g.get("name") or "") for g in groups}
@@ -177,6 +223,7 @@ def _collect_workflows_by_role(
     public_inds: list[str] = []
     private_inds: list[str] = []
     date_kinds: dict[str, str] = {}
+    outputs_by_indicator: dict[str, list[OutputSpec]] = {}
     for wf in wf_rows:
         wf_id = str(wf.get("id") or wf.get("name") or "").strip()
         if not wf_id:
@@ -196,12 +243,16 @@ def _collect_workflows_by_role(
                 parsed = {}
         prof = read_date_profile(parsed)
         date_kinds[wf_id] = str(prof.get("kind") or "day").strip().lower()
+        if parsed:
+            with_outputs = workflow_outputs(parsed, wf_id)
+            if with_outputs:
+                outputs_by_indicator[wf_id] = with_outputs
         role = classify_workflow_role(wf, group_names)
         if role == "private":
             private_inds.append(wf_id)
         elif role == "public":
             public_inds.append(wf_id)
-    return default_login, public_inds, private_inds, date_kinds
+    return default_login, public_inds, private_inds, date_kinds, outputs_by_indicator
 
 
 def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
@@ -209,9 +260,15 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
     if not hasattr(state_store, "save_task_config") or not hasattr(state_store, "get_task_config"):
         return []
 
-    default_login, public_inds, private_inds, date_kinds = _collect_workflows_by_role(state_store)
-    pub_structure = build_builtin_path_structure("public", public_inds, date_kinds)
-    pri_structure = build_builtin_path_structure("private", private_inds, date_kinds)
+    default_login, public_inds, private_inds, date_kinds, outputs_by_indicator = (
+        _collect_workflows_by_role(state_store)
+    )
+    pub_structure = build_builtin_path_structure(
+        "public", public_inds, date_kinds, outputs_by_indicator,
+    )
+    pri_structure = build_builtin_path_structure(
+        "private", private_inds, date_kinds, outputs_by_indicator,
+    )
     specs = [
         {
             "id": BUILTIN_PUBLIC_ID,
@@ -299,7 +356,9 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
         cur_struct = str(updated.get("path_structure") or "").strip()
         if not cur_struct:
             final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
-            generated = build_builtin_path_structure(spec["builtin_role"], final_inds, date_kinds)
+            generated = build_builtin_path_structure(
+                spec["builtin_role"], final_inds, date_kinds, outputs_by_indicator,
+            )
             if generated:
                 updated["path_structure"] = generated
                 dirty = True
@@ -308,7 +367,9 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
             expected_root = "- 私有" if spec["builtin_role"] == "private" else "- 公有"
             if cur_struct.startswith(expected_root):
                 final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
-                generated = build_builtin_path_structure(spec["builtin_role"], final_inds, date_kinds)
+                generated = build_builtin_path_structure(
+                    spec["builtin_role"], final_inds, date_kinds, outputs_by_indicator,
+                )
                 if generated and generated != cur_struct:
                     updated["path_structure"] = generated
                     dirty = True
