@@ -559,8 +559,10 @@ def _read_rows(dialog: object) -> list[CertDialogRow]:
         and str(getattr(item, "Name", "") or "").strip()
     ]
     list_rows = [item for item in _walk(dialog) if _is_list_row(item)]
-    if list_rows:
-        return assemble_certificate_rows(headers, [_row_texts(item) for item in list_rows])
+    if list_rows and headers:
+        assembled = assemble_certificate_rows(headers, [_row_texts(item) for item in list_rows])
+        if assembled:
+            return assembled
     cells = [
         str(getattr(item, "Name", "") or "").strip()
         for item in _walk(dialog)
@@ -568,10 +570,229 @@ def _read_rows(dialog: object) -> list[CertDialogRow]:
         and str(getattr(item, "Name", "") or "").strip()
     ]
     width = len(headers)
-    if width < 4 or not cells:
+    if width >= 4 and cells:
+        grouped = [cells[start:start + width] for start in range(0, len(cells), width)]
+        assembled = assemble_certificate_rows(headers, grouped)
+        if assembled:
+            return assembled
+    # ComCtl32 v5 原生 SysListView32 跨进程时 UIA 不暴露 HeaderItemControl 与子列 TextControl，
+    # 兜底通过 Win32 HDM_GETITEMW / LVM_GETITEMTEXTW 跨进程直读表头和单元格。
+    if sys.platform == "win32":
+        try:
+            hwnd = int(getattr(dialog, "NativeWindowHandle", 0) or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            return _read_win32_listview_rows(hwnd)
+    return []
+
+
+def _read_win32_listview_rows(dialog_hwnd: int) -> list[CertDialogRow]:
+    """通过 Win32 消息跨进程读取 ``SysListView32`` + ``SysHeader32`` 的四列表头与单元格。"""
+    if sys.platform != "win32" or not dialog_hwnd:
         return []
-    grouped = [cells[start:start + width] for start in range(0, len(cells), width)]
-    return assemble_certificate_rows(headers, grouped)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.VirtualAllocEx.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD,
+        ]
+        kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+        kernel32.VirtualFreeEx.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
+        ]
+        kernel32.VirtualFreeEx.restype = wintypes.BOOL
+        kernel32.WriteProcessMemory.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        kernel32.WriteProcessMemory.restype = wintypes.BOOL
+        kernel32.ReadProcessMemory.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        kernel32.ReadProcessMemory.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        lv_hwnd = 0
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _find_lv(ch: int, _lp: int) -> bool:
+            nonlocal lv_hwnd
+            buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(ch, buf, 128)
+            if buf.value == "SysListView32":
+                lv_hwnd = int(ch)
+                return False
+            return True
+
+        user32.EnumChildWindows(dialog_hwnd, enum_proc_type(_find_lv), 0)
+        if not lv_hwnd:
+            return []
+
+        lvm_getheader = 0x101F
+        lvm_getitemcount = 0x1004
+        lvm_getitemtextw = 0x1073
+        hdm_getitemcount = 0x1200
+        hdm_getitemw = 0x120B
+        hdi_text = 0x0002
+        lvif_text = 0x0001
+
+        hdr_hwnd = int(user32.SendMessageW(lv_hwnd, lvm_getheader, 0, 0))
+        if not hdr_hwnd:
+            return []
+        col_count = int(user32.SendMessageW(hdr_hwnd, hdm_getitemcount, 0, 0))
+        row_count = int(user32.SendMessageW(lv_hwnd, lvm_getitemcount, 0, 0))
+        if col_count <= 0 or row_count <= 0:
+            return []
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(lv_hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return []
+
+        # VM_OP | VM_READ | VM_WRITE | QUERY_INFO
+        process_access = 0x0008 | 0x0010 | 0x0020 | 0x0400
+        hproc = kernel32.OpenProcess(process_access, False, pid.value)
+        if not hproc:
+            return []
+
+        is_wow64 = wintypes.BOOL(False)
+        with contextlib.suppress(Exception):
+            kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+            kernel32.IsWow64Process.restype = wintypes.BOOL
+            kernel32.IsWow64Process(hproc, ctypes.byref(is_wow64))
+        ptr_type = ctypes.c_uint32 if is_wow64.value else ctypes.c_uint64
+
+        class _HDITEMW(ctypes.Structure):
+            _fields_ = [
+                ("mask", wintypes.UINT),
+                ("cxy", ctypes.c_int),
+                ("pszText", ptr_type),
+                ("hbm", ptr_type),
+                ("cchTextMax", ctypes.c_int),
+                ("fmt", ctypes.c_int),
+                ("lParam", ptr_type),
+                ("iImage", ctypes.c_int),
+                ("iOrder", ctypes.c_int),
+                ("type", wintypes.UINT),
+                ("pvFilter", ptr_type),
+                ("state", wintypes.UINT),
+            ]
+
+        class _LVITEMW(ctypes.Structure):
+            _fields_ = [
+                ("mask", wintypes.UINT),
+                ("iItem", ctypes.c_int),
+                ("iSubItem", ctypes.c_int),
+                ("state", wintypes.UINT),
+                ("stateMask", wintypes.UINT),
+                ("pszText", ptr_type),
+                ("cchTextMax", ctypes.c_int),
+                ("iImage", ctypes.c_int),
+                ("lParam", ptr_type),
+                ("iIndent", ctypes.c_int),
+                ("iGroupId", ctypes.c_int),
+                ("cColumns", wintypes.UINT),
+                ("puColumns", ptr_type),
+                ("piColFmt", ptr_type),
+                ("iGroup", ctypes.c_int),
+            ]
+
+        max_chars = 512
+        text_bytes = max_chars * 2
+        struct_bytes = max(ctypes.sizeof(_HDITEMW), ctypes.sizeof(_LVITEMW))
+        mem_commit_reserve = 0x3000
+        page_readwrite = 0x04
+        mem_release = 0x8000
+
+        remote_struct = kernel32.VirtualAllocEx(
+            hproc, None, struct_bytes, mem_commit_reserve, page_readwrite,
+        )
+        remote_text = kernel32.VirtualAllocEx(
+            hproc, None, text_bytes, mem_commit_reserve, page_readwrite,
+        )
+        if not remote_struct or not remote_text:
+            if remote_struct:
+                kernel32.VirtualFreeEx(hproc, remote_struct, 0, mem_release)
+            if remote_text:
+                kernel32.VirtualFreeEx(hproc, remote_text, 0, mem_release)
+            kernel32.CloseHandle(hproc)
+            return []
+
+        try:
+            written = ctypes.c_size_t(0)
+            read = ctypes.c_size_t(0)
+            zero_buf = ctypes.create_string_buffer(text_bytes)
+            local_text = ctypes.create_unicode_buffer(max_chars)
+
+            headers: list[str] = []
+            for col in range(col_count):
+                kernel32.WriteProcessMemory(
+                    hproc, remote_text, zero_buf, text_bytes, ctypes.byref(written),
+                )
+                hdi = _HDITEMW()
+                hdi.mask = hdi_text
+                hdi.pszText = remote_text
+                hdi.cchTextMax = max_chars
+                kernel32.WriteProcessMemory(
+                    hproc, remote_struct, ctypes.byref(hdi),
+                    ctypes.sizeof(hdi), ctypes.byref(written),
+                )
+                user32.SendMessageW(hdr_hwnd, hdm_getitemw, col, remote_struct)
+                kernel32.ReadProcessMemory(
+                    hproc, remote_text, local_text, text_bytes, ctypes.byref(read),
+                )
+                headers.append(local_text.value.strip())
+
+            row_cells: list[list[str]] = []
+            for row in range(row_count):
+                cells: list[str] = []
+                for col in range(col_count):
+                    kernel32.WriteProcessMemory(
+                        hproc, remote_text, zero_buf, text_bytes, ctypes.byref(written),
+                    )
+                    lvi = _LVITEMW()
+                    lvi.mask = lvif_text
+                    lvi.iItem = row
+                    lvi.iSubItem = col
+                    lvi.pszText = remote_text
+                    lvi.cchTextMax = max_chars
+                    kernel32.WriteProcessMemory(
+                        hproc, remote_struct, ctypes.byref(lvi),
+                        ctypes.sizeof(lvi), ctypes.byref(written),
+                    )
+                    user32.SendMessageW(lv_hwnd, lvm_getitemtextw, row, remote_struct)
+                    kernel32.ReadProcessMemory(
+                        hproc, remote_text, local_text, text_bytes, ctypes.byref(read),
+                    )
+                    cells.append(local_text.value.strip())
+                row_cells.append(cells)
+            return assemble_certificate_rows(headers, row_cells)
+        finally:
+            kernel32.VirtualFreeEx(hproc, remote_struct, 0, mem_release)
+            kernel32.VirtualFreeEx(hproc, remote_text, 0, mem_release)
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        return []
 
 
 def _is_list_row(item: object) -> bool:
