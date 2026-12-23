@@ -360,13 +360,18 @@ def _has_cert_dialog_window() -> bool:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+
         found = False
         enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _cb(hwnd: int, _lparam: int) -> bool:
             nonlocal found
-            if not user32.IsWindowVisible(hwnd):
-                return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
