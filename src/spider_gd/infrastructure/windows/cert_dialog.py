@@ -696,7 +696,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
         )
     else:
         result = _confirm_on_windows_inproc(args.keyword)
-    print(json.dumps(asdict(result), ensure_ascii=False), flush=True)
+    print(json.dumps(asdict(result), ensure_ascii=True), flush=True)
     return 0
 
 
