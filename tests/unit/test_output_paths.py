@@ -69,8 +69,45 @@ def test_reject_illegal_templates(template: str, message: str):
 def test_token_catalog_is_complete():
     keys = {key for key, _ in PATH_TOKENS}
     assert keys == {
-        "{SSID}", "{YYYY}", "{YY}", "{MM}", "{DD}", "{YYYY-MM}", "{MM-DD}", "{YYYY-MM-DD}",
+        "{场站}", "{指标}", "{SSID}", "{YYYY}", "{YY}", "{MM}", "{DD}",
+        "{YYYYMM}", "{YYYY-MM}", "{MM-DD}", "{YYYY-MM-DD}",
     }
+
+
+@pytest.mark.unit
+def test_public_and_private_dynamic_templates():
+    from spider_gd.core.output_paths import (
+        template_uses_dynamic_scope,
+        validate_custom_task_storage,
+    )
+
+    pub = render_task_path(
+        "公有/{指标}/{YYYYMM}",
+        WHEN,
+        indicator="日前节点电价查询导出",
+    ).as_posix()
+    assert pub == "公有/日前节点电价查询导出/202610"
+    assert template_uses_dynamic_scope("公有/{指标}/{YYYYMM}") == (False, True)
+
+    pri = render_task_path(
+        "私有/{场站}/{指标}/{YYYYMM}",
+        WHEN,
+        station="场站一",
+        indicator="场站-日前交易结果导出",
+    ).as_posix()
+    assert pri == "私有/场站一/场站-日前交易结果导出/202610"
+    assert template_uses_dynamic_scope("私有/{场站}/{指标}/{YYYYMM}") == (True, True)
+
+    # 自定义任务不得写入系统保留目录
+    for bad_tpl in ("公有/日报/{YYYYMM}", "私有/场站一/{YYYYMM}", "公有数据/{YYYY-MM}", "私有数据/test"):
+        with pytest.raises(ValueError, match="系统保留目录"):
+            validate_custom_task_storage(path_template=bad_tpl)
+
+    with pytest.raises(ValueError, match="系统保留顶层目录"):
+        validate_custom_task_storage(path_structure="公有:\n  - [日前]")
+
+    validate_custom_task_storage(path_template="临时采集/{指标}/{YYYYMM}")
+    validate_custom_task_storage(path_structure="临时采集:\n  - [日前]")
 
 
 @pytest.mark.unit

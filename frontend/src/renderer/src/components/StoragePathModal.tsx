@@ -115,9 +115,10 @@ interface StoragePathModalProps {
 
 const ROOT_ID = 'root'
 const SITE_NAME_LABEL = '网站原名'
-const DATE_TOKENS = ['{YYYY}', '{YYYY-MM}', '{YYYY-MM-DD}']
+const DATE_TOKENS = ['{YYYY}', '{YYYYMM}', '{YYYY-MM}', '{YYYY-MM-DD}']
 const TOKEN_HELP: Record<string, string> = {
   '{YYYY}': '按执行日期生成年份，如 2026',
+  '{YYYYMM}': '按执行日期生成六位年月，如 202610',
   '{YYYY-MM}': '按执行日期生成年月，如 2026-10',
   '{YYYY-MM-DD}': '按执行日期生成年月日，如 2026-10-30'
 }

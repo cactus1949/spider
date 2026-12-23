@@ -35,7 +35,9 @@ import {
   ExportOutlined,
   FolderOutlined,
   AppstoreOutlined,
-  ExclamationCircleOutlined
+  ExclamationCircleOutlined,
+  LockOutlined,
+  UnlockOutlined
 } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { api, settingsStore, type BuiltinTaskStatusItem, type TaskScheduleInfo, type WorkflowInfo, type WorkflowGroup, type WorkflowOutput } from '../services/api'
@@ -383,6 +385,7 @@ export default function Tasks(): JSX.Element {
   const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
   const [tasks, setTasks] = useState<AutoTask[]>([])
+  const [unlockedBuiltinIds, setUnlockedBuiltinIds] = useState<Set<string>>(() => new Set())
   const [builtinStatus, setBuiltinStatus] = useState<Record<string, BuiltinFillStatus>>({})
   const [taskSchedules, setTaskSchedules] = useState<Record<string, TaskScheduleInfo>>({})
   const [keyword, setKeyword] = useState('')
@@ -756,6 +759,13 @@ export default function Tasks(): JSX.Element {
         await api.saveTask(payload.id, { name: payload.name, yaml_text: yamlText })
       } catch { /* ignore if backend not available */ }
 
+      if (editing?.builtinRole) {
+        setUnlockedBuiltinIds((prev) => {
+          const copy = new Set(prev)
+          copy.delete(editing.id)
+          return copy
+        })
+      }
       setModalOpen(false)
       message.success(editing ? '已保存任务' : '任务已创建')
     } catch {
@@ -961,6 +971,33 @@ export default function Tasks(): JSX.Element {
             const next = task.enabled ? nextRun(task) : null
             const dateLines = describeTaskDateLines(task, workflows, groups)
             const isBuiltin = Boolean(task.builtinRole)
+            const isLocked = isBuiltin && !unlockedBuiltinIds.has(task.id)
+            const toggleBuiltinLock = (): void => {
+              if (!isLocked) {
+                setUnlockedBuiltinIds((prev) => {
+                  const copy = new Set(prev)
+                  copy.delete(task.id)
+                  return copy
+                })
+                message.info(`已重新锁定「${task.name}」`)
+                return
+              }
+              modal.confirm({
+                title: `解锁内置任务「${task.name}」？`,
+                icon: <ExclamationCircleOutlined />,
+                content: '该任务由系统内置维护标准存储目录与全量补缺策略，非必要不建议修改。确认临时解锁进行编辑吗？',
+                okText: '确认解锁',
+                cancelText: '取消',
+                onOk: () => {
+                  setUnlockedBuiltinIds((prev) => {
+                    const copy = new Set(prev)
+                    copy.add(task.id)
+                    return copy
+                  })
+                  message.warning(`已临时解锁「${task.name}」，保存后将自动重新锁定`)
+                }
+              })
+            }
             const fillStat = builtinStatus[task.id]
             const cardSched = fillStat?.schedule || taskSchedules[task.id]
             const hasGapWork = Boolean(
@@ -1037,10 +1074,21 @@ export default function Tasks(): JSX.Element {
                     gap: 4
                   }}
                 >
-                  <Tooltip title="编辑">
+                  {isBuiltin && (
+                    <Tooltip title={isLocked ? '已锁定（内置核心任务，点击解锁后才可修改）' : '已临时解锁（点击重新锁定）'}>
+                      <Button
+                        type="text"
+                        icon={isLocked ? <LockOutlined style={{ color: '#d97706' }} /> : <UnlockOutlined style={{ color: '#1F5FFF' }} />}
+                        onClick={toggleBuiltinLock}
+                        aria-label={isLocked ? '解锁内置任务' : '重新锁定内置任务'}
+                      />
+                    </Tooltip>
+                  )}
+                  <Tooltip title={isLocked ? '内置任务已锁定，请先点击锁图标解锁' : '编辑'}>
                     <Button
                       type="text"
                       icon={<EditOutlined />}
+                      disabled={isLocked}
                       onClick={() => openEdit(task)}
                     />
                   </Tooltip>
@@ -1089,7 +1137,7 @@ export default function Tasks(): JSX.Element {
                     flexWrap: 'nowrap',
                     minWidth: 0,
                     marginBottom: 12,
-                    paddingRight: isBuiltin ? (hasGapWork ? 38 : 74) : (hasGapWork ? 74 : 110)
+                    paddingRight: isBuiltin ? (hasGapWork ? 74 : 110) : (hasGapWork ? 74 : 110)
                   }}
                 >
                   <Tooltip title={task.name}>
@@ -1220,10 +1268,13 @@ export default function Tasks(): JSX.Element {
                   }}
                 >
                   <Space size={8}>
-                    <Switch
-                      checked={task.enabled}
-                      onChange={(v) => toggleEnabled(task, v)}
-                    />
+                    <Tooltip title={isLocked ? '内置任务已锁定，请先点击右上角锁图标解锁' : undefined}>
+                      <Switch
+                        checked={task.enabled}
+                        disabled={isLocked}
+                        onChange={(v) => toggleEnabled(task, v)}
+                      />
+                    </Tooltip>
                     <Badge
                       status={task.enabled ? 'success' : 'default'}
                       text={

@@ -1833,6 +1833,14 @@ def create_app(
                 errors.append("跳过: 缺少 id 或 name")
                 continue
             try:
+                from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS
+                from spider_gd.core.output_paths import validate_custom_task_storage
+
+                if cfg_id not in BUILTIN_TASK_IDS:
+                    validate_custom_task_storage(
+                        str(f.get("path_template") or ""),
+                        str(f.get("path_structure") or ""),
+                    )
                 service._ctx.state_store.save_task_config({
                     "id": cfg_id,
                     "name": f["name"],
@@ -1902,7 +1910,13 @@ def create_app(
             return {"path": "", "relative": "", "segments": [], "error": "执行日期格式错误"}
         ssid = req.ssid.strip()
         try:
-            relative = render_task_path(req.template, when, ssid)
+            relative = render_task_path(
+                req.template,
+                when,
+                ssid,
+                station="场站一",
+                indicator="示例指标",
+            )
         except ValueError as exc:
             return {"path": "", "relative": "", "segments": [], "error": str(exc)}
         target = Path(root) / relative
@@ -1986,7 +2000,18 @@ def create_app(
 
     @app.put("/api/task-configs/{config_id}")
     async def save_task_config(config_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from spider_gd.core.builtin_tasks import BUILTIN_TASK_IDS
+        from spider_gd.core.output_paths import validate_custom_task_storage
+
         body["id"] = config_id
+        if config_id not in BUILTIN_TASK_IDS:
+            try:
+                validate_custom_task_storage(
+                    str(body.get("path_template") or ""),
+                    str(body.get("path_structure") or ""),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             service._ctx.state_store.save_task_config(body)
         except ValueError as exc:
@@ -2556,16 +2581,33 @@ def create_app(
         else:
             template = str(cfg.get("path_template") or "").strip()
             if template:
-                from spider_gd.core.output_paths import resolve_task_output_dir
+                from spider_gd.core.output_paths import (
+                    resolve_task_output_dir,
+                    template_uses_dynamic_scope,
+                )
 
+                uses_station, uses_indicator = template_uses_dynamic_scope(template)
                 try:
-                    dl_dir = str(resolve_task_output_dir(
-                        base_dir, template, datetime.now().date(), ssid=wifi_name,
-                    ))
+                    # 校验模板合法性（动态变量先用示例占位校验语法）
+                    resolved_preview = resolve_task_output_dir(
+                        base_dir,
+                        template,
+                        datetime.now().date(),
+                        ssid=wifi_name,
+                        station="场站",
+                        indicator="指标",
+                    )
                 except ValueError as exc:
                     msg = f"任务存储路径配置错误: {exc}"
                     _fail_early_log(msg)
                     raise HTTPException(status_code=400, detail=msg) from exc
+                if uses_station or uses_indicator:
+                    dl_dir = base_dir
+                    cfg["_dynamic_path_template"] = template
+                    cfg["_dynamic_path_root"] = base_dir
+                    cfg["_dynamic_path_ssid"] = wifi_name
+                else:
+                    dl_dir = str(resolved_preview)
             else:
                 dl_dir = base_dir
         try:

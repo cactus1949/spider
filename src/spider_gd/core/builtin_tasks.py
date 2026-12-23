@@ -28,6 +28,11 @@ BUILTIN_PUBLIC_ID = "builtin_public"
 BUILTIN_PRIVATE_ID = "builtin_private"
 BUILTIN_TASK_IDS = frozenset({BUILTIN_PUBLIC_ID, BUILTIN_PRIVATE_ID})
 
+DEFAULT_PUBLIC_PATH_TEMPLATE = "公有/{指标}/{YYYYMM}"
+DEFAULT_PRIVATE_PATH_TEMPLATE = "私有/{场站}/{指标}/{YYYYMM}"
+_LEGACY_PUBLIC_TEMPLATES = frozenset({"公有数据/{YYYY-MM}"})
+_LEGACY_PRIVATE_TEMPLATES = frozenset({"私有数据/{YYYY-MM}", "私有数据/{SSID}/{YYYY-MM}"})
+
 DEFAULT_PUBLIC_RETENTION_DAYS = 30
 DEFAULT_PRIVATE_RETENTION_DAYS = 60
 DEFAULT_PUBLIC_TIME = "09:15"
@@ -171,7 +176,7 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
             "sync_all_indicators": True,
             "station_mode": "any_one",
             "ukey_station_ids": [],
-            "path_template": "公有数据/{YYYY-MM}",
+            "path_template": DEFAULT_PUBLIC_PATH_TEMPLATE,
             "backfill_days": 1,
             "cover_days": 0,
             "indicator_retry": 3,
@@ -192,7 +197,7 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
             "sync_all_indicators": True,
             "station_mode": "all",
             "ukey_station_ids": [],
-            "path_template": "私有数据/{YYYY-MM}",
+            "path_template": DEFAULT_PRIVATE_PATH_TEMPLATE,
             "backfill_days": 1,
             "cover_days": 0,
             "indicator_retry": 3,
@@ -216,12 +221,12 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
         if updated.get("builtin_role") != spec["builtin_role"]:
             updated["builtin_role"] = spec["builtin_role"]
             dirty = True
-        if (
-            spec["id"] == BUILTIN_PRIVATE_ID
-            and str(updated.get("path_template") or "").strip() == "私有数据/{SSID}/{YYYY-MM}"
-        ):
-            # 多场站运行时由 TaskRunner 按场站名自动分目录，避免路径中带入启动时的单一 SSID 串站
-            updated["path_template"] = "私有数据/{YYYY-MM}"
+        cur_tpl = str(updated.get("path_template") or "").strip()
+        if spec["id"] == BUILTIN_PUBLIC_ID and cur_tpl in _LEGACY_PUBLIC_TEMPLATES:
+            updated["path_template"] = DEFAULT_PUBLIC_PATH_TEMPLATE
+            dirty = True
+        if spec["id"] == BUILTIN_PRIVATE_ID and cur_tpl in _LEGACY_PRIVATE_TEMPLATES:
+            updated["path_template"] = DEFAULT_PRIVATE_PATH_TEMPLATE
             dirty = True
         if not updated.get("login") and default_login:
             updated["login"] = default_login

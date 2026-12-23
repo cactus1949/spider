@@ -992,8 +992,33 @@ class TaskRunner:
         walk(raw, [])
         return mapping
 
-    def _indicator_output_dir(self, indicator_name: str) -> str:
-        """指标级目录；有显式 indicator_dirs 时优先用它。"""
+    def _indicator_output_dir(
+        self,
+        indicator_name: str,
+        *,
+        target_date: date | None = None,
+    ) -> str:
+        """指标级目录；优先支持含 ``{场站}/{指标}`` 的动态路径模板，其次显式 indicator_dirs。"""
+        dyn_tpl = str(self.config.get("_dynamic_path_template") or "").strip()
+        if dyn_tpl:
+            from spider_gd.core.output_paths import resolve_task_output_dir
+
+            dyn_root = str(self.config.get("_dynamic_path_root") or self._download_root or self.download_dir)
+            dyn_ssid = str(self.config.get("_dynamic_path_ssid") or "")
+            station_name = str(getattr(self, "_current_station_name", "") or "")
+            when = target_date if isinstance(target_date, date) else date.today()
+            resolved = resolve_task_output_dir(
+                dyn_root,
+                dyn_tpl,
+                when,
+                ssid=dyn_ssid,
+                station=station_name,
+                indicator=indicator_name,
+            )
+            target = validate_write_path(resolved, "指标输出目录")
+            target.mkdir(parents=True, exist_ok=True)
+            return str(target)
+
         if self.indicator_dirs:
             target = validate_write_path(
                 self.indicator_dirs.get(indicator_name, self.download_dir), "指标输出目录",
@@ -1836,7 +1861,14 @@ class TaskRunner:
                 or str(self.config.get("builtin_role") or "").strip().lower() == "private"
             )
         )
-        if should_scope_dir:
+        self._current_station_name = name
+        dyn_tpl = str(self.config.get("_dynamic_path_template") or "").strip()
+        dyn_uses_station = False
+        if dyn_tpl:
+            from spider_gd.core.output_paths import template_uses_dynamic_scope
+
+            dyn_uses_station, _ = template_uses_dynamic_scope(dyn_tpl)
+        if should_scope_dir and not dyn_uses_station:
             from spider_gd.core.output_paths import sanitize_segment, station_scoped_path
 
             seg = sanitize_segment(name)
@@ -2863,8 +2895,12 @@ class TaskRunner:
             running_message = "执行中..."
         if not looping:
             cfg = apply_target_date_to_workflow(cfg, target_date)
-        download_dir = self._indicator_output_dir(indicator_name)
         runner_target = looping[0] if looping else target_date
+        dir_date: date | None = runner_target if isinstance(runner_target, date) else None
+        if query_month and len(query_month) >= 7:
+            with contextlib.suppress(Exception):
+                dir_date = date(int(query_month[:4]), int(query_month[5:7]), 1)
+        download_dir = self._indicator_output_dir(indicator_name, target_date=dir_date)
         runner_repeat = list(repeat_dates or []) if output_repeat_dates else looping
         cfg = {**cfg, "_control_name": indicator_name, "steps": list(cfg.get("steps", []))}
         files = plan_download_files(

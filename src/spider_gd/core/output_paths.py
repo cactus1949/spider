@@ -20,6 +20,9 @@ from pathlib import Path
 
 __all__ = [
     "PATH_TOKENS",
+    "RESERVED_ROOT_SEGMENTS",
+    "template_uses_dynamic_scope",
+    "validate_custom_task_storage",
     "render_task_path",
     "resolve_task_output_dir",
     "choose_download_root",
@@ -27,13 +30,24 @@ __all__ = [
     "template_example",
 ]
 
+#: 系统内置「公有 / 私有」任务独占的顶层保留目录；自定义任务不得写入。
+RESERVED_ROOT_SEGMENTS: frozenset[str] = frozenset({
+    "公有",
+    "私有",
+    "公有数据",
+    "私有数据",
+})
+
 #: 供前端/文档展示的变量，顺序即插入面板顺序。
 PATH_TOKENS: tuple[tuple[str, str], ...] = (
+    ("{场站}", "当前场站名称（私有任务按场站展开）"),
+    ("{指标}", "当前采集指标名称"),
     ("{SSID}", "当前连接的 WiFi 名称；未连接时为 未连接WiFi"),
     ("{YYYY}", "四位年份，如 2026"),
     ("{YY}", "两位年份，如 26"),
     ("{MM}", "两位月份，如 10"),
     ("{DD}", "两位日期，如 30"),
+    ("{YYYYMM}", "六位年月，如 202610"),
     ("{YYYY-MM}", "年月，如 2026-10"),
     ("{MM-DD}", "月日，如 10-30"),
     ("{YYYY-MM-DD}", "年月日，如 2026-10-30"),
@@ -54,22 +68,84 @@ def sanitize_segment(value: str, fallback: str = "") -> str:
     return text[:_MAX_SEGMENT]
 
 
-def _token_values(when: date, ssid: str = "") -> dict[str, str]:
+def _token_values(
+    when: date,
+    ssid: str = "",
+    *,
+    station: str = "",
+    indicator: str = "",
+) -> dict[str, str]:
     ssid_label = sanitize_segment(ssid, "未连接WiFi")
+    station_label = sanitize_segment(station, "默认场站")
+    indicator_label = sanitize_segment(indicator, "未命名指标")
     return {
         "SSID": ssid_label,
         "WIFI": ssid_label,
+        "场站": station_label,
+        "STATION": station_label,
+        "指标": indicator_label,
+        "INDICATOR": indicator_label,
         "YYYY": when.strftime("%Y"),
         "YY": when.strftime("%y"),
         "MM": when.strftime("%m"),
         "DD": when.strftime("%d"),
+        "YYYYMM": when.strftime("%Y%m"),
         "YYYY-MM": when.strftime("%Y-%m"),
         "MM-DD": when.strftime("%m-%d"),
         "YYYY-MM-DD": when.strftime("%Y-%m-%d"),
     }
 
 
-def render_task_path(template: str, when: date | None = None, ssid: str = "") -> Path:
+def template_uses_dynamic_scope(template: str) -> tuple[bool, bool]:
+    """判断路径模板是否包含动态场站变量或指标变量。
+
+    Returns:
+        tuple[bool, bool]: ``(uses_station, uses_indicator)``。
+    """
+    keys = set(_TOKEN_RE.findall(str(template or "")))
+    uses_station = bool(keys & {"场站", "STATION"})
+    uses_indicator = bool(keys & {"指标", "INDICATOR"})
+    return uses_station, uses_indicator
+
+
+def validate_custom_task_storage(
+    path_template: str = "",
+    path_structure: str = "",
+) -> None:
+    """校验自定义任务存储路径，禁止写入系统内置「公有 / 私有」保留目录。"""
+    tpl = str(path_template or "").strip().replace("\\", "/")
+    if tpl:
+        first_seg = next((p.strip() for p in tpl.split("/") if p.strip() and p.strip() != "."), "")
+        if first_seg in RESERVED_ROOT_SEGMENTS:
+            raise ValueError(
+                f"自定义任务不能写入系统保留目录「{first_seg}」（公有 / 私有仅限内置任务使用），请改用其他子目录"
+            )
+
+    struct = str(path_structure or "").strip()
+    if struct:
+        for raw_line in struct.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # 只看顶层缩进（0 空格）的目录名
+            if raw_line[:1] in {" ", "\t"}:
+                continue
+            cand = stripped.lstrip("-").strip().rstrip(":").strip().replace("\\", "/")
+            first_seg = next((p.strip() for p in cand.split("/") if p.strip() and p.strip() != "."), "")
+            if first_seg in RESERVED_ROOT_SEGMENTS:
+                raise ValueError(
+                    f"自定义任务存储结构不能使用系统保留顶层目录「{first_seg}」（公有 / 私有仅限内置任务使用），请改用其他目录名"
+                )
+
+
+def render_task_path(
+    template: str,
+    when: date | None = None,
+    ssid: str = "",
+    *,
+    station: str = "",
+    indicator: str = "",
+) -> Path:
     """把模板渲染成相对路径；非法模板抛 ``ValueError``（中文提示可直接展示）。"""
     text = str(template or "").strip()
     if not text:
@@ -82,7 +158,7 @@ def render_task_path(template: str, when: date | None = None, ssid: str = "") ->
         raise ValueError("存储路径要相对根目录填写，不要带盘符（如 D:）")
 
     when = when or date.today()
-    values = _token_values(when, ssid)
+    values = _token_values(when, ssid, station=station, indicator=indicator)
 
     def replace(match: re.Match[str]) -> str:
         key = match.group(1)
@@ -118,10 +194,15 @@ def resolve_task_output_dir(
     template: str,
     when: date | None = None,
     ssid: str = "",
+    *,
+    station: str = "",
+    indicator: str = "",
 ) -> Path:
     """根目录 + 模板 = 本次执行的落盘目录。"""
     base = Path(root) if str(root or "").strip() else Path(".")
-    return base / render_task_path(template, when, ssid)
+    return base / render_task_path(
+        template, when, ssid, station=station, indicator=indicator,
+    )
 
 
 def choose_download_root(
@@ -166,9 +247,18 @@ def station_scoped_path(root: str | Path, station: str, original: str | Path) ->
     return str(base / name / relative)
 
 
-def template_example(template: str, when: date | None = None, ssid: str = "") -> str:
+def template_example(
+    template: str,
+    when: date | None = None,
+    ssid: str = "",
+    *,
+    station: str = "场站一",
+    indicator: str = "示例指标",
+) -> str:
     """给前端/文档用：渲染失败的模板原样返回，避免预览接口 500。"""
     try:
-        return render_task_path(template, when, ssid).as_posix()
+        return render_task_path(
+            template, when, ssid, station=station, indicator=indicator,
+        ).as_posix()
     except ValueError:
         return str(template or "")

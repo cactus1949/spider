@@ -3460,11 +3460,21 @@ def _task_runner_job(ctx: AppContext, task_id: str):
         else:
             template = str(cfg.get("path_template") or "").strip()
             if template:
-                from spider_gd.core.output_paths import resolve_task_output_dir
+                from spider_gd.core.output_paths import (
+                    resolve_task_output_dir,
+                    template_uses_dynamic_scope,
+                )
 
-                dl_dir = str(resolve_task_output_dir(
-                    dl_base, template, datetime.now().date(), ssid=wifi_name,
-                ))
+                uses_station, uses_indicator = template_uses_dynamic_scope(template)
+                if uses_station or uses_indicator:
+                    dl_dir = dl_base
+                    cfg["_dynamic_path_template"] = template
+                    cfg["_dynamic_path_root"] = dl_base
+                    cfg["_dynamic_path_ssid"] = wifi_name
+                else:
+                    dl_dir = str(resolve_task_output_dir(
+                        dl_base, template, datetime.now().date(), ssid=wifi_name,
+                    ))
             else:
                 today = datetime.now()
                 dl_dir = str(Path(dl_base) / today.strftime("%Y-%m") / today.strftime("%Y-%m-%d"))
