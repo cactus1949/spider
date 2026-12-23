@@ -194,10 +194,34 @@ def make_handler(state: AgentState):
 
 
 def show_cert_dialog(root: tk.Tk, req: dict[str, Any]) -> None:
-    """渲染与真实 UKey 驱动一致的四列「证书选择」弹窗。"""
+    """渲染与真实 UKey 驱动一致的四列「证书选择」弹窗。
+
+    Windows 上优先使用原生 Win32 ``SysListView32`` 控件（``win32_cert_dialog.py``），
+    让 Spider 的 ``CertificateWatch`` 走 100% 真实的 Windows UI Automation 路径；
+    非 Windows 回退为 ``tkinter`` ``ttk.Treeview``。
+    """
+    import sys
+
     rows: list[dict[str, str]] = req["rows"]
     done: threading.Event = req["done"]
     holder: dict[str, Any] = req["holder"]
+
+    if sys.platform == "win32":
+        try:
+            from win32_cert_dialog import show_win32_cert_dialog
+        except Exception:
+            try:
+                from mock_site.win32_cert_dialog import show_win32_cert_dialog
+            except Exception:
+                show_win32_cert_dialog = None
+        if show_win32_cert_dialog is not None:
+            threading.Thread(
+                target=show_win32_cert_dialog,
+                args=(rows, done, holder),
+                name="win32-mock-cert-dlg",
+                daemon=True,
+            ).start()
+            return
 
     win = tk.Toplevel(root)
     win.title("证书选择")
