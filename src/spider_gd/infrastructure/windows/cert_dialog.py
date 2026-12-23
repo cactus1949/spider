@@ -347,14 +347,14 @@ _IGNORED_FALLBACK_CLASSES = frozenset({
 })
 
 
-def _has_cert_dialog_window() -> bool:
-    """纯 Win32 快速探测当前桌面是否存在可见的证书选择窗口。
+def _find_cert_dialog_hwnd() -> int:
+    """纯 Win32 快速查找证书选择窗口句柄（0 表示未出现）。
 
-    不加载 COM / UIAutomation，毫秒级返回；避免在后台轮询线程里
-    反复初始化 ``uiautomationcore.dll`` 导致 ``0xc0000005`` 崩溃。
+    优先匹配标题含「证书选择」的顶层窗口；其次匹配含「证书」且非浏览器/终端的窗口。
+    不加载 COM / UIAutomation，毫秒级返回；也能命中挂在浏览器名下的模态子对话框。
     """
     if sys.platform != "win32":
-        return False
+        return 0
     try:
         import ctypes
         from ctypes import wintypes
@@ -367,11 +367,12 @@ def _has_cert_dialog_window() -> bool:
         user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         user32.GetClassNameW.restype = ctypes.c_int
 
-        found = False
+        primary = 0
+        fallback = 0
         enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _cb(hwnd: int, _lparam: int) -> bool:
-            nonlocal found
+            nonlocal primary, fallback
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
@@ -379,21 +380,24 @@ def _has_cert_dialog_window() -> bool:
             user32.GetWindowTextW(hwnd, title_buf, length + 1)
             title = title_buf.value
             if "证书选择" in title:
-                found = True
+                primary = int(hwnd)
                 return False
-            if "证书" in title:
+            if not fallback and "证书" in title:
                 cls_buf = ctypes.create_unicode_buffer(256)
                 user32.GetClassNameW(hwnd, cls_buf, 256)
                 if cls_buf.value not in _IGNORED_FALLBACK_CLASSES:
-                    found = True
-                    return False
+                    fallback = int(hwnd)
             return True
 
         user32.EnumWindows(enum_proc_type(_cb), 0)
-        return found
+        return primary or fallback
     except Exception:
-        # 预检异常时不阻断，交由后续探测判断
-        return True
+        return 0
+
+
+def _has_cert_dialog_window() -> bool:
+    """纯 Win32 快速探测当前桌面是否存在证书选择窗口。"""
+    return _find_cert_dialog_hwnd() != 0
 
 
 def _parse_subprocess_result(stdout: str, returncode: int) -> CertDialogResult:
@@ -483,6 +487,11 @@ def _confirm_on_windows_inproc(keyword: str) -> CertDialogResult:
     )
     with com_ctx:
         dialog = _find_dialog(auto.GetRootControl())
+        if dialog is None:
+            hwnd = _find_cert_dialog_hwnd()
+            if hwnd:
+                with contextlib.suppress(Exception):
+                    dialog = auto.ControlFromHandle(hwnd)
         if dialog is None:
             # 窗口还没出现。needs_windows 留给「这台系统看不了窗口」，
             # 不能把「还没弹出来」标成看不了，否则监视会立刻停。
