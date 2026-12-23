@@ -3353,6 +3353,7 @@ class TaskRunner:
             # 离开工作台但登录态仍在；已登录时先切回最近一次工作台页再做鉴权检查。
             if self._login_done:
                 from spider_gd.core.crawler.shared_browser import is_public_portal_url
+                from task_retry import DEFAULT_WORKBENCH_URL
 
                 target_wb_url = getattr(self, "_last_workbench_url", "") or self._rewrite_mock_origin(
                     str(self.config.get("workbench_url") or DEFAULT_WORKBENCH_URL)
