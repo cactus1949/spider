@@ -1480,7 +1480,7 @@ export default function DataOverview(): JSX.Element {
         </div>
 
         {!matrix && loading ? (
-          <div style={{ padding: '28px 24px' }}>
+          <div style={{ padding: '28px 24px', flex: 1, minHeight: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18, color: 'var(--app-text-muted, #6b7280)', fontSize: 13 }}>
               <Spin size="small" />
               <span>正在加载数据总览与本地落盘状态…</span>
@@ -1488,14 +1488,13 @@ export default function DataOverview(): JSX.Element {
             <Skeleton active title={{ width: '28%' }} paragraph={{ rows: 6 }} />
           </div>
         ) : (
-          <Spin spinning={loading && Boolean(matrix)} tip="正在刷新数据…">
-            <div
-              ref={scrollRef}
-              className="overview-scroll"
-              onScroll={handleHorizontalScroll}
-              onWheel={handleWheel}
-            >
-              <table className={`overview-table density-${density}`}>
+          <div
+            ref={scrollRef}
+            className="overview-scroll"
+            onScroll={handleHorizontalScroll}
+            onWheel={handleWheel}
+          >
+            <table className={`overview-table density-${density}`}>
             <thead>
               <tr>
                 <th className="col-ind" rowSpan={2}>
@@ -1581,10 +1580,9 @@ export default function DataOverview(): JSX.Element {
                   />
                 ))
               )}
-              </tbody>
-            </table>
-            </div>
-          </Spin>
+            </tbody>
+          </table>
+          </div>
         )}
       </div>
 
