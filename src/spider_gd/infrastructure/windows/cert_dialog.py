@@ -347,10 +347,24 @@ _IGNORED_FALLBACK_CLASSES = frozenset({
 })
 
 
+_CERT_DIALOG_TITLE_KEYWORDS = ("证书选择", "选择证书", "选择数字证书")
+_CERT_DIALOG_EXCLUDE_KEYWORDS = ("助手", "管理", "配置", "设置", "登录")
+
+
+def _is_cert_dialog_title(title: str) -> bool:
+    """判断窗口标题是否为真正的证书选择弹窗（排除常驻的证书助手/管理窗口）。"""
+    text = (title or "").strip()
+    if not text:
+        return False
+    if any(bad in text for bad in _CERT_DIALOG_EXCLUDE_KEYWORDS):
+        return False
+    return any(kw in text for kw in _CERT_DIALOG_TITLE_KEYWORDS)
+
+
 def _find_cert_dialog_hwnd() -> int:
     """纯 Win32 快速查找证书选择窗口句柄（0 表示未出现）。
 
-    优先匹配标题含「证书选择」的顶层窗口；其次匹配含「证书」且非浏览器/终端的窗口。
+    只匹配「证书选择 / 选择证书 / 选择数字证书」且排除浏览器/终端/常驻助手窗口。
     不加载 COM / UIAutomation，毫秒级返回；也能命中挂在浏览器名下的模态子对话框。
     """
     if sys.platform != "win32":
@@ -379,14 +393,17 @@ def _find_cert_dialog_hwnd() -> int:
             title_buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, title_buf, length + 1)
             title = title_buf.value
+            if not _is_cert_dialog_title(title):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            if cls_buf.value in _IGNORED_FALLBACK_CLASSES:
+                return True
             if "证书选择" in title:
                 primary = int(hwnd)
                 return False
-            if not fallback and "证书" in title:
-                cls_buf = ctypes.create_unicode_buffer(256)
-                user32.GetClassNameW(hwnd, cls_buf, 256)
-                if cls_buf.value not in _IGNORED_FALLBACK_CLASSES:
-                    fallback = int(hwnd)
+            if not fallback:
+                fallback = int(hwnd)
             return True
 
         user32.EnumWindows(enum_proc_type(_cb), 0)
@@ -486,12 +503,14 @@ def _confirm_on_windows_inproc(keyword: str) -> CertDialogResult:
         else contextlib.nullcontext()
     )
     with com_ctx:
-        dialog = _find_dialog(auto.GetRootControl())
+        # 优先用纯 Win32 句柄直连，避免扫描桌面全部顶层窗口（Electron/Chrome 等）拖慢或卡死 UIA。
+        dialog = None
+        hwnd = _find_cert_dialog_hwnd()
+        if hwnd:
+            with contextlib.suppress(Exception):
+                dialog = auto.ControlFromHandle(hwnd)
         if dialog is None:
-            hwnd = _find_cert_dialog_hwnd()
-            if hwnd:
-                with contextlib.suppress(Exception):
-                    dialog = auto.ControlFromHandle(hwnd)
+            dialog = _find_dialog(auto.GetRootControl())
         if dialog is None:
             # 窗口还没出现。needs_windows 留给「这台系统看不了窗口」，
             # 不能把「还没弹出来」标成看不了，否则监视会立刻停。
@@ -533,7 +552,7 @@ def _confirm_on_windows_inproc(keyword: str) -> CertDialogResult:
 
 
 def _find_dialog(root: object) -> object | None:
-    """优先找标题里带「证书选择」的窗口。"""
+    """优先找标题里带「证书选择」的窗口，排除常驻证书助手与浏览器/终端。"""
     fallback = None
     try:
         children = root.GetChildren()
@@ -541,12 +560,15 @@ def _find_dialog(root: object) -> object | None:
         return None
     for window in children:
         name = str(getattr(window, "Name", "") or "")
+        if not _is_cert_dialog_title(name):
+            continue
+        cls = str(getattr(window, "ClassName", "") or "")
+        if cls in _IGNORED_FALLBACK_CLASSES:
+            continue
         if "证书选择" in name:
             return window
-        if fallback is None and "证书" in name:
-            cls = str(getattr(window, "ClassName", "") or "")
-            if cls not in _IGNORED_FALLBACK_CLASSES:
-                fallback = window
+        if fallback is None:
+            fallback = window
     return fallback
 
 

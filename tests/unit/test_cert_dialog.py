@@ -83,15 +83,16 @@ def test_find_dialog_ignores_browser_and_console_fallback() -> None:
         ClassName="Chrome_WidgetWin_1",
     )
     console = SimpleNamespace(Name="证书助手终端", ClassName="ConsoleWindowClass")
+    helper = SimpleNamespace(Name="模拟 UKey 证书助手", ClassName="TkTopLevel")
     real_dialog = SimpleNamespace(Name="证书选择", ClassName="SpiderMockCertDialog")
-    root = SimpleNamespace(GetChildren=lambda: [browser, console, real_dialog])
+    root = SimpleNamespace(GetChildren=lambda: [browser, console, helper, real_dialog])
     assert cert_dialog._find_dialog(root) is real_dialog
 
-    root_no_dialog = SimpleNamespace(GetChildren=lambda: [browser, console])
+    root_no_dialog = SimpleNamespace(GetChildren=lambda: [browser, console, helper])
     assert cert_dialog._find_dialog(root_no_dialog) is None
 
     win32_fallback = SimpleNamespace(Name="选择数字证书", ClassName="#32770")
-    root_win32 = SimpleNamespace(GetChildren=lambda: [browser, win32_fallback])
+    root_win32 = SimpleNamespace(GetChildren=lambda: [browser, helper, win32_fallback])
     assert cert_dialog._find_dialog(root_win32) is win32_fallback
 
 
