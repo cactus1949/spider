@@ -1258,12 +1258,40 @@
       const span = e.target.closest('[data-open-notice]');
       if (span) openNoticeDetail(span.dataset.openNotice);
     });
+    async function maybeRunLocalCertAgent(pin) {
+      // 可选联动本机模拟 UKey 证书助手 (mock_site/mock_cert_agent.py)。
+      // 未启动时 350ms 内自动跳过，完全不影响线上 mock_site 正常登录。
+      const agentBase = 'http://127.0.0.1:18899';
+      const probeCtrl = new AbortController();
+      const probeTimer = setTimeout(() => probeCtrl.abort(), 350);
+      try {
+        const probe = await fetch(`${agentBase}/health`, { signal: probeCtrl.signal });
+        clearTimeout(probeTimer);
+        if (!probe.ok) return { ok: true, skipped: true };
+      } catch (_) {
+        clearTimeout(probeTimer);
+        return { ok: true, skipped: true };
+      }
+      // 本地助手在线：调用 /select-cert（多 UKey 模式会阻塞直到点击确定或取消）
+      const res = await fetch(`${agentBase}/select-cert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      });
+      return await res.json();
+    }
+
     document.getElementById('doLogin')?.addEventListener('click', async () => {
       if (loginErr) loginErr.textContent = '';
       const pin = document.getElementById('certPinInput')?.value || '';
       const captcha = document.getElementById('validateOnly_verifyCode')?.value || '';
       const token = captchaImg?.dataset.token || '';
       try {
+        const certChoice = await maybeRunLocalCertAgent(pin);
+        if (certChoice && certChoice.ok === false) {
+          if (loginErr) loginErr.textContent = certChoice.message || '已取消证书选择';
+          return;
+        }
         const res = await fetch('/portal/api/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1276,13 +1304,14 @@
           return;
         }
         localStorage.setItem('pfxh-token', data.token || 'mock-token');
-        localStorage.setItem('pfxh-userInfo', JSON.stringify({ screenName: data.user_name || data.station_name || 'mock', station: data.station || 'A' }));
+        // 用户名与场站单位解耦，模拟真实站右上角显示普通操作员账号
+        localStorage.setItem('pfxh-userInfo', JSON.stringify({ screenName: data.user_name || '操作员', station: data.station || 'A' }));
         closeLoginModal();
         history.replaceState(null, '', '/portal/#/powerEnterprise');
         showPortalView('workbench');
       } catch (_) {
         localStorage.setItem('pfxh-token', 'mock-token');
-        localStorage.setItem('pfxh-userInfo', '{"screenName":"mock"}');
+        localStorage.setItem('pfxh-userInfo', '{"screenName":"操作员"}');
         closeLoginModal();
         history.replaceState(null, '', '/portal/#/powerEnterprise');
         showPortalView('workbench');

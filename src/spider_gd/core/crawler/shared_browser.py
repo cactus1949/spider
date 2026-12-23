@@ -1579,11 +1579,12 @@ class SharedBrowser:
                         f"当前是门户公开首页或登录页，尚未进入工作台（检查页：{self._page_label(page)}）"}
 
             selector = self._config["success_selector"]
-            station_org = getattr(self, "_station_org_name", "")
-            need_identity = bool(self._config["expected_identity"] or station_org)
+            # station_org（证书单位）仅用于多 UKey 原生证书弹窗选证，不再强行比对右上角个人用户名；
+            # 只有显式配置了 expected_identity 时才核对页面身份文字。
+            need_identity = bool(self._config["expected_identity"])
             identity_selector = self._config.get("identity_selector", "") if need_identity else ""
-            if station_org and not identity_selector:
-                return {"state": "unknown", "reason": "核对场站单位需要配置当前业务身份选择器"}
+            if need_identity and not identity_selector:
+                return {"state": "unknown", "reason": "核对业务身份需要配置身份选择器"}
 
             used_isolated, probe = await self.isolated_evaluate(
                 page, _build_auth_probe_expr(selector, identity_selector),
@@ -1603,10 +1604,6 @@ class SharedBrowser:
                     return {"state": "unauthenticated", "reason":
                             f"尚未出现配置的登录成功标志（检查页：{self._page_label(page)}；选择器：{selector}）"}
                 if need_identity:
-                    id_count = int(probe.get("identityCount") or 0)
-                    id_vis = bool(probe.get("identityVisible"))
-                    if station_org and (id_count != 1 or not id_vis):
-                        return {"state": "unknown", "reason": "当前业务单位不可读或身份选择器不唯一"}
                     identity = str(probe.get("identityText") or "").strip()
             else:
                 matches = page.locator(selector) if selector else None
@@ -1620,31 +1617,11 @@ class SharedBrowser:
                             f"尚未出现配置的登录成功标志（检查页：{self._page_label(page)}；选择器：{selector}）"}
                 if need_identity:
                     identities = page.locator(identity_selector)
-                    if station_org and (await identities.count() != 1
-                                        or not await identities.first.is_visible()):
-                        return {"state": "unknown", "reason": "当前业务单位不可读或身份选择器不唯一"}
-                    identity = (await identities.first.inner_text(timeout=3000)).strip()
+                    if await identities.count() > 0 and await identities.first.is_visible():
+                        identity = (await identities.first.inner_text(timeout=3000)).strip()
 
-            if need_identity:
-                if (self._config["expected_identity"]
-                        and identity != self._config["expected_identity"]):
-                    return {"state": "wrong_account", "reason": "当前业务身份与配置不一致"}
-                if station_org:
-                    import unicodedata
-
-                    from spider_gd.core.station_profile import normalize_org_name
-
-                    folded_identity = "".join(unicodedata.normalize("NFKC", identity).split())
-                    if not folded_identity or folded_identity.endswith(("...", "…")):
-                        return {
-                            "state": "unknown", "reason": "当前业务单位为空或被截断，无法核对场站",
-                        }
-                    keyword, unit = normalize_org_name(station_org), normalize_org_name(identity)
-                    if len(keyword) < 2 or len(unit) < 2 or keyword not in unit:
-                        return {
-                            "state": "wrong_account",
-                            "reason": f"当前业务单位与场站单位关键字「{station_org}」不一致",
-                        }
+            if need_identity and identity != self._config["expected_identity"]:
+                return {"state": "wrong_account", "reason": "当前业务身份与配置不一致"}
             return {"state": "authenticated", "identity": identity}
         except Exception as exc:
             return {"state": "unknown", "reason": f"登录状态无法确认: {exc}"}
