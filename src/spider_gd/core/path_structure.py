@@ -122,9 +122,9 @@ def common_prefix(paths: list[list[str]]) -> list[str]:
     return prefix
 
 
-def _folder_parts(name: str, ssid: str, when: date) -> list[str]:
+def _folder_parts(name: str, ssid: str, when: date, *, station: str = "") -> list[str]:
     normalized = str(name or "").replace("{wifi}", "{SSID}").replace("{WIFI}", "{SSID}")
-    rendered = render_task_path(normalized, when, ssid)
+    rendered = render_task_path(normalized, when, ssid, station=station)
     parts = list(rendered.parts)
     if not parts:
         raise ValueError(f"文件夹名解析后为空：{name}")
@@ -147,6 +147,7 @@ def resolve_structure(
     outputs: dict[str, list[OutputSpec]] | None = None,
     ssid: str = "",
     when: date | None = None,
+    station: str = "",
 ) -> StructureResult:
     """解析并展开占位符，返回 指标::输出key → 文件夹层级。"""
     nodes = parse_structure(text)
@@ -165,7 +166,7 @@ def resolve_structure(
     def walk(items: list[StructureNode], prefix: list[str]) -> None:
         for node in items:
             if node.kind == "folder":
-                parts = _folder_parts(node.name, ssid, when or date.today())
+                parts = _folder_parts(node.name, ssid, when or date.today(), station=station)
                 walk(node.children, [*prefix, *parts])
                 continue
             indicator, separator, key = node.name.rpartition("::")

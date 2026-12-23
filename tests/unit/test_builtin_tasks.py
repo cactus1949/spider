@@ -217,3 +217,36 @@ def test_retry_times_and_posix_weekday_scheduler_alignment() -> None:
     assert classify_workflow_role({"name": "登录", "type": "login"}) is None
     assert classify_workflow_role({"name": "场站-结算单"}) == "private"
     assert classify_workflow_role({"name": "运行日报"}) == "public"
+
+
+@pytest.mark.unit
+def test_builtin_path_structure_separates_day_and_month_dimensions():
+    from spider_gd.core.builtin_tasks import build_builtin_path_structure
+    from spider_gd.core.path_structure import resolve_structure
+
+    pub_struct = build_builtin_path_structure(
+        "public",
+        ["实时节点电价查询", "交易日历明细"],
+        {"实时节点电价查询": "day", "交易日历明细": "month"},
+    )
+    pub_res = resolve_structure(
+        pub_struct,
+        ["实时节点电价查询", "交易日历明细"],
+        when=date(2026, 12, 23),
+    )
+    assert pub_res.assignments["实时节点电价查询::"] == ["公有", "实时节点电价查询", "202612"]
+    assert pub_res.assignments["交易日历明细::"] == ["公有", "交易日历明细"]
+
+    pri_struct = build_builtin_path_structure(
+        "private",
+        ["场站-日前交易结果导出", "结算-月结账单"],
+        {"场站-日前交易结果导出": "day", "结算-月结账单": "month"},
+    )
+    pri_res = resolve_structure(
+        pri_struct,
+        ["场站-日前交易结果导出", "结算-月结账单"],
+        when=date(2026, 12, 23),
+        station="场站一",
+    )
+    assert pri_res.assignments["场站-日前交易结果导出::"] == ["私有", "场站一", "场站-日前交易结果导出", "202612"]
+    assert pri_res.assignments["结算-月结账单::"] == ["私有", "场站一", "结算-月结账单"]

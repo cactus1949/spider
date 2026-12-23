@@ -130,8 +130,45 @@ def classify_workflow_role(
     return "public"
 
 
-def _collect_workflows_by_role(state_store: Any) -> tuple[str, list[str], list[str]]:
-    """从 SQLite 工作流表中分拣默认登录流程、公有指标列表、私有指标列表（统一存 workflow id）。"""
+def build_builtin_path_structure(
+    role: str,
+    indicators: list[str],
+    date_kinds: dict[str, str] | None = None,
+) -> str:
+    """按日/月维度为内置「公有 / 私有」任务生成标准 YAML 存储结构树。
+
+    - 公有（日/周维度）：``公有/{指标}/{YYYYMM}/[指标]``
+    - 公有（月维度）：``公有/{指标}/[指标]``（月维度每年仅 12 份，不再嵌套年月目录）
+    - 私有（日/周维度）：``私有/{场站}/{指标}/{YYYYMM}/[指标]``
+    - 私有（月维度）：``私有/{场站}/{指标}/[指标]``
+    """
+    clean_inds = [str(x).strip() for x in indicators if str(x).strip()]
+    if not clean_inds:
+        return ""
+    kinds = date_kinds or {}
+    lines: list[str] = []
+    if role == "private":
+        lines.append("- 私有")
+        lines.append("  - {场站}")
+        base_indent = "    "
+    else:
+        lines.append("- 公有")
+        base_indent = "  "
+    for ind in clean_inds:
+        safe_folder = ind.replace("[", "（").replace("]", "）")
+        lines.append(f"{base_indent}- {safe_folder}")
+        if str(kinds.get(ind) or "day").strip().lower() == "month":
+            lines.append(f"{base_indent}  - [{ind}]")
+        else:
+            lines.append(f"{base_indent}  - {{YYYYMM}}")
+            lines.append(f"{base_indent}    - [{ind}]")
+    return "\n".join(lines)
+
+
+def _collect_workflows_by_role(
+    state_store: Any,
+) -> tuple[str, list[str], list[str], dict[str, str]]:
+    """从 SQLite 工作流表中分拣默认登录流程、公有/私有指标列表及各指标日期维度。"""
     wf_rows = state_store.list_workflow_configs() if hasattr(state_store, "list_workflow_configs") else []
     groups = state_store.list_workflow_groups() if hasattr(state_store, "list_workflow_groups") else []
     group_names = {str(g.get("id") or ""): str(g.get("name") or "") for g in groups}
@@ -139,6 +176,7 @@ def _collect_workflows_by_role(state_store: Any) -> tuple[str, list[str], list[s
     default_login = ""
     public_inds: list[str] = []
     private_inds: list[str] = []
+    date_kinds: dict[str, str] = {}
     for wf in wf_rows:
         wf_id = str(wf.get("id") or wf.get("name") or "").strip()
         if not wf_id:
@@ -147,12 +185,23 @@ def _collect_workflows_by_role(state_store: Any) -> tuple[str, list[str], list[s
             if not default_login:
                 default_login = wf_id
             continue
+        parsed: dict[str, Any] = {}
+        yaml_text = str(wf.get("yaml_text") or "")
+        if yaml_text.strip():
+            try:
+                loaded = yaml.safe_load(yaml_text)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except Exception:
+                parsed = {}
+        prof = read_date_profile(parsed)
+        date_kinds[wf_id] = str(prof.get("kind") or "day").strip().lower()
         role = classify_workflow_role(wf, group_names)
         if role == "private":
             private_inds.append(wf_id)
         elif role == "public":
             public_inds.append(wf_id)
-    return default_login, public_inds, private_inds
+    return default_login, public_inds, private_inds, date_kinds
 
 
 def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
@@ -160,7 +209,9 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
     if not hasattr(state_store, "save_task_config") or not hasattr(state_store, "get_task_config"):
         return []
 
-    default_login, public_inds, private_inds = _collect_workflows_by_role(state_store)
+    default_login, public_inds, private_inds, date_kinds = _collect_workflows_by_role(state_store)
+    pub_structure = build_builtin_path_structure("public", public_inds, date_kinds)
+    pri_structure = build_builtin_path_structure("private", private_inds, date_kinds)
     specs = [
         {
             "id": BUILTIN_PUBLIC_ID,
@@ -177,6 +228,7 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
             "station_mode": "any_one",
             "ukey_station_ids": [],
             "path_template": DEFAULT_PUBLIC_PATH_TEMPLATE,
+            "path_structure": pub_structure,
             "backfill_days": 1,
             "cover_days": 0,
             "indicator_retry": 3,
@@ -198,6 +250,7 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
             "station_mode": "all",
             "ukey_station_ids": [],
             "path_template": DEFAULT_PRIVATE_PATH_TEMPLATE,
+            "path_structure": pri_structure,
             "backfill_days": 1,
             "cover_days": 0,
             "indicator_retry": 3,
@@ -234,13 +287,31 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
         if bool(updated.get("sync_all_indicators")):
             cur_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
             role_inds = spec["indicators"]
-            merged_inds = list(cur_inds)
+            # 过滤已删除的工作流并补入新增工作流
+            valid_role_set = set(role_inds)
+            merged_inds = [ind for ind in cur_inds if ind in valid_role_set]
             for ind in role_inds:
                 if ind not in merged_inds:
                     merged_inds.append(ind)
             if merged_inds != cur_inds:
                 updated["indicators"] = merged_inds
                 dirty = True
+        cur_struct = str(updated.get("path_structure") or "").strip()
+        if not cur_struct:
+            final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
+            generated = build_builtin_path_structure(spec["builtin_role"], final_inds, date_kinds)
+            if generated:
+                updated["path_structure"] = generated
+                dirty = True
+        elif bool(updated.get("sync_all_indicators")):
+            # 若内置结构仍遵循标准根（- 公有 / - 私有）且有新增或删除指标，同步更新结构树
+            expected_root = "- 私有" if spec["builtin_role"] == "private" else "- 公有"
+            if cur_struct.startswith(expected_root):
+                final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
+                generated = build_builtin_path_structure(spec["builtin_role"], final_inds, date_kinds)
+                if generated and generated != cur_struct:
+                    updated["path_structure"] = generated
+                    dirty = True
         if dirty:
             state_store.save_task_config(updated)
             updated = state_store.get_task_config(spec["id"]) or updated

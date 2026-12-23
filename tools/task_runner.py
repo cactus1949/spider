@@ -1863,12 +1863,42 @@ class TaskRunner:
         )
         self._current_station_name = name
         dyn_tpl = str(self.config.get("_dynamic_path_template") or "").strip()
+        struct_txt = str(self.config.get("path_structure") or "").strip()
         dyn_uses_station = False
+        struct_uses_station = "{场站}" in struct_txt or "{STATION}" in struct_txt
         if dyn_tpl:
             from spider_gd.core.output_paths import template_uses_dynamic_scope
 
             dyn_uses_station, _ = template_uses_dynamic_scope(dyn_tpl)
-        if should_scope_dir and not dyn_uses_station:
+        if should_scope_dir and struct_uses_station:
+            # path_structure 里已显式写了 {场站} 占位符（预览阶段渲染为「默认场站」），
+            # 运行时直接把路径中的「默认场站」替换为当前真实场站名，不额外前置目录。
+            from spider_gd.core.output_paths import sanitize_segment
+
+            seg = sanitize_segment(name)
+            if seg:
+                def _swap_station(raw_path: str) -> str:
+                    parts = [seg if p == "默认场站" else p for p in Path(raw_path).parts]
+                    return str(Path(*parts)) if parts else raw_path
+
+                if not hasattr(self, "_output_dirs_base"):
+                    self._output_dirs_base = self.output_dirs
+                    self._indicator_dirs_base = dict(self.indicator_dirs)
+                target = validate_write_path(_swap_station(self._download_root), "场站下载目录")
+                target.mkdir(parents=True, exist_ok=True)
+                self.download_dir = str(target)
+                self.output_dirs = {
+                    indicator: {
+                        key: _swap_station(path)
+                        for key, path in mapping.items()
+                    }
+                    for indicator, mapping in self._output_dirs_base.items()
+                }
+                self.indicator_dirs = {
+                    key: _swap_station(path)
+                    for key, path in self._indicator_dirs_base.items()
+                }
+        elif should_scope_dir and not dyn_uses_station:
             from spider_gd.core.output_paths import sanitize_segment, station_scoped_path
 
             seg = sanitize_segment(name)

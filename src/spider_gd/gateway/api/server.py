@@ -1954,6 +1954,7 @@ def create_app(
                 outputs=specs_by_indicator,
                 ssid=req.ssid.strip(),
                 when=when,
+                station="场站一",
             )
             base, dirs = build_structure_dirs(root, result)
         except ValueError as exc:
