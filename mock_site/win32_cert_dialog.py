@@ -275,7 +275,7 @@ def show_win32_cert_dialog(
         lvc.mask = LVCF_TEXT | LVCF_WIDTH
         lvc.cx = width
         lvc.pszText = ctypes.cast(buf, wintypes.LPWSTR)
-        user32.SendMessageW(lv, LVM_INSERTCOLUMNW, col_idx, ctypes.byref(lvc))
+        user32.SendMessageW(lv, LVM_INSERTCOLUMNW, col_idx, ctypes.addressof(lvc))
 
     for row_idx, row in enumerate(rows):
         vals = [
@@ -290,7 +290,7 @@ def show_win32_cert_dialog(
         lvi.iItem = row_idx
         lvi.iSubItem = 0
         lvi.pszText = ctypes.cast(b0, wintypes.LPWSTR)
-        user32.SendMessageW(lv, LVM_INSERTITEMW, 0, ctypes.byref(lvi))
+        user32.SendMessageW(lv, LVM_INSERTITEMW, 0, ctypes.addressof(lvi))
         for sub_idx in range(1, 4):
             bs = ctypes.create_unicode_buffer(vals[sub_idx])
             lvs = LVITEMW()
@@ -298,7 +298,7 @@ def show_win32_cert_dialog(
             lvs.iItem = row_idx
             lvs.iSubItem = sub_idx
             lvs.pszText = ctypes.cast(bs, wintypes.LPWSTR)
-            user32.SendMessageW(lv, LVM_SETITEMTEXTW, row_idx, ctypes.byref(lvs))
+            user32.SendMessageW(lv, LVM_SETITEMTEXTW, row_idx, ctypes.addressof(lvs))
 
     btn_ok = user32.CreateWindowExW(
         0, "BUTTON", "确定",
