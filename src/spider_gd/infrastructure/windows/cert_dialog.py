@@ -5,9 +5,13 @@ Windows 上的点击要到现场用 UI Automation 验收。这里的匹配可以
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import json
+import subprocess
 import sys
-from dataclasses import dataclass
+import threading
+from dataclasses import asdict, dataclass
 
 from spider_gd.core.station_profile import org_name_matches
 
@@ -333,7 +337,132 @@ def confirm_certificate(keyword: str, thumbprint: str = "") -> CertDialogResult:
     return _confirm_on_windows(keyword)
 
 
+_IGNORED_FALLBACK_CLASSES = frozenset({
+    "Chrome_WidgetWin_1",
+    "MozillaWindowClass",
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+    "CabinetWClass",
+    "ApplicationFrameWindow",
+})
+
+
+def _has_cert_dialog_window() -> bool:
+    """纯 Win32 快速探测当前桌面是否存在可见的证书选择窗口。
+
+    不加载 COM / UIAutomation，毫秒级返回；避免在后台轮询线程里
+    反复初始化 ``uiautomationcore.dll`` 导致 ``0xc0000005`` 崩溃。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found = False
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal found
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value
+            if "证书选择" in title:
+                found = True
+                return False
+            if "证书" in title:
+                cls_buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls_buf, 256)
+                if cls_buf.value not in _IGNORED_FALLBACK_CLASSES:
+                    found = True
+                    return False
+            return True
+
+        user32.EnumWindows(enum_proc_type(_cb), 0)
+        return found
+    except Exception:
+        # 预检异常时不阻断，交由后续探测判断
+        return True
+
+
+def _parse_subprocess_result(stdout: str, returncode: int) -> CertDialogResult:
+    """解析子进程输出的 JSON 结果。"""
+    for line in reversed(stdout.splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and "ok" in payload:
+                return CertDialogResult(
+                    ok=bool(payload.get("ok", False)),
+                    reason=str(payload.get("reason", "")),
+                    row_index=payload.get("row_index"),
+                    absent=bool(payload.get("absent", False)),
+                    needs_windows=bool(payload.get("needs_windows", True)),
+                )
+        except Exception:
+            continue
+    return CertDialogResult(
+        False,
+        f"证书选择子进程异常退出(code={returncode})",
+        needs_windows=True,
+    )
+
+
+def _confirm_via_subprocess(keyword: str, *, timeout: float = 15.0) -> CertDialogResult:
+    """在独立短生命周期子进程中执行 UIA 证书选择。
+
+    隔离 ``uiautomationcore.dll`` COM 生命周期：即使底层驱动或 UIA 发生原生异常，
+    也绝不会拖垮主采集后端（:8801）进程。
+    """
+    cmd = [
+        sys.executable,
+        "-m",
+        "spider_gd.infrastructure.windows.cert_dialog",
+        "--keyword",
+        keyword,
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=creationflags,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CertDialogResult(False, "读取证书窗口超时", needs_windows=True)
+    except Exception as exc:
+        return CertDialogResult(False, f"启动证书选择子进程失败：{exc}", needs_windows=True)
+    return _parse_subprocess_result(proc.stdout or "", proc.returncode)
+
+
 def _confirm_on_windows(keyword: str) -> CertDialogResult:
+    """在 Windows 上探测并确认证书窗口。
+
+    先用纯 Win32 ``EnumWindows`` 做零 COM 快速预检；仅当证书窗口真实出现时，
+    在非打包模式下通过独立子进程执行 UIA（主线程 STA + 崩溃隔离），
+    在 PyInstaller 冻结模式下通过线程内 ``UIAutomationInitializerInThread`` 执行。
+    """
+    if not _has_cert_dialog_window():
+        return CertDialogResult(False, "", absent=True)
+    if not getattr(sys, "frozen", False):
+        return _confirm_via_subprocess(keyword)
+    return _confirm_on_windows_inproc(keyword)
+
+
+def _confirm_on_windows_inproc(keyword: str) -> CertDialogResult:
     """读当前证书窗口。读不到、对不上或选不中，就点取消，不点确定。"""
     try:
         import uiautomation as auto
@@ -341,45 +470,52 @@ def _confirm_on_windows(keyword: str) -> CertDialogResult:
         return CertDialogResult(
             False, f"缺少 UI Automation：{exc}", needs_windows=True, absent=True,
         )
-    dialog = _find_dialog(auto.GetRootControl())
-    if dialog is None:
-        # 窗口还没出现。needs_windows 留给「这台系统看不了窗口」，
-        # 不能把「还没弹出来」标成看不了，否则监视会立刻停。
-        return CertDialogResult(False, "", absent=True)
-    rows = _read_rows(dialog)
-    selectable = _selectable_rows(dialog)
+    in_worker = threading.current_thread() is not threading.main_thread()
+    com_ctx = (
+        auto.UIAutomationInitializerInThread(debug=False)
+        if in_worker and hasattr(auto, "UIAutomationInitializerInThread")
+        else contextlib.nullcontext()
+    )
+    with com_ctx:
+        dialog = _find_dialog(auto.GetRootControl())
+        if dialog is None:
+            # 窗口还没出现。needs_windows 留给「这台系统看不了窗口」，
+            # 不能把「还没弹出来」标成看不了，否则监视会立刻停。
+            return CertDialogResult(False, "", absent=True)
+        rows = _read_rows(dialog)
+        selectable = _selectable_rows(dialog)
 
-    def cancel() -> None:
-        button = _find_button(dialog, "取消")
-        if button is not None:
+        def cancel() -> None:
+            button = _find_button(dialog, "取消")
+            if button is not None:
+                button.GetInvokePattern().Invoke()
+
+        if not rows or len(selectable) != len(rows):
+            with contextlib.suppress(Exception):
+                cancel()
+            reason = "证书窗口没有读到单位列" if not rows else "证书窗口行对不上"
+            return CertDialogResult(False, reason, needs_windows=True)
+
+        def select(index: int) -> None:
+            selectable[index].GetSelectionItemPattern().Select()
+
+        def selected(index: int) -> bool:
+            pattern = selectable[index].GetSelectionItemPattern()
+            flag = getattr(pattern, "IsSelected", None)
+            if callable(flag):
+                flag = flag()
+            return bool(flag)
+
+        def ok() -> None:
+            button = _find_button(dialog, "确定")
+            if button is None:
+                raise RuntimeError("证书窗口没有确定按钮")
             button.GetInvokePattern().Invoke()
 
-    if not rows or len(selectable) != len(rows):
-        with contextlib.suppress(Exception):
-            cancel()
-        reason = "证书窗口没有读到单位列" if not rows else "证书窗口行对不上"
-        return CertDialogResult(False, reason, needs_windows=True)
-
-    def select(index: int) -> None:
-        selectable[index].GetSelectionItemPattern().Select()
-
-    def selected(index: int) -> bool:
-        pattern = selectable[index].GetSelectionItemPattern()
-        flag = getattr(pattern, "IsSelected", None)
-        if callable(flag):
-            flag = flag()
-        return bool(flag)
-
-    def ok() -> None:
-        button = _find_button(dialog, "确定")
-        if button is None:
-            raise RuntimeError("证书窗口没有确定按钮")
-        button.GetInvokePattern().Invoke()
-
-    result = apply_dialog_choice(rows, keyword, select, selected, ok, cancel)
-    return CertDialogResult(
-        result.ok, result.reason, result.row_index, needs_windows=True,
-    )
+        result = apply_dialog_choice(rows, keyword, select, selected, ok, cancel)
+        return CertDialogResult(
+            result.ok, result.reason, result.row_index, needs_windows=True,
+        )
 
 
 def _find_dialog(root: object) -> object | None:
@@ -394,7 +530,9 @@ def _find_dialog(root: object) -> object | None:
         if "证书选择" in name:
             return window
         if fallback is None and "证书" in name:
-            fallback = window
+            cls = str(getattr(window, "ClassName", "") or "")
+            if cls not in _IGNORED_FALLBACK_CLASSES:
+                fallback = window
     return fallback
 
 
@@ -528,3 +666,25 @@ def _walk(control: object) -> list[object]:
             except Exception:
                 pass
     return found
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    """子进程隔离入口：在干净的主线程 STA 中执行一次证书窗口探测并输出 JSON。"""
+    parser = argparse.ArgumentParser(description="Windows 证书选择窗口单次探测")
+    parser.add_argument("--keyword", required=True, help="场站单位关键字")
+    args = parser.parse_args(argv)
+    if sys.platform != "win32":
+        result = CertDialogResult(
+            False,
+            "原生证书窗口需要在 Windows 现场验收",
+            needs_windows=True,
+            absent=True,
+        )
+    else:
+        result = _confirm_on_windows_inproc(args.keyword)
+    print(json.dumps(asdict(result), ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
