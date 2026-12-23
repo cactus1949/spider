@@ -434,19 +434,23 @@ def _is_list_row(item: object) -> bool:
 
 
 def _row_texts(item: object) -> list[str]:
-    """一行里按从左到右收集文字。行自己的名字通常是「颁发给」。"""
-    texts: list[str] = []
-    own = str(getattr(item, "Name", "") or "").strip()
-    if own:
-        texts.append(own)
+    """一行里按从左到右收集文字。
+
+    Win32 ``SysListView32`` 的 ``ListItemControl.Name`` 通常就是第 0 列文本，
+    同时其首个 ``TextControl`` 子节点也会重复第 0 列；这里去重首列，避免「单位」列错位。
+    """
+    child_texts: list[str] = []
     for child in _walk(item)[1:]:
         kind = str(getattr(child, "ControlTypeName", "") or "")
         if kind in {"ListItemControl", "HeaderControl", "HeaderItemControl"}:
             continue
         name = str(getattr(child, "Name", "") or "").strip()
         if name and kind in {"TextControl", "EditControl", "DataItemControl", "CustomControl"}:
-            texts.append(name)
-    return texts
+            child_texts.append(name)
+    own = str(getattr(item, "Name", "") or "").strip()
+    if own and (not child_texts or child_texts[0] != own):
+        return [own, *child_texts]
+    return child_texts
 
 
 def _selectable_rows(dialog: object) -> list[object]:
@@ -477,12 +481,50 @@ def _find_button(dialog: object, title: str) -> object | None:
 
 
 def _walk(control: object) -> list[object]:
-    """深度优先读子控件。读失败就停在这一支。"""
-    found = [control]
-    try:
-        children = control.GetChildren()
-    except Exception:
-        return found
-    for child in children:
-        found.extend(_walk(child))
+    """深度优先读子控件。在 Windows 上若存在 NativeWindowHandle，同时补扫 Win32 子窗口句柄。"""
+    found: list[object] = []
+    seen_ids: set[tuple[object, ...]] = set()
+
+    def _add_node(node: object) -> None:
+        key: tuple[object, ...]
+        try:
+            rid = node.GetRuntimeId()
+            key = ("rid", tuple(rid)) if rid else ("id", id(node))
+        except Exception:
+            key = ("id", id(node))
+        if key in seen_ids:
+            return
+        seen_ids.add(key)
+        found.append(node)
+
+    def _dfs(node: object) -> None:
+        _add_node(node)
+        try:
+            children = node.GetChildren()
+        except Exception:
+            return
+        for child in children:
+            _dfs(child)
+
+    _dfs(control)
+
+    if sys.platform == "win32":
+        try:
+            hwnd = int(getattr(control, "NativeWindowHandle", 0) or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            try:
+                import uiautomation as auto
+                import win32gui
+
+                child_hwnds: list[int] = []
+                win32gui.EnumChildWindows(hwnd, lambda c, _: child_hwnds.append(c), None)
+                for ch in child_hwnds:
+                    try:
+                        _dfs(auto.ControlFromHandle(ch))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
     return found
