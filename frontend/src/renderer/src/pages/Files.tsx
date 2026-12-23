@@ -15,6 +15,7 @@ import {
   Tooltip,
   Modal,
   Select,
+  Spin,
   App as AntApp
 } from 'antd'
 import {
@@ -819,6 +820,10 @@ export default function Files(): JSX.Element {
                 onLoadChildren={loadChildren}
               />
             </div>
+          ) : loading ? (
+            <div style={{ padding: '48px 0', textAlign: 'center' }}>
+              <Spin tip="加载目录中…" />
+            </div>
           ) : (
             <Empty description="该目录为空" />
           )
@@ -918,6 +923,10 @@ export default function Files(): JSX.Element {
                 </Dropdown>
               )
             })}
+          </div>
+        ) : loading ? (
+          <div style={{ padding: '48px 0', textAlign: 'center' }}>
+            <Spin tip="加载目录中…" />
           </div>
         ) : (
           <Empty description="该目录为空" />

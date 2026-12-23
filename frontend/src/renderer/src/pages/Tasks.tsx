@@ -20,6 +20,7 @@ import {
   Tooltip,
   Steps,
   Segmented,
+  Skeleton,
   App as AntApp
 } from 'antd'
 import {
@@ -385,6 +386,7 @@ export default function Tasks(): JSX.Element {
   const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
   const [tasks, setTasks] = useState<AutoTask[]>([])
+  const [initialLoading, setInitialLoading] = useState(true)
   const [unlockedBuiltinIds, setUnlockedBuiltinIds] = useState<Set<string>>(() => new Set())
   const [builtinStatus, setBuiltinStatus] = useState<Record<string, BuiltinFillStatus>>({})
   const [taskSchedules, setTaskSchedules] = useState<Record<string, TaskScheduleInfo>>({})
@@ -520,14 +522,22 @@ export default function Tasks(): JSX.Element {
   }, [refreshBuiltinStatus])
 
   useEffect(() => {
+    let alive = true
     const init = async () => {
-      const remote = await loadTasksFromApi()
-      setTasks(remote)
-      void refreshBuiltinStatus()
+      try {
+        const remote = await loadTasksFromApi()
+        if (alive) setTasks(remote)
+        void refreshBuiltinStatus()
+      } finally {
+        if (alive) setInitialLoading(false)
+      }
     }
     void init()
-    api.listWorkflows().then(setWorkflows).catch(() => {})
-    api.listWorkflowGroups().then(setGroups).catch(() => {})
+    api.listWorkflows().then((rows) => { if (alive) setWorkflows(rows) }).catch(() => {})
+    api.listWorkflowGroups().then((rows) => { if (alive) setGroups(rows) }).catch(() => {})
+    return () => {
+      alive = false
+    }
   }, [refreshBuiltinStatus])
 
   const persist = useCallback(async (next: AutoTask[], dirty: AutoTask[]): Promise<boolean> => {
@@ -953,7 +963,21 @@ export default function Tasks(): JSX.Element {
       </div>
 
       {/* 卡片网格 */}
-      {filtered.length === 0 ? (
+      {initialLoading ? (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
+            gap: 16
+          }}
+        >
+          {[0, 1].map((idx) => (
+            <Card key={idx} style={{ borderRadius: 12 }}>
+              <Skeleton active title={{ width: '45%' }} paragraph={{ rows: 4 }} />
+            </Card>
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
         <Card style={{ textAlign: 'center', padding: '40px 0' }}>
           <Empty
             description={keyword ? '没有匹配的任务' : '暂无自动化任务，点击右上角"新增任务"开始'}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Alert, App as AntApp, Button, Dropdown, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
+import { Alert, App as AntApp, Button, Dropdown, Popconfirm, Segmented, Skeleton, Space, Spin, Tag, Tooltip } from 'antd'
 import {
   AimOutlined,
   ClockCircleOutlined,
@@ -176,7 +176,7 @@ export default function DataOverview(): JSX.Element {
   }))
   const [matrix, setMatrix] = useState<OverviewMatrixResult | null>(null)
   const [loadError, setLoadError] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [currentScope, setCurrentScope] = useState<string>('all_all')
   const [onlyTodayIssues, setOnlyTodayIssues] = useState(false)
   const [density, setDensity] = useState<Density>('normal')
@@ -1479,13 +1479,23 @@ export default function DataOverview(): JSX.Element {
           </div>
         </div>
 
-        <div
-          ref={scrollRef}
-          className="overview-scroll"
-          onScroll={handleHorizontalScroll}
-          onWheel={handleWheel}
-        >
-          <table className={`overview-table density-${density}`}>
+        {!matrix && loading ? (
+          <div style={{ padding: '28px 24px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18, color: 'var(--app-text-muted, #6b7280)', fontSize: 13 }}>
+              <Spin size="small" />
+              <span>正在加载数据总览与本地落盘状态…</span>
+            </div>
+            <Skeleton active title={{ width: '28%' }} paragraph={{ rows: 6 }} />
+          </div>
+        ) : (
+          <Spin spinning={loading && Boolean(matrix)} tip="正在刷新数据…">
+            <div
+              ref={scrollRef}
+              className="overview-scroll"
+              onScroll={handleHorizontalScroll}
+              onWheel={handleWheel}
+            >
+              <table className={`overview-table density-${density}`}>
             <thead>
               <tr>
                 <th className="col-ind" rowSpan={2}>
@@ -1571,9 +1581,11 @@ export default function DataOverview(): JSX.Element {
                   />
                 ))
               )}
-            </tbody>
-          </table>
-        </div>
+              </tbody>
+            </table>
+            </div>
+          </Spin>
+        )}
       </div>
 
       {/* 跟随鼠标的轻量 Tooltip */}

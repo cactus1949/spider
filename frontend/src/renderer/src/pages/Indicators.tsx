@@ -9,6 +9,7 @@ import {
   Empty,
   Popconfirm,
   Radio,
+  Skeleton,
   Space,
   Tag,
   Tooltip,
@@ -227,6 +228,9 @@ export default function Indicators(): JSX.Element {
   const [createParent, setCreateParent] = useState<string | null>(null)
   const archiveInput = useRef<HTMLInputElement>(null)
 
+  const [loadingList, setLoadingList] = useState(true)
+  const [loadingDetail, setLoadingDetail] = useState(false)
+
   // ---- 加载工作流列表 ----
   const loadList = useCallback(async () => {
     try {
@@ -241,6 +245,8 @@ export default function Indicators(): JSX.Element {
       if (localStorage.getItem('workflow-open-groups') === null) setOpenGroups(groupList.filter((group) => !group.parent_id).map((group) => group.id))
     } catch {
       message.error('加载工作流列表失败')
+    } finally {
+      setLoadingList(false)
     }
   }, [message])
 
@@ -252,6 +258,7 @@ export default function Indicators(): JSX.Element {
 
   // ---- 加载单个工作流详情 ----
   const loadDetail = useCallback(async (name: string) => {
+    setLoadingDetail(true)
     try {
       const d = await api.getWorkflow(name)
       setDetail(d)
@@ -264,6 +271,8 @@ export default function Indicators(): JSX.Element {
       setDirty(false)
     } catch {
       message.error('加载工作流失败')
+    } finally {
+      setLoadingDetail(false)
     }
   }, [message])
 
@@ -897,7 +906,11 @@ steps:
             else void handleMoveWorkflow(payload.id, null)
           }}
         >
-          {tree.length === 0 ? (
+          {loadingList ? (
+            <div style={{ padding: '16px 14px' }}>
+              <Skeleton active title={false} paragraph={{ rows: 7 }} />
+            </div>
+          ) : tree.length === 0 ? (
             <Empty description={treeSearch ? "没有匹配项目" : "暂无指标"} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 40 }} />
           ) : tree.map((node) => renderNode(node))}
         </div>
@@ -914,6 +927,7 @@ steps:
 
       {/* ====== 右侧：YAML 编辑区 ====== */}
       <Card
+        loading={loadingDetail && !detail}
         title={
           <Space>
             <CodeOutlined />
