@@ -1,0 +1,42 @@
+/* 独立置顶胶囊窗口（560x84 透明无边框）专用样式：仅胶囊页加载，不引 global.css / antd */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  color: #f8fafc;
+  font-family: 'Noto Sans SC', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 根容器固定适配 560x84 窗口：上 10 / 左右 12 留出阴影边距，底部 16 承接紧凑投影 */
+.capsule-root {
+  width: 100%;
+  height: 100vh;
+  padding: 10px 12px 16px;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.capsule-root > .active-run-dock {
+  flex: 1 1 auto;
+  min-width: 0;
+}

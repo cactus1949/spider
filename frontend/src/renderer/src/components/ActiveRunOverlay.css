@@ -248,6 +248,104 @@
   background: rgba(244, 63, 94, 0.36);
 }
 
+/* 操作结果提示（胶囊内 pause/resume/skip/stop 的反馈文案）按 tone 着色 */
+.active-run-dock__sub--info {
+  color: #bae6fd;
+}
+
+.active-run-dock__sub--success {
+  color: #86efac;
+}
+
+.active-run-dock__sub--error {
+  color: #fca5a5;
+}
+
+/* ── 独立置顶胶囊窗口（560x84 透明无边框小窗）浮窗变体 ── */
+.active-run-dock--floating {
+  position: relative;
+  inset: auto;
+  bottom: auto;
+  left: auto;
+  transform: none;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  box-sizing: border-box;
+  gap: 10px;
+  padding: 9px 12px 9px 14px;
+  background: rgba(10, 17, 30, 0.88);
+  /* 透明 BrowserWindow 在 Windows 上采不到桌面背景，禁用 backdrop-filter 避免渲染异常 */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow:
+    0 6px 18px rgba(15, 23, 42, 0.34),
+    0 0 16px rgba(34, 211, 238, 0.14);
+  /* 整条胶囊可拖动；actions 与按钮单独 no-drag，保证仍可点击 */
+  -webkit-app-region: drag;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+  animation: active-dock-float-enter 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.active-run-dock--floating .active-run-dock__actions,
+.active-run-dock--floating .active-run-dock__btn {
+  -webkit-app-region: no-drag;
+}
+
+.active-run-dock--floating .active-run-dock__btn:not(:disabled) {
+  cursor: pointer;
+}
+
+.active-run-dock--floating .active-run-dock__btn {
+  padding: 5px 10px;
+}
+
+/* 560 宽窗口内保证 3 个按钮（继续运行/跳过本站/停止任务）不挤爆不换行：信息区弹性收缩、单行省略 */
+.active-run-dock--floating .active-run-dock__info {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 1px;
+  padding-right: 2px;
+}
+
+.active-run-dock--floating .active-run-dock__top {
+  min-width: 0;
+  gap: 7px;
+}
+
+.active-run-dock--floating .active-run-dock__badge,
+.active-run-dock--floating .active-run-dock__timer {
+  flex-shrink: 0;
+}
+
+.active-run-dock--floating .active-run-dock__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.active-run-dock--floating .active-run-dock__sub {
+  max-width: 100%;
+}
+
+.active-run-dock--floating .active-run-dock__actions {
+  gap: 6px;
+  padding-left: 8px;
+}
+
+@keyframes active-dock-float-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes active-dock-orb-spin {
   to {
     transform: rotate(360deg);

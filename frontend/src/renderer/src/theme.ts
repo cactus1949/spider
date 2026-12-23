@@ -11,6 +11,8 @@ export interface AppearanceConfig {
   fontSize: number
   runGlowEnabled: boolean
   runGlowStyle: RunGlowStyle
+  /** 任务运行时是否在桌面顶层显示独立置顶胶囊（主窗口被浏览器遮挡时仍可见）。 */
+  floatingCapsuleEnabled: boolean
 }
 
 export const APPEARANCE_STORAGE_KEY = 'spider-gd:appearance-v1'
@@ -22,7 +24,8 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   componentSize: 'middle',
   fontSize: 14,
   runGlowEnabled: true,
-  runGlowStyle: 'codex'
+  runGlowStyle: 'codex',
+  floatingCapsuleEnabled: true
 }
 
 export const RUN_GLOW_STYLE_OPTIONS: ReadonlyArray<{
@@ -86,7 +89,20 @@ function sanitizeAppearance(raw: Partial<AppearanceConfig> | null | undefined): 
     raw.runGlowStyle === 'minimal'
       ? raw.runGlowStyle
       : DEFAULT_APPEARANCE.runGlowStyle
-  return { mode, primaryColor, componentSize, fontSize, runGlowEnabled, runGlowStyle }
+  // 旧版本 localStorage 没有该字段：缺失/非法时回落到默认 true（不更换 storage key）
+  const floatingCapsuleEnabled =
+    typeof raw.floatingCapsuleEnabled === 'boolean'
+      ? raw.floatingCapsuleEnabled
+      : DEFAULT_APPEARANCE.floatingCapsuleEnabled
+  return {
+    mode,
+    primaryColor,
+    componentSize,
+    fontSize,
+    runGlowEnabled,
+    runGlowStyle,
+    floatingCapsuleEnabled
+  }
 }
 
 function hexToRgba(hex: string, alpha: number): string {

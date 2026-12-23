@@ -7,6 +7,7 @@ import { startBackend, stopBackend, currentBackendBase, currentBackendDataDir, w
 import { configureAppIdentity } from '../../release-channel.mjs'
 import { getReleaseInfo, releaseIdentity } from './release'
 import { registerVersionCenter } from './versionCenter'
+import { initTaskCapsule, markTaskCapsuleQuitting } from './capsule'
 
 let mainWindow: BrowserWindow | null = null
 let isQuitting = false
@@ -96,6 +97,8 @@ if (!gotLock) {
     mainWindow = createWindow()
     registerFileIpc()
     registerVersionCenter()
+    // 置顶悬浮胶囊：getter 保证 activate 重建主窗口后仍指向当前窗口。
+    initTaskCapsule({ getMainWindow: () => mainWindow, isQuitting: () => isQuitting })
 
     // 启动采集后端服务
     startBackend(mainWindow)
@@ -129,7 +132,8 @@ if (!gotLock) {
     startUpdater(() => mainWindow)
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
+      // 悬浮胶囊也是独立 BrowserWindow，不能再用「所有窗口数为 0」判断主窗口是否被销毁。
+      if (!mainWindow || mainWindow.isDestroyed()) {
         mainWindow = createWindow()
       } else {
         showMainWindow()
@@ -148,6 +152,8 @@ if (!gotLock) {
     void stopBackend().finally(() => {
       backendStopped = true
       destroyTray()
+      // 最终退出前清理胶囊的轮询/定时器并放行窗口关闭。
+      markTaskCapsuleQuitting()
       app.quit()
     })
   })

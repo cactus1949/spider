@@ -240,6 +240,7 @@ test('双渠道数据目录 IPC 按 Python HOME 规则及实际后端 cwd 展示
           './backend': { ...backend, startBackend() {}, stopBackend() {} },
           './tray': { createTray() {} }, './files': { registerFileIpc() {} }, './updater': { startUpdater() {} },
           './versionCenter': { registerVersionCenter() {} },
+          './capsule': { initTaskCapsule() {}, markTaskCapsuleQuitting() {} },
           '../../release-channel.mjs': { configureAppIdentity() {} },
           './release': { releaseIdentity: release, getReleaseInfo: () => release }
         }, processContext)

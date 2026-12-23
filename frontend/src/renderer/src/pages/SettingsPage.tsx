@@ -8,6 +8,7 @@ import {
   CloudUploadOutlined,
   ControlOutlined,
   DatabaseOutlined,
+  DragOutlined,
   EyeOutlined,
   FolderOpenOutlined,
   GlobalOutlined,
@@ -169,6 +170,7 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
   { title: '下载目录与开机自启动', path: '通用与外观', keywords: '下载 目录 路径 开机 自启 启动 存储', tab: 'basic' },
   { title: '主题模式、强调色与字号', path: '通用与外观', keywords: '外观 主题 浅色 深色 暗黑 主题色 颜色 密度 紧凑 字号 字体', tab: 'basic' },
   { title: '运行边缘光效与动效样式', path: '通用与外观', keywords: '边缘 动效 流光 光效 极光 预览', tab: 'basic' },
+  { title: '任务悬浮控制条（桌面置顶胶囊）', path: '通用与外观', keywords: '悬浮 胶囊 置顶 暂停 停止 拖拽 遮挡 控制条 悬浮窗 主窗口 默认位置 恢复默认位置', tab: 'basic' },
   { title: '当前版本、检查更新与历史包', path: '版本与关于', keywords: '版本 关于 更新 升级 下载 历史 发布日志', tab: 'about' },
   { title: '双网卡分流与专网路由', path: '双网卡分流', keywords: '双网卡 网卡 专网 外网 办公wifi 路由 /32 域名 切网 分流 断网 超时', tab: 'dual_nic' },
   { title: '硬件适配模式（自动 / 真实 / 纯软件）', path: '运维中心 · 硬件与工作站', keywords: '硬件模式 适配 纯软件 无硬件 真实硬件', tab: 'ops', opsSub: 'workbench' },
@@ -230,6 +232,7 @@ function GeneralAppearancePanel(): JSX.Element {
   const [loadError, setLoadError] = useState('')
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [resettingCapsulePos, setResettingCapsulePos] = useState(false)
   const baselineRef = useRef<{ downloadDir: string; autoLaunch: boolean }>({
     downloadDir: '',
     autoLaunch: true
@@ -243,7 +246,8 @@ function GeneralAppearancePanel(): JSX.Element {
     appearance.componentSize === DEFAULT_APPEARANCE.componentSize &&
     appearance.fontSize === DEFAULT_APPEARANCE.fontSize &&
     appearance.runGlowEnabled === DEFAULT_APPEARANCE.runGlowEnabled &&
-    appearance.runGlowStyle === DEFAULT_APPEARANCE.runGlowStyle
+    appearance.runGlowStyle === DEFAULT_APPEARANCE.runGlowStyle &&
+    appearance.floatingCapsuleEnabled === DEFAULT_APPEARANCE.floatingCapsuleEnabled
 
   const loadBasic = useCallback(async (): Promise<boolean> => {
     setLoadError('')
@@ -276,6 +280,23 @@ function GeneralAppearancePanel(): JSX.Element {
     if (picked) {
       setDownloadDir(picked)
       setDirty(true)
+    }
+  }
+
+  const resetCapsulePosition = async (): Promise<void> => {
+    if (resettingCapsulePos) return
+    setResettingCapsulePos(true)
+    try {
+      const ok = await window.api.resetFloatingCapsulePosition()
+      if (ok === false) {
+        message.warning('恢复默认位置失败，请稍后重试')
+      } else {
+        message.success('已恢复悬浮控制条默认位置')
+      }
+    } catch {
+      message.error('恢复默认位置失败')
+    } finally {
+      setResettingCapsulePos(false)
     }
   }
 
@@ -486,6 +507,32 @@ function GeneralAppearancePanel(): JSX.Element {
                   onChange={(val) => appearanceStore.set({ fontSize: Number(val) })}
                 />
               </div>
+            </div>
+          </div>
+
+          <div className="apple-row">
+            <div className="apple-row-label">
+              <span className="apple-row-title">
+                <span>任务悬浮控制条</span>
+                <Tooltip title="任务运行时若主窗口被浏览器等遮挡，会在桌面顶层显示可拖拽的悬浮胶囊（暂停 / 继续运行 / 跳过本站 / 停止任务），位置自动记住；关闭后仅在主窗口内显示底部控制条">
+                  <QuestionCircleOutlined className="apple-tip-icon" />
+                </Tooltip>
+              </span>
+            </div>
+            <div className="apple-row-control">
+              <Button
+                icon={<DragOutlined />}
+                loading={resettingCapsulePos}
+                onClick={() => { void resetCapsulePosition() }}
+              >
+                恢复默认位置
+              </Button>
+              <Switch
+                checked={appearance.floatingCapsuleEnabled}
+                checkedChildren="开"
+                unCheckedChildren="关"
+                onChange={(checked) => appearanceStore.set({ floatingCapsuleEnabled: checked })}
+              />
             </div>
           </div>
 

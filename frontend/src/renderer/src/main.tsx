@@ -34,6 +34,12 @@ function RootApp(): JSX.Element {
     applyAppearanceToDom(appearance, resolvedMode)
   }, [appearance, resolvedMode])
 
+  // 初始化及开关变化时把「任务悬浮控制条」开关同步到主进程；旧 preload 或 IPC 失败时静默降级
+  useEffect(() => {
+    const request = window.api?.setFloatingCapsuleEnabled?.(appearance.floatingCapsuleEnabled)
+    if (request) void request.catch(() => {})
+  }, [appearance.floatingCapsuleEnabled])
+
   const antdThemeConfig = useMemo(
     () => buildAntdTheme(appearance, resolvedMode),
     [appearance, resolvedMode]

@@ -8,6 +8,11 @@ import {
 } from '../theme'
 import './ActiveRunOverlay.css'
 
+// 底部悬浮控制条已拆到独立文件（只依赖 React + 共享胶囊类型），
+// 使胶囊小窗入口无需经过本文件间接引入 theme/antd；这里保留原有导出，调用方无需改动。
+export { ActiveRunDock } from './ActiveRunDock'
+export type { ActiveRunDockProps, ActiveRunDockRun } from './ActiveRunDock'
+
 export type OverlayMode = 'idle' | 'running' | 'paused' | 'fuse'
 
 type Rgb = readonly [number, number, number]
@@ -368,153 +373,6 @@ export default function ActiveRunOverlay({ mode }: { mode: OverlayMode }): JSX.E
   return (
     <div className="active-run-overlay" aria-hidden="true">
       <canvas ref={canvasRef} className="active-run-overlay__canvas" />
-    </div>
-  )
-}
-
-export interface ActiveRunDockRun {
-  id: string
-  name: string
-  state: string
-  reason: string
-  pause_version: number
-  station?: string
-  indicator?: string
-  step_label?: string
-  pause_requested?: boolean
-}
-
-export interface ActiveRunDockProps {
-  run: ActiveRunDockRun
-  loading: boolean
-  isFuse?: boolean
-  onPause: () => void
-  onResume: () => void
-  onSkipStation?: () => void
-  onStop: () => void
-}
-
-function formatElapsed(sec: number): string {
-  const m = String(Math.floor(sec / 60)).padStart(2, '0')
-  const s = String(sec % 60).padStart(2, '0')
-  return `${m}:${s}`
-}
-
-export function ActiveRunDock({
-  run,
-  loading,
-  isFuse = false,
-  onPause,
-  onResume,
-  onSkipStation,
-  onStop
-}: ActiveRunDockProps): JSX.Element {
-  const isPaused = run.state === 'paused'
-  const isRunning = run.state === 'running'
-  const [elapsedSec, setElapsedSec] = useState(0)
-  const runIdRef = useRef(run.id)
-
-  useEffect(() => {
-    if (runIdRef.current !== run.id) {
-      runIdRef.current = run.id
-      setElapsedSec(0)
-    }
-  }, [run.id])
-
-  useEffect(() => {
-    if (!isRunning || isFuse) return
-    const timer = window.setInterval(() => {
-      setElapsedSec((prev) => prev + 1)
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [isRunning, isFuse])
-
-  const detailParts = [run.station, run.indicator, run.step_label].filter(Boolean)
-  const subText = isFuse
-    ? '已触发瑞数 400 保护，请先查看上方诊断包'
-    : isPaused
-      ? run.reason || '已在安全点暂停，处理完专用浏览器后可继续'
-      : detailParts.length > 0
-        ? detailParts.join(' · ')
-        : '正在执行自动采集流程…'
-
-  const orbClass = isFuse
-    ? 'active-run-dock__orb active-run-dock__orb--fuse'
-    : isPaused
-      ? 'active-run-dock__orb active-run-dock__orb--paused'
-      : 'active-run-dock__orb'
-
-  const badgeClass = isFuse
-    ? 'active-run-dock__badge active-run-dock__badge--fuse'
-    : isPaused
-      ? 'active-run-dock__badge active-run-dock__badge--paused'
-      : 'active-run-dock__badge'
-
-  const badgeText = isFuse ? '瑞数 400 熔断' : isPaused ? '已暂停' : '自动运行中'
-
-  return (
-    <div className="active-run-dock" role="status" aria-live="polite">
-      <div className={orbClass} aria-hidden="true">
-        <svg className="active-run-dock__sparkle" viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4-6.4-2.1 6.4-2.1L12 2z" />
-        </svg>
-      </div>
-
-      <div className="active-run-dock__info">
-        <div className="active-run-dock__top">
-          <span className={badgeClass}>{badgeText}</span>
-          <span className="active-run-dock__name" title={run.name}>
-            {run.name}
-          </span>
-          <span className="active-run-dock__timer">{formatElapsed(elapsedSec)}</span>
-        </div>
-        <div className="active-run-dock__sub" title={subText}>
-          {subText}
-        </div>
-      </div>
-
-      <div className="active-run-dock__actions">
-        {isRunning && !isFuse && (
-          <button
-            type="button"
-            className="active-run-dock__btn active-run-dock__btn--ghost"
-            disabled={loading || Boolean(run.pause_requested)}
-            onClick={onPause}
-          >
-            {run.pause_requested ? '暂停中…' : '暂停'}
-          </button>
-        )}
-        {isPaused && !isFuse && (
-          <>
-            <button
-              type="button"
-              className="active-run-dock__btn active-run-dock__btn--primary"
-              disabled={loading}
-              onClick={onResume}
-            >
-              继续运行
-            </button>
-            {run.station && onSkipStation && (
-              <button
-                type="button"
-                className="active-run-dock__btn active-run-dock__btn--ghost"
-                disabled={loading}
-                onClick={onSkipStation}
-              >
-                跳过本站
-              </button>
-            )}
-          </>
-        )}
-        <button
-          type="button"
-          className="active-run-dock__btn active-run-dock__btn--danger"
-          disabled={loading}
-          onClick={onStop}
-        >
-          停止任务
-        </button>
-      </div>
     </div>
   )
 }

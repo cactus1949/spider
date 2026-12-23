@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { ReleaseInfo } from '../../release-channel.mjs'
 import type { VersionCatalog } from '../main/versionCatalog.mjs'
+import type { CapsuleAction, CapsuleActionResult, CapsuleState } from '../shared/capsule.d.mts'
 
 const api = {
   getVersion: (): Promise<string> => ipcRenderer.invoke('app:get-version'),
@@ -14,6 +15,19 @@ const api = {
   raiseMainWindow: (): Promise<boolean> => ipcRenderer.invoke('window:raise'),
   minimize: (): void => ipcRenderer.send('window:minimize'),
   hideToTray: (): void => ipcRenderer.send('window:hide'),
+
+  // 任务悬浮控制条（独立置顶胶囊窗口）
+  setFloatingCapsuleEnabled: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('capsule:set-enabled', enabled),
+  resetFloatingCapsulePosition: (): Promise<boolean> => ipcRenderer.invoke('capsule:reset-position'),
+  getCapsuleState: (): Promise<CapsuleState | null> => ipcRenderer.invoke('capsule:get-state'),
+  sendCapsuleAction: (action: CapsuleAction): Promise<CapsuleActionResult> =>
+    ipcRenderer.invoke('capsule:action', action),
+  onCapsuleState: (cb: (state: CapsuleState) => void): (() => void) => {
+    const listener = (_e: unknown, state: CapsuleState) => cb(state)
+    ipcRenderer.on('capsule:state', listener)
+    return () => ipcRenderer.removeListener('capsule:state', listener)
+  },
 
   // 本地文件
   listDir: (dir: string) => ipcRenderer.invoke('files:list-dir', dir),

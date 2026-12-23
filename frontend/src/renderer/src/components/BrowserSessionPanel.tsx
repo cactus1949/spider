@@ -14,6 +14,7 @@ import {
 } from '@ant-design/icons'
 
 import { api, backendUrl, settingsStore, type PinGuardEntry, type RuishuFuseState } from '../services/api'
+import { appearanceStore } from '../theme'
 import ActiveRunOverlay, { ActiveRunDock, type OverlayMode } from './ActiveRunOverlay'
 import ProgressModal from './ProgressModal'
 
@@ -129,14 +130,17 @@ export default function BrowserSessionPanel(): JSX.Element {
     return () => window.clearInterval(timer)
   }, [refresh])
 
-  // 当任务首次进入人工接管暂停或瑞数 400 熔断时，发出不自动关闭的提醒并置顶窗口
+  // 当任务首次进入人工接管暂停或瑞数 400 熔断时，发出不自动关闭的提醒。
+  // 仅在未开启「任务悬浮控制条」时才把主窗口抢到前台：开启时由桌面置顶胶囊展示暂停/熔断与操作按钮，
+  // 若这里再 raiseMainWindow 会把主窗口抬到 Chrome 之上反而遮住胶囊（系统通知仍保留）。
   useEffect(() => {
+    const shouldRaiseMainWindow = !appearanceStore.get().floatingCapsuleEnabled
     const run = state?.run
     if (state?.busy && run?.state === 'paused') {
       const pauseKey = `${run.id}:${run.pause_version}`
       if (notifiedPauseRef.current !== pauseKey) {
         notifiedPauseRef.current = pauseKey
-        void window.api?.raiseMainWindow?.().catch(() => {})
+        if (shouldRaiseMainWindow) void window.api?.raiseMainWindow?.().catch(() => {})
         notification.warning({
           key: 'spider-takeover-paused',
           message: `任务已暂停，等待处理：${run.name}`,
@@ -154,7 +158,7 @@ export default function BrowserSessionPanel(): JSX.Element {
       const fuseKey = fuse.tripped_at || fuse.reason || 'tripped'
       if (notifiedFuseRef.current !== fuseKey) {
         notifiedFuseRef.current = fuseKey
-        void window.api?.raiseMainWindow?.().catch(() => {})
+        if (shouldRaiseMainWindow) void window.api?.raiseMainWindow?.().catch(() => {})
         notification.error({
           key: 'spider-ruishu-fuse',
           message: '紧急：已触发瑞数反爬 400 全局熔断',

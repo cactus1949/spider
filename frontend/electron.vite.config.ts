@@ -42,7 +42,17 @@ export default defineConfig(({ command }) => {
           '@renderer': resolve('src/renderer/src')
         }
       },
-      plugins: [react()]
+      plugins: [react()],
+      build: {
+        rollupOptions: {
+          // 多入口：主窗口 index.html + 独立置顶胶囊小窗 capsule.html
+          // dev 下由 Vite 直接提供 /capsule.html，build 产出 out/renderer/{index,capsule}.html
+          input: {
+            index: resolve(__dirname, 'src/renderer/index.html'),
+            capsule: resolve(__dirname, 'src/renderer/capsule.html')
+          }
+        }
+      }
     }
   }
 })
