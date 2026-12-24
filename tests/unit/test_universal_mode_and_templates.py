@@ -187,13 +187,13 @@ def test_upload_profiles_three_way_network_mode_and_legacy_migration(tmp_path: P
 
 @pytest.mark.unit
 def test_nic_route_prepare_interface_safety_and_cross_subnet() -> None:
-    # 1. 网卡未连接 -> 明确提示
+    # 1. 网卡未连接（即便配置了静态 IP 残留）-> 明确提示未连接
     with patch.object(
         nic_route,
         "get_interface_ipv4_and_gateway",
-        return_value=("", "", "Disconnected"),
+        return_value=("192.168.3.144", "192.168.3.1", "Disconnected"),
     ):
-        plan = nic_route.prepare_interface_route("以太网 2", "http://10.88.1.20/up", platform_name="win32")
+        plan = nic_route.prepare_interface_route("以太网", "http://10.88.1.20/up", platform_name="win32")
         assert not plan.ok
         assert "未连接" in plan.message
 

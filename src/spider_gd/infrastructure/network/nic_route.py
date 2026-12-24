@@ -193,7 +193,7 @@ def prepare_interface_route(
 
     plat = (platform_name or sys.platform).lower()
     local_ip, gateway, status = get_interface_ipv4_and_gateway(iface, platform_name=plat)
-    if status.lower() in {"disconnected", "down", "disabled", "not present", "missing"} and not local_ip:
+    if status.lower() in {"disconnected", "down", "disabled", "not present", "missing"}:
         return InterfaceRoutePlan(
             ok=False,
             interface_name=iface,
