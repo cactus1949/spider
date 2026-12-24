@@ -243,6 +243,15 @@ class OverviewPackRequest(BaseModel):
     mode: str = "zip"
     layout: str = "station_indicator"
     filename: str = ""
+    custom_structure: str = ""
+
+
+class OverviewPackPreviewRequest(BaseModel):
+    """数据总览打包导出目录结构预览请求。"""
+
+    items: list[dict[str, Any]]
+    layout: str = "original"
+    custom_structure: str = ""
 
 
 def _make_wf_loader(service):
@@ -5158,6 +5167,24 @@ def create_app(
             detail_lines=detail_lines,
         )
 
+    def _overview_download_root() -> str:
+        configured = str(service._ctx.state_store.get_setting("downloadDir") or "").strip()
+        return configured or str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
+
+    @app.post("/api/overview/pack/preview")
+    async def overview_pack_preview(req: OverviewPackPreviewRequest) -> dict[str, Any]:
+        """预览总览框选文件在不同导出目录结构下的树形清单。"""
+        from spider_gd.core.overview_matrix import preview_pack_overview_layout
+
+        dl_root = _overview_download_root()
+        return await asyncio.to_thread(
+            preview_pack_overview_layout,
+            req.items,
+            layout=req.layout,
+            download_root=dl_root,
+            custom_structure=req.custom_structure,
+        )
+
     @app.post("/api/overview/pack")
     async def overview_pack(req: OverviewPackRequest) -> dict[str, Any]:
         """将总览热力图框选的本地最新文件打包为 ZIP 或导出到用户选定的目录。"""
@@ -5170,6 +5197,7 @@ def create_app(
         if not target.is_absolute():
             raise HTTPException(status_code=400, detail="导出路径必须是绝对路径")
 
+        dl_root = _overview_download_root()
         res = await asyncio.to_thread(
             pack_overview_files,
             req.items,
@@ -5177,6 +5205,8 @@ def create_app(
             mode=req.mode,
             layout=req.layout,
             filename=req.filename.strip(),
+            download_root=dl_root,
+            custom_structure=req.custom_structure,
         )
         _log_overview_pack_result(req, res)
         return res
@@ -5193,6 +5223,8 @@ def create_app(
         if not target.is_absolute():
             raise HTTPException(status_code=400, detail="导出路径必须是绝对路径")
 
+        dl_root = _overview_download_root()
+
         async def event_stream():
             queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             loop = asyncio.get_running_loop()
@@ -5206,6 +5238,8 @@ def create_app(
                         mode=req.mode,
                         layout=req.layout,
                         filename=req.filename.strip(),
+                        download_root=dl_root,
+                        custom_structure=req.custom_structure,
                     ):
                         loop.call_soon_threadsafe(queue.put_nowait, ev)
                 except Exception as exc:

@@ -345,3 +345,125 @@ def test_mock_site_notice_list_compat_api() -> None:
     assert len(items) == 10
     assert items[0]["noticeId"] == date.today().isoformat()
     assert "运行日报" in items[0]["noticeTitle"]
+
+
+@pytest.mark.unit
+def test_overview_strictly_uses_builtin_tasks_and_private_settlement_role(tmp_path: Path) -> None:
+    from spider_gd.core.builtin_tasks import classify_workflow_role
+
+    # 结算单 / 日清结果默认归私有；全省概览 / 统一结算价保持公有
+    assert classify_workflow_role({"name": "结算管理-日清结果查询及结算单导出"}) == "private"
+    assert classify_workflow_role({"name": "结算管理-月结算单下载"}) == "private"
+    assert classify_workflow_role({"name": "结算管理-日清算概览导出"}) == "public"
+    assert classify_workflow_role({"name": "结算管理-月结算概览导出"}) == "public"
+    assert classify_workflow_role({"name": "现货交易-统一结算价发电侧导出"}) == "public"
+
+    store = TaskStateStore(tmp_path / "state_strict.db")
+    dl = tmp_path / "dl"
+    try:
+        store.save_settings({
+            "downloadDir": str(dl),
+            "stationProfiles": '[{"id":"st_a","name":"场站一","wifiSsid":"ST1"}]',
+        })
+        store.save_workflow_config({"id": "运行日报", "name": "运行日报", "yaml_text": "name: 运行日报\ntype: indicator\n"})
+        store.save_workflow_config({"id": "交易日历-周明细", "name": "交易日历-周明细", "yaml_text": "name: 交易日历-周明细\ndate_kind: month\n"})
+        store.save_workflow_config({"id": "结算管理-月结算单下载", "name": "结算管理-月结算单下载", "yaml_text": "name: 结算管理-月结算单下载\ndate_kind: month\n"})
+        ensure_builtin_tasks(store)
+
+        # 模拟旧版遗留的停用自定义任务（历史上曾导致运行日报/交易日历串到场站下）
+        store.save_task_config({
+            "id": "legacy_run_report",
+            "name": "运行日报",
+            "indicators": ["运行日报", "交易日历-周明细"],
+            "station_mode": "all",
+            "enabled": False,
+        })
+
+        matrix = build_overview_matrix(
+            store,
+            default_download_dir=str(dl),
+            start_date=date(2026, 12, 22),
+            end_date=date(2026, 12, 24),
+            today=date(2026, 12, 24),
+        )
+        pub_ids = {r["id"] for r in matrix["data"]["public"]["rows"]}
+        pri_ids = {r["id"] for r in matrix["data"]["st_a"]["rows"]}
+        assert "运行日报" in pub_ids
+        assert "交易日历-周明细" in pub_ids
+        assert "结算管理-月结算单下载" not in pub_ids
+        assert "结算管理-月结算单下载" in pri_ids
+        assert "运行日报" not in pri_ids
+        assert "交易日历-周明细" not in pri_ids
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
+def test_overview_pack_preview_and_multi_output_layouts(tmp_path: Path) -> None:
+    import zipfile
+    from spider_gd.core.overview_matrix import pack_overview_files, preview_pack_overview_layout
+
+    dl = tmp_path / "dl"
+    f1 = _make_xlsx(dl / "公有" / "市场用电信息" / "202612" / "市场用电信息(2026-12-22).xlsx", {"S": [["t", "v"], ["0", 1]]})
+    f2 = _make_xlsx(dl / "公有" / "信息披露查询实际信息" / "202612" / "场站一-信息披露实际数据导出(2026-12-22).xlsx", {"S": [["t", "v"], ["0", 2]]})
+    f3 = _make_xlsx(dl / "私有" / "场站一" / "场站-日前交易结果发电侧导出" / "202612" / "场站一-日前交易结果发电侧导出(2026-12-22).xlsx", {"S": [["t", "v"], ["0", 3]]})
+
+    items = [
+        {
+            "owner": "公有数据",
+            "indicator": "现货交易-完整采集(含披露中心)",
+            "indicator_id": "现货交易-完整采集(含披露中心)",
+            "date": "2026-12-22",
+            "file_path": str(f1),
+            "files": [str(f1), str(f2)],
+        },
+        {
+            "owner": "场站一",
+            "indicator": "场站-日前交易结果发电侧导出",
+            "indicator_id": "场站-日前交易结果发电侧导出",
+            "date": "2026-12-22",
+            "file_path": str(f3),
+        },
+    ]
+
+    # original 保留原存储目录结构，并展开全部多产物文件
+    prev_orig = preview_pack_overview_layout(items, layout="original", download_root=dl)
+    assert prev_orig["ok"] is True
+    assert prev_orig["total_files"] == 3
+    assert "公有/市场用电信息/202612/市场用电信息(2026-12-22).xlsx" in prev_orig["sample_paths"]
+    assert "公有/信息披露查询实际信息/202612/场站一-信息披露实际数据导出(2026-12-22).xlsx" in prev_orig["sample_paths"]
+    assert "私有/场站一/场站-日前交易结果发电侧导出/202612/场站一-日前交易结果发电侧导出(2026-12-22).xlsx" in prev_orig["sample_paths"]
+
+    # date_station 按日期/归属分组
+    prev_ds = preview_pack_overview_layout(items, layout="date_station", download_root=dl)
+    assert prev_ds["ok"] is True
+    assert "2026-12-22/公有数据/市场用电信息(2026-12-22).xlsx" in prev_ds["sample_paths"]
+    assert "2026-12-22/场站一/场站一-日前交易结果发电侧导出(2026-12-22).xlsx" in prev_ds["sample_paths"]
+
+    # custom_structure 使用 YAML 结构树
+    custom_yaml = (
+        "- 导出汇总\n"
+        "  - {YYYYMM}\n"
+        "    - [现货交易-完整采集(含披露中心)]\n"
+        "  - {场站}\n"
+        "    - [场站-日前交易结果发电侧导出]\n"
+    )
+    prev_custom = preview_pack_overview_layout(items, layout="custom_structure", download_root=dl, custom_structure=custom_yaml)
+    assert prev_custom["ok"] is True
+    assert "导出汇总/202612/市场用电信息(2026-12-22).xlsx" in prev_custom["sample_paths"]
+    assert "导出汇总/场站一/场站一-日前交易结果发电侧导出(2026-12-22).xlsx" in prev_custom["sample_paths"]
+
+    # 实际打包 ZIP 与预览路径完全一致
+    zip_out = tmp_path / "packed.zip"
+    packed = pack_overview_files(
+        items,
+        target_path=zip_out,
+        mode="zip",
+        layout="custom_structure",
+        download_root=dl,
+        custom_structure=custom_yaml,
+    )
+    assert packed["ok"] is True
+    assert packed["count"] == 3
+    with zipfile.ZipFile(zip_out) as zf:
+        assert sorted(zf.namelist()) == sorted(prev_custom["sample_paths"])

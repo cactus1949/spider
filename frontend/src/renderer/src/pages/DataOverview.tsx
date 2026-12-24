@@ -27,6 +27,8 @@ import {
   type BuiltinTaskStatusResponse,
   type OverviewCell,
   type OverviewMatrixResult,
+  type OverviewPackItemPayload,
+  type OverviewPackLayout,
   type OverviewRow,
   type OverviewScope,
   type TaskScheduleInfo
@@ -34,6 +36,7 @@ import {
 import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
 import SchedulePlanPopover from '../components/SchedulePlanPopover'
 import CompletenessRuleModal from '../components/CompletenessRuleModal'
+import OverviewPackModal from '../components/OverviewPackModal'
 import './DataOverview.css'
 
 type Density = 'compact' | 'normal' | 'large'
@@ -204,6 +207,8 @@ export default function DataOverview(): JSX.Element {
   const [quickTaskQueue, setQuickTaskQueue] = useState<Array<{ id: string; title: string }>>([])
   const [quickTaskIdx, setQuickTaskIdx] = useState(0)
   const activeQuickTask = quickTaskQueue[quickTaskIdx] || null
+  const [packModalOpen, setPackModalOpen] = useState(false)
+  const [packModalMode, setPackModalMode] = useState<'zip' | 'folder'>('zip')
 
   const startBuiltinQueue = (queue: Array<{ id: string; title: string }>): void => {
     if (queue.length === 0) return
@@ -879,11 +884,49 @@ export default function DataOverview(): JSX.Element {
     return { total: selectedItems.length, ok, part, miss, hasPrivate }
   }, [selectedItems])
 
+  const packableItems = useMemo<OverviewPackItemPayload[]>(() => {
+    const out: OverviewPackItemPayload[] = []
+    for (const it of selectedItems) {
+      const multi = Array.isArray(it.cell.files) ? it.cell.files.filter(Boolean) : []
+      const single = it.cell.file_path || ''
+      if (multi.length === 0 && !single) continue
+      out.push({
+        owner: it.owner,
+        indicator: it.indicator,
+        indicator_id: it.indicatorId,
+        date: it.period,
+        file_path: single || multi[0] || '',
+        ...(multi.length > 0 ? { files: multi } : {})
+      })
+    }
+    return out
+  }, [selectedItems])
+
+  const openPackModal = (mode: 'zip' | 'folder'): void => {
+    if (selectedItems.length === 0 || packing) return
+    if (packableItems.length === 0) {
+      message.warning('所选格子里暂无本地文件，可先点击「重采缺口」下载')
+      return
+    }
+    setPackModalMode(mode)
+    setPackModalOpen(true)
+  }
+
   const handleManualUploadSelected = async (): Promise<void> => {
     if (selectedItems.length === 0 || uploadingSelected) return
-    const paths = selectedItems
-      .map((it) => it.cell.file_path || '')
-      .filter((p) => Boolean(p))
+    const seenPaths = new Set<string>()
+    const paths: string[] = []
+    for (const it of selectedItems) {
+      const cands = Array.isArray(it.cell.files) && it.cell.files.length > 0
+        ? it.cell.files
+        : (it.cell.file_path ? [it.cell.file_path] : [])
+      for (const p of cands) {
+        if (p && !seenPaths.has(p)) {
+          seenPaths.add(p)
+          paths.push(p)
+        }
+      }
+    }
     if (paths.length === 0) {
       message.warning('所选格子里暂无本地文件可补传')
       return
@@ -918,40 +961,35 @@ export default function DataOverview(): JSX.Element {
     })
   }
 
-  const handlePackDownload = async (mode: 'zip' | 'folder'): Promise<void> => {
-    if (selectedItems.length === 0 || packing) return
+  const handlePackDownload = async (
+    mode: 'zip' | 'folder',
+    layout: OverviewPackLayout = 'original',
+    customStructure = ''
+  ): Promise<void> => {
+    if (packableItems.length === 0 || packing) return
 
     // 始终调起本机文件夹选择器（与设置里的采集下载目录完全独立）
     const pickedDir = window.api?.pickDir ? await window.api.pickDir() : null
     if (!pickedDir) return
 
+    setPackModalOpen(false)
     const packLabel = `电力数据取数包_${dayjs().format('YYYYMMDD_HHmm')}`
     const packFilename = mode === 'zip' ? `${packLabel}.zip` : packLabel
 
-    const available = selectedItems.filter((it) => it.cell.file_path)
-    if (available.length === 0) {
-      message.warning('所选格子里暂无本地文件，可先点击「重采缺口」下载')
-      return
-    }
-
     setPacking(true)
-    setPackProgress({ done: 0, total: available.length, percent: 0, currentFile: '正在开始…' })
+    setPackProgress({ done: 0, total: packableItems.length, percent: 0, currentFile: '正在开始…' })
     try {
       const url = await backendUrl('/api/overview/pack/stream')
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          items: available.map((it) => ({
-            owner: it.owner,
-            indicator: it.indicator,
-            date: it.period,
-            file_path: it.cell.file_path || ''
-          })),
+          items: packableItems,
           target_path: pickedDir,
           mode,
-          layout: 'station_indicator',
-          filename: packFilename
+          layout,
+          filename: packFilename,
+          custom_structure: layout === 'custom_structure' ? customStructure : ''
         })
       })
       if (!res.ok || !res.body) {
@@ -985,7 +1023,7 @@ export default function DataOverview(): JSX.Element {
             if (ev.event === 'progress') {
               setPackProgress({
                 done: ev.done ?? 0,
-                total: ev.total ?? available.length,
+                total: ev.total ?? packableItems.length,
                 percent: ev.percent ?? 0,
                 currentFile: ev.current_file || ''
               })
@@ -997,7 +1035,7 @@ export default function DataOverview(): JSX.Element {
       }
 
       if (finalResult?.ok) {
-        message.success(`已导出 ${finalResult.count ?? available.length} 份最新文件`)
+        message.success(`已导出 ${finalResult.count ?? packableItems.length} 份最新文件`)
         if (mode === 'zip' && finalResult.output && window.api?.revealFile) {
           await window.api.revealFile(finalResult.output)
         } else if (mode === 'folder' && finalResult.output && window.api?.openDir) {
@@ -1231,6 +1269,219 @@ export default function DataOverview(): JSX.Element {
           }
         />
       )}
+
+      {/* 维护范围与本机到位进度总览条（一眼看清保留期边界与到位率） */}
+      {(() => {
+        const items = builtinStatusResp?.items || {}
+        const pubPlan = items.builtin_public
+        const privPlan = items.builtin_private
+        if (!pubPlan && !privPlan) return null
+
+        type RetCardData = {
+          key: string
+          title: string
+          tone: 'public' | 'private'
+          retentionDays: number
+          startDate: string
+          endDate: string
+          ok: number
+          total: number
+          miss: number
+          incomplete: number
+          gaps: number
+          pct: number
+          subNote?: string
+          tooltip: JSX.Element
+          onClick?: () => void
+        }
+
+        const cards: RetCardData[] = []
+        const makeRangeStr = (s: string, e: string): string =>
+          s && e ? `${s.slice(5)} ～ ${e.slice(5)}` : ''
+
+        if (pubPlan && (currentScope === 'all_all' || currentScope === 'public')) {
+          const pct = pubPlan.total_cells > 0 ? pubPlan.fill_rate_pct : 100
+          cards.push({
+            key: 'pub',
+            title: '公有维护',
+            tone: 'public',
+            retentionDays: pubPlan.retention_days || 30,
+            startDate: pubPlan.start_date,
+            endDate: pubPlan.end_date,
+            ok: pubPlan.ok_cells,
+            total: pubPlan.total_cells,
+            miss: pubPlan.missing_cells,
+            incomplete: pubPlan.incomplete_cells,
+            gaps: pubPlan.total_gaps,
+            pct,
+            tooltip: (
+              <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                <div style={{ fontWeight: 600 }}>
+                  公有数据维护范围：{pubPlan.start_date} ～ {pubPlan.end_date}（近 {pubPlan.retention_days || 30} 天）
+                </div>
+                <div>
+                  本机完整 <strong>{pubPlan.ok_cells}/{pubPlan.total_cells}</strong>（{pct}%）
+                  {pubPlan.total_gaps === 0 ? ' · 已全满' : ` · 待补 ${pubPlan.total_gaps}`}
+                </div>
+                <div style={{ opacity: 0.85 }}>
+                  缺失 {pubPlan.missing_cells} · 空表/残缺 {pubPlan.incomplete_cells}
+                </div>
+              </div>
+            ),
+            onClick: currentScope === 'all_all'
+              ? () => {
+                  setOnlyTodayIssues(false)
+                  setCurrentScope('public')
+                }
+              : undefined
+          })
+        }
+
+        if (privPlan && (currentScope === 'all_all' || currentScope !== 'public')) {
+          const scopeList = privPlan.scopes || []
+          if (currentScope !== 'all_all' && currentScope !== 'public') {
+            const st = scopeList.find((s) => s.scope_id === currentScope)
+            if (st) {
+              const pct = st.total > 0 ? Math.round((st.ok * 1000) / st.total) / 10 : 100
+              cards.push({
+                key: `st:${st.scope_id}`,
+                title: `${st.scope_name} 维护`,
+                tone: 'private',
+                retentionDays: privPlan.retention_days || 60,
+                startDate: privPlan.start_date,
+                endDate: privPlan.end_date,
+                ok: st.ok,
+                total: st.total,
+                miss: st.miss,
+                incomplete: st.incomplete,
+                gaps: st.gaps,
+                pct,
+                subNote: scopeList.length > 1
+                  ? `全 ${scopeList.length} 站合计 ${privPlan.ok_cells}/${privPlan.total_cells}（${privPlan.fill_rate_pct}%）`
+                  : undefined,
+                tooltip: (
+                  <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                    <div style={{ fontWeight: 600 }}>
+                      {st.scope_name} 维护范围：{privPlan.start_date} ～ {privPlan.end_date}（近 {privPlan.retention_days || 60} 天）
+                    </div>
+                    <div>
+                      本机完整 <strong>{st.ok}/{st.total}</strong>（{pct}%）
+                      {st.gaps === 0 ? ' · 已全满' : ` · 待补 ${st.gaps}`}
+                    </div>
+                    <div style={{ opacity: 0.85 }}>
+                      缺失 {st.miss} · 空表/残缺 {st.incomplete}
+                    </div>
+                  </div>
+                )
+              })
+            }
+          } else {
+            const pct = privPlan.total_cells > 0 ? privPlan.fill_rate_pct : 100
+            cards.push({
+              key: 'pri',
+              title: scopeList.length > 1 ? `私有维护（${scopeList.length} 站）` : '私有维护',
+              tone: 'private',
+              retentionDays: privPlan.retention_days || 60,
+              startDate: privPlan.start_date,
+              endDate: privPlan.end_date,
+              ok: privPlan.ok_cells,
+              total: privPlan.total_cells,
+              miss: privPlan.missing_cells,
+              incomplete: privPlan.incomplete_cells,
+              gaps: privPlan.total_gaps,
+              pct,
+              tooltip: (
+                <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                  <div style={{ fontWeight: 600 }}>
+                    私有场站维护范围：{privPlan.start_date} ～ {privPlan.end_date}（近 {privPlan.retention_days || 60} 天）
+                  </div>
+                  <div>
+                    本机完整 <strong>{privPlan.ok_cells}/{privPlan.total_cells}</strong>（{pct}%）
+                    {privPlan.total_gaps === 0 ? ' · 已全满' : ` · 待补 ${privPlan.total_gaps}`}
+                  </div>
+                  <div style={{ opacity: 0.85 }}>
+                    缺失 {privPlan.missing_cells} · 空表/残缺 {privPlan.incomplete_cells}
+                  </div>
+                  {scopeList.length > 1 && (
+                    <div style={{ marginTop: 4, borderTop: '1px solid rgba(255,255,255,0.16)', paddingTop: 4 }}>
+                      {scopeList.map((s) => (
+                        <div key={s.scope_id}>
+                          {s.scope_name}：{s.ok}/{s.total}{s.gaps === 0 ? '（已满）' : `（缺 ${s.gaps}）`}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          }
+        }
+
+        if (cards.length === 0) return null
+        return (
+          <div className="overview-retention-strip">
+            {cards.map((c) => {
+              const isFull = c.gaps === 0 && c.total > 0
+              const fillColor = isFull
+                ? '#10B981'
+                : c.tone === 'private'
+                  ? '#0ea5e9'
+                  : 'var(--app-primary, #1F5FFF)'
+              return (
+                <Tooltip key={c.key} title={c.tooltip} placement="bottom">
+                  <div
+                    className={`overview-ret-card is-${c.tone}${c.onClick ? ' is-clickable' : ''}`}
+                    onClick={c.onClick}
+                  >
+                    <div className="overview-ret-top">
+                      <div className="overview-ret-title-group">
+                        <span className={`overview-ret-dot is-${c.tone}`} />
+                        <span className="overview-ret-title">{c.title}</span>
+                        <span className="overview-ret-range">
+                          近 {c.retentionDays} 天（{makeRangeStr(c.startDate, c.endDate)}）
+                        </span>
+                      </div>
+                      <div className="overview-ret-stats">
+                        {c.subNote && <span className="overview-ret-subnote">{c.subNote}</span>}
+                        <strong className="overview-ret-pct" style={{ color: isFull ? '#059669' : undefined }}>
+                          {c.total > 0 ? `${c.pct}%` : '—'}
+                        </strong>
+                        <span className="overview-ret-ratio">
+                          {c.ok}/{c.total}
+                        </span>
+                        {c.total > 0 && (
+                          isFull ? (
+                            <span className="overview-ret-pill ok">已全满</span>
+                          ) : (
+                            <span className={`overview-ret-pill ${c.miss > 0 ? 'err' : 'warn'}`}>
+                              {c.miss > 0 ? `缺 ${c.miss}` : ''}{c.miss > 0 && c.incomplete > 0 ? ' · ' : ''}{c.incomplete > 0 ? `残 ${c.incomplete}` : ''}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      className="overview-ret-track"
+                      role="progressbar"
+                      aria-valuenow={Math.round(c.pct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="overview-ret-fill"
+                        style={{
+                          width: `${c.total > 0 ? Math.max(c.pct, 2) : 0}%`,
+                          background: fillColor
+                        }}
+                      />
+                    </div>
+                  </div>
+                </Tooltip>
+              )
+            })}
+          </div>
+        )
+      })()}
 
       {/* 主热力矩阵卡片 */}
       <div className="overview-card">
@@ -1855,7 +2106,7 @@ export default function DataOverview(): JSX.Element {
                     <Button
                       loading={packing}
                       icon={<FolderOpenOutlined />}
-                      onClick={() => void handlePackDownload('folder')}
+                      onClick={() => openPackModal('folder')}
                     >
                       导出文件夹
                     </Button>
@@ -1871,9 +2122,9 @@ export default function DataOverview(): JSX.Element {
                     type="primary"
                     loading={packing}
                     icon={<DownloadOutlined />}
-                    onClick={() => void handlePackDownload('zip')}
+                    onClick={() => openPackModal('zip')}
                   >
-                    一键打包 ZIP
+                    打包下载（可选结构）
                   </Button>
                 </div>
               </div>
@@ -1960,7 +2211,7 @@ export default function DataOverview(): JSX.Element {
                     shape="round"
                     loading={packing}
                     icon={<DownloadOutlined />}
-                    onClick={() => void handlePackDownload('zip')}
+                    onClick={() => openPackModal('zip')}
                   >
                     打包下载
                   </Button>
@@ -2034,6 +2285,25 @@ export default function DataOverview(): JSX.Element {
         onCancel={() => setRuleModal(null)}
         onSaved={() => {
           void loadRange(range.start, range.end, 'replace')
+        }}
+      />
+
+      {/* 打包下载：目录结构选择 + 实时树形预览 */}
+      <OverviewPackModal
+        open={packModalOpen}
+        initialMode={packModalMode}
+        items={packableItems}
+        selectedCellCount={selectedItems.length}
+        missingCellCount={Math.max(0, selectedItems.length - packableItems.length)}
+        hasPrivate={cartSummary.hasPrivate}
+        privateStationCount={privateScopes.length}
+        applyAllStations={applyAllStations}
+        onApplyAllStationsChange={setApplyAllStations}
+        downloadRoot={matrix?.download_dir || ''}
+        packing={packing}
+        onCancel={() => setPackModalOpen(false)}
+        onConfirm={({ mode, layout, customStructure }) => {
+          void handlePackDownload(mode, layout, customStructure)
         }}
       />
     </div>

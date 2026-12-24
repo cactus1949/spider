@@ -990,3 +990,260 @@
   color: #4b5563;
   cursor: pointer;
 }
+
+/* 维护范围与本机到位进度总览条 */
+.overview-retention-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.overview-ret-card {
+  background: var(--app-surface, #ffffff);
+  border: 1px solid var(--app-border, #e7e8e3);
+  border-radius: 10px;
+  padding: 8px 14px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.overview-ret-card.is-public {
+  background: var(--app-primary-soft, #f8faff);
+  border-color: var(--app-primary-border, #e4ecfb);
+}
+
+.overview-ret-card.is-private {
+  background: var(--app-success-soft, #f6fbf8);
+  border-color: var(--app-success-border, #e0efe6);
+}
+
+.overview-ret-card.is-clickable {
+  cursor: pointer;
+}
+
+.overview-ret-card.is-clickable:hover {
+  border-color: var(--app-primary, #1f5fff);
+  box-shadow: 0 2px 10px rgba(31, 95, 255, 0.08);
+}
+
+.overview-ret-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.overview-ret-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.overview-ret-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.overview-ret-dot.is-public { background: var(--app-primary, #1f5fff); }
+.overview-ret-dot.is-private { background: #10b981; }
+
+.overview-ret-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--app-text, #1a1d21);
+  white-space: nowrap;
+}
+
+.overview-ret-range {
+  font-size: 12px;
+  color: var(--app-text-muted, #6b7280);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.overview-ret-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-ret-subnote {
+  font-size: 11.5px;
+  color: var(--app-text-muted, #6b7280);
+}
+
+.overview-ret-pct {
+  font-size: 13px;
+  color: var(--app-text, #1a1d21);
+}
+
+.overview-ret-ratio {
+  font-size: 12px;
+  color: var(--app-text-muted, #6b7280);
+}
+
+.overview-ret-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  line-height: 1.5;
+}
+.overview-ret-pill.ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+.overview-ret-pill.warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #b45309;
+}
+.overview-ret-pill.err {
+  background: rgba(239, 68, 68, 0.13);
+  color: #b91c1c;
+}
+
+.overview-ret-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.overview-ret-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease-out;
+}
+
+/* 打包下载目录结构弹窗与实时树形预览 */
+.overview-pack-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.overview-pack-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.overview-pack-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.overview-pack-field.is-grow {
+  flex: 1;
+  min-width: 260px;
+}
+
+.overview-pack-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--app-text-muted, #4b5563);
+}
+
+.overview-pack-preview-box {
+  border: 1px solid var(--app-border, #e5e7eb);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--app-surface, #ffffff);
+}
+
+.overview-pack-preview-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--app-border, #eceee9);
+  background: var(--app-surface-subtle, #fafbf9);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.overview-pack-preview-tree {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 6px 4px;
+  font-size: 12.5px;
+}
+
+.overview-pack-tree-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  border-radius: 6px;
+  color: var(--app-text, #1f2937);
+}
+
+.overview-pack-tree-row.is-dir {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.overview-pack-tree-row.is-dir:hover {
+  background: var(--app-surface-subtle, #f3f4f6);
+}
+
+.overview-pack-tree-row.is-file {
+  color: var(--app-text-secondary, #4b5563);
+  font-size: 12px;
+}
+
+.overview-pack-tree-arrow {
+  width: 12px;
+  font-size: 10px;
+  color: #9ca3af;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.overview-pack-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-pack-tree-badge {
+  font-size: 11px;
+  color: #6b7280;
+  background: rgba(15, 23, 42, 0.05);
+  border-radius: 999px;
+  padding: 0 7px;
+  flex-shrink: 0;
+}
+
+.overview-pack-tree-size {
+  font-size: 11px;
+  color: #9ca3af;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.overview-pack-tree-more {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  color: #9ca3af;
+  font-style: italic;
+}

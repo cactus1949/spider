@@ -43,7 +43,7 @@ DEFAULT_PUBLIC_RETRY_TIMES = ["11:30", "15:00", "18:30", "21:30"]
 DEFAULT_PRIVATE_RETRY_TIMES = ["12:00", "15:30", "19:00", "22:00"]
 
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
-_PRIVATE_KEYWORDS = ("场站", "私有", "现货组", "private", "station")
+_PRIVATE_KEYWORDS = ("场站", "私有", "现货组", "结算单", "日清结果", "private", "station")
 
 
 def normalize_retry_times(raw: Any, primary_time: str = "") -> list[str]:

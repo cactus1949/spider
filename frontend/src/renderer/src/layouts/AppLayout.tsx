@@ -33,11 +33,11 @@ interface NavItem {
 
 const PRIMARY_NAV_ITEMS: NavItem[] = [
   { key: '/', icon: <AppstoreOutlined />, label: '数据总览' },
-  { key: '/tasks', icon: <ScheduleOutlined />, label: '任务配置' },
   { key: '/execution-logs', icon: <FileTextOutlined />, label: '执行日志' },
 ]
 
 const ADVANCED_NAV_ITEMS: NavItem[] = [
+  { key: '/tasks', icon: <ScheduleOutlined />, label: '任务配置' },
   { key: '/files', icon: <FolderOutlined />, label: '文件中心' },
   { key: '/indicators', icon: <CodeOutlined />, label: '指标配置' },
   { key: '/record-workshop', icon: <VideoCameraOutlined />, label: '录制工坊' },

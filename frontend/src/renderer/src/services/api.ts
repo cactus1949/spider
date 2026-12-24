@@ -335,9 +335,51 @@ export interface OverviewCell {
   updated_today?: boolean
   file_name?: string
   file_path?: string
+  files?: string[]
+  output_count?: number
+  matched_output_count?: number
   summary?: string
   inspect?: OverviewInspectItem[]
   cooldown?: OverviewCellCooldown
+}
+
+export type OverviewPackLayout =
+  | 'original'
+  | 'station_indicator'
+  | 'station_indicator_month'
+  | 'station_date'
+  | 'date_station'
+  | 'indicator_station'
+  | 'flat'
+  | 'custom_structure'
+
+export interface OverviewPackItemPayload {
+  owner: string
+  indicator: string
+  indicator_id?: string
+  date: string
+  file_path: string
+  files?: string[]
+}
+
+export interface OverviewPackPreviewNode {
+  name: string
+  path: string
+  kind: 'dir' | 'file'
+  file_count?: number
+  size?: number
+  children?: OverviewPackPreviewNode[]
+}
+
+export interface OverviewPackPreviewResult {
+  ok: boolean
+  error: string
+  layout: string
+  total_files: number
+  total_size: number
+  missing_count: number
+  tree: OverviewPackPreviewNode[]
+  sample_paths: string[]
 }
 
 export interface RuntimeOpsConfig {
@@ -1214,11 +1256,22 @@ export const api = {
     if (sheet) params.set('sheet', sheet)
     return req<OverviewPreviewResult>(`/api/overview/preview?${params.toString()}`)
   },
+  previewOverviewPack: (body: {
+    items: OverviewPackItemPayload[]
+    layout: OverviewPackLayout
+    custom_structure?: string
+  }) =>
+    req<OverviewPackPreviewResult>('/api/overview/pack/preview', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
   packOverviewFiles: (body: {
-    items: Array<{ owner: string; indicator: string; date: string; file_path: string }>
+    items: OverviewPackItemPayload[]
     target_path: string
     mode?: 'zip' | 'folder'
-    layout?: 'station_indicator' | 'station_date' | 'flat'
+    layout?: OverviewPackLayout
+    filename?: string
+    custom_structure?: string
   }) =>
     req<{ ok: boolean; count: number; missing: string[]; output: string; error?: string }>('/api/overview/pack', {
       method: 'POST',

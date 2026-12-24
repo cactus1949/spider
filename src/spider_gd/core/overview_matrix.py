@@ -1064,18 +1064,32 @@ def build_overview_matrix(
 
     pub_retention_days = 30
     pri_retention_days = 60
-    for task in task_configs:
+    # 只要存在系统内置「公有 / 私有」任务，数据总览严格以这两条内置任务为唯一真相源，
+    # 避免停用或历史自定义任务把公有指标（如运行日报、交易日历）串到各场站下展示。
+    builtin_tasks = [
+        t for t in task_configs
+        if str(t.get("builtin_role") or "").strip().lower() in ("public", "private")
+        or str(t.get("id") or "").strip() in ("builtin_public", "builtin_private")
+    ]
+    if builtin_tasks:
+        effective_tasks = builtin_tasks
+    else:
+        enabled_tasks = [t for t in task_configs if t.get("enabled", True)]
+        effective_tasks = enabled_tasks or list(task_configs)
+
+    for task in effective_tasks:
         custom_dir = str(task.get("download_dir") or "").strip()
         if custom_dir:
             roots.append(Path(custom_dir))
         mode = configured_station_mode(task)
         ukey_ids = configured_ukey_ids(task)
         builtin_role = str(task.get("builtin_role") or "").strip().lower()
-        if builtin_role == "public":
+        task_id_str = str(task.get("id") or "").strip()
+        if builtin_role == "public" or task_id_str == "builtin_public":
             is_public = True
             if int(task.get("retention_days") or 0) > 0:
                 pub_retention_days = int(task["retention_days"])
-        elif builtin_role == "private":
+        elif builtin_role == "private" or task_id_str == "builtin_private":
             is_public = False
             if int(task.get("retention_days") or 0) > 0:
                 pri_retention_days = int(task["retention_days"])
@@ -1431,6 +1445,264 @@ def preview_stock_scan(
     }
 
 
+def _parse_pack_item_date(raw_date: str) -> date:
+    text = str(raw_date or "").strip()
+    if len(text) >= 10:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
+    if len(text) == 7 and text[4] == "-":
+        try:
+            return date.fromisoformat(f"{text}-01")
+        except ValueError:
+            pass
+    return date.today()
+
+
+def _resolve_pack_entries(
+    items: list[dict[str, Any]],
+    *,
+    layout: str = "station_indicator",
+    download_root: str | Path = "",
+    custom_structure: str = "",
+) -> tuple[list[tuple[Path, str]], list[str], str]:
+    """把总览框选项展开为去重且无重名冲突的 ``(源文件, 归档相对路径)`` 列表。
+
+    支持多产物格子（``files`` 列表），以及多种内置导出目录结构与自定义 YAML 结构树。
+    """
+    dl_root_resolved: Path | None = None
+    if str(download_root or "").strip():
+        try:
+            dl_root_resolved = Path(download_root).resolve()
+        except OSError:
+            dl_root_resolved = None
+
+    layout_key = str(layout or "station_indicator").strip() or "station_indicator"
+    struct_text = str(custom_structure or "").strip()
+    struct_cache: dict[tuple[str, date], dict[str, list[str]]] = {}
+    known_inds: list[str] = []
+    if layout_key == "custom_structure":
+        if not struct_text:
+            return [], [], "自定义结构为空，请先编排导出目录结构"
+        seen_ind: set[str] = set()
+        for row in items:
+            for cand in (row.get("indicator_id"), row.get("indicator")):
+                c = str(cand or "").strip()
+                if c and c not in seen_ind:
+                    seen_ind.add(c)
+                    known_inds.append(c)
+
+    def _custom_folder_segments(row: dict[str, Any], src: Path, owner: str, day_raw: str) -> tuple[list[str] | None, str]:
+        from spider_gd.core.path_structure import resolve_structure
+
+        when_d = _parse_pack_item_date(day_raw)
+        cache_key = (owner, when_d)
+        if cache_key not in struct_cache:
+            try:
+                res = resolve_structure(
+                    struct_text,
+                    known_inds or [str(row.get("indicator") or "指标").strip() or "指标"],
+                    when=when_d,
+                    station=owner,
+                )
+            except ValueError as exc:
+                return None, str(exc)
+            struct_cache[cache_key] = res.assignments
+        assigns = struct_cache[cache_key]
+        ind_candidates = [
+            str(row.get("indicator_id") or "").strip(),
+            str(row.get("indicator") or "").strip(),
+        ]
+        for ind_k in ind_candidates:
+            if not ind_k:
+                continue
+            exact = assigns.get(f"{ind_k}::")
+            if exact:
+                return list(exact), ""
+            # 多产物：按源文件父目录或文件名优先匹配对应子输出标签，否则取该指标第一项
+            prefix = f"{ind_k}::"
+            sub_matches = [(k[len(prefix):], segs) for k, segs in assigns.items() if k.startswith(prefix)]
+            if sub_matches:
+                src_norm = str(src).lower()
+                for out_k, segs in sub_matches:
+                    if out_k and _sanitize_output_folder_norm(out_k) in src_norm:
+                        return list(segs), ""
+                return list(sub_matches[0][1]), ""
+        return None, ""
+
+    raw_valid: list[tuple[Path, str]] = []
+    missing: list[str] = []
+    seen_src_keys: set[tuple[str, str]] = set()
+
+    for row in items:
+        cand_paths: list[str] = []
+        raw_files = row.get("files")
+        if isinstance(raw_files, list):
+            for fp in raw_files:
+                s = str(fp or "").strip()
+                if s and s not in cand_paths:
+                    cand_paths.append(s)
+        fp_single = str(row.get("file_path") or "").strip()
+        if fp_single and fp_single not in cand_paths:
+            cand_paths.append(fp_single)
+
+        if not cand_paths:
+            missing.append(f"{row.get('owner', '')} {row.get('indicator', '')} {row.get('date', '')}".strip())
+            continue
+
+        owner = sanitize_segment(str(row.get("owner") or "公有数据"), "数据")
+        indicator = sanitize_segment(str(row.get("indicator") or "指标"), "指标")
+        day_raw = str(row.get("date") or "").strip()
+        day_str = sanitize_segment(day_raw, "未分类")
+        ym_compact = (
+            day_raw[:7].replace("-", "")
+            if len(day_raw) >= 7 and day_raw[:4].isdigit() and day_raw[4] == "-"
+            else ""
+        )
+        is_month_item = len(day_raw) == 7
+
+        for raw_path in cand_paths:
+            src = Path(raw_path)
+            if not src.exists() or not src.is_file():
+                missing.append(src.name or raw_path)
+                continue
+            try:
+                src_res = src.resolve()
+            except OSError:
+                src_res = src
+            dedup_key = (str(src_res), owner)
+            if dedup_key in seen_src_keys:
+                continue
+            seen_src_keys.add(dedup_key)
+
+            if layout_key == "original":
+                arc = ""
+                if dl_root_resolved is not None:
+                    try:
+                        arc = src_res.relative_to(dl_root_resolved).as_posix()
+                    except ValueError:
+                        arc = ""
+                if not arc:
+                    arc = f"{owner}/{indicator}/{src.name}"
+            elif layout_key == "station_date":
+                arc = f"{owner}/{day_str}/{src.name}"
+            elif layout_key == "date_station":
+                arc = f"{day_str}/{owner}/{src.name}"
+            elif layout_key == "indicator_station":
+                arc = f"{indicator}/{owner}/{src.name}"
+            elif layout_key == "station_indicator_month":
+                arc = (
+                    f"{owner}/{indicator}/{ym_compact}/{src.name}"
+                    if (ym_compact and not is_month_item)
+                    else f"{owner}/{indicator}/{src.name}"
+                )
+            elif layout_key == "flat":
+                arc = src.name
+            elif layout_key == "custom_structure":
+                segs, err = _custom_folder_segments(row, src, owner, day_raw)
+                if err:
+                    return [], missing, err
+                if segs:
+                    arc = "/".join([*segs, src.name])
+                else:
+                    arc = f"{owner}/{indicator}/{src.name}"
+            else:
+                arc = f"{owner}/{indicator}/{src.name}"
+            raw_valid.append((src, arc.replace("\\", "/").lstrip("/")))
+
+    used_names: set[str] = set()
+    final_valid: list[tuple[Path, str]] = []
+    for src, arc in raw_valid:
+        arc_name = arc
+        suffix_n = 1
+        while arc_name in used_names:
+            p = Path(arc)
+            arc_name = str(p.with_name(f"{p.stem}_{suffix_n}{p.suffix}")).replace("\\", "/")
+            suffix_n += 1
+        used_names.add(arc_name)
+        final_valid.append((src, arc_name))
+
+    return final_valid, missing, ""
+
+
+def preview_pack_overview_layout(
+    items: list[dict[str, Any]],
+    *,
+    layout: str = "original",
+    download_root: str | Path = "",
+    custom_structure: str = "",
+) -> dict[str, Any]:
+    """预览打包/导出目录树（与实际导出共用同一路径计算，保证所见即所得）。"""
+    valid, missing, error = _resolve_pack_entries(
+        items,
+        layout=layout,
+        download_root=download_root,
+        custom_structure=custom_structure,
+    )
+    if error:
+        return {
+            "ok": False,
+            "error": error,
+            "layout": layout,
+            "total_files": 0,
+            "total_size": 0,
+            "missing_count": len(missing),
+            "tree": [],
+            "sample_paths": [],
+        }
+
+    root_node: dict[str, Any] = {"dirs": {}, "files": []}
+    total_size = 0
+    for src, arc in valid:
+        try:
+            sz = src.stat().st_size
+        except OSError:
+            sz = 0
+        total_size += sz
+        parts = [p for p in arc.split("/") if p]
+        cur = root_node
+        for seg in parts[:-1]:
+            cur = cur["dirs"].setdefault(seg, {"dirs": {}, "files": []})
+        cur["files"].append({"name": parts[-1] if parts else src.name, "path": arc, "size": sz})
+
+    def _to_tree(node: dict[str, Any], prefix: str = "") -> tuple[list[dict[str, Any]], int]:
+        children: list[dict[str, Any]] = []
+        count = 0
+        for dname in sorted(node["dirs"].keys()):
+            sub_prefix = f"{prefix}/{dname}" if prefix else dname
+            sub_children, sub_count = _to_tree(node["dirs"][dname], sub_prefix)
+            count += sub_count
+            children.append({
+                "name": dname,
+                "path": sub_prefix,
+                "kind": "dir",
+                "file_count": sub_count,
+                "children": sub_children,
+            })
+        for fitem in sorted(node["files"], key=lambda x: x["name"]):
+            count += 1
+            children.append({
+                "name": fitem["name"],
+                "path": fitem["path"],
+                "kind": "file",
+                "size": fitem["size"],
+            })
+        return children, count
+
+    tree, _ = _to_tree(root_node)
+    return {
+        "ok": True,
+        "error": "",
+        "layout": layout,
+        "total_files": len(valid),
+        "total_size": total_size,
+        "missing_count": len(missing),
+        "tree": tree,
+        "sample_paths": [arc for _, arc in valid[:80]],
+    }
+
+
 def iter_pack_overview_files(
     items: list[dict[str, Any]],
     *,
@@ -1438,31 +1710,27 @@ def iter_pack_overview_files(
     mode: str = "zip",
     layout: str = "station_indicator",
     filename: str = "",
+    download_root: str | Path = "",
+    custom_structure: str = "",
 ):
     """按文件逐个产出打包/复制进度事件，最终产出 done 汇总结果。"""
     dest = Path(target_path)
-    valid: list[tuple[Path, str]] = []
-    missing: list[str] = []
-
-    for row in items:
-        raw_path = str(row.get("file_path") or "").strip()
-        if not raw_path:
-            missing.append(f"{row.get('owner', '')} {row.get('indicator', '')} {row.get('date', '')}".strip())
-            continue
-        src = Path(raw_path)
-        if not src.exists() or not src.is_file():
-            missing.append(src.name or raw_path)
-            continue
-        owner = sanitize_segment(str(row.get("owner") or "公有数据"), "数据")
-        indicator = sanitize_segment(str(row.get("indicator") or "指标"), "指标")
-        day_str = sanitize_segment(str(row.get("date") or ""), "未分类")
-        if layout == "station_date":
-            arc = f"{owner}/{day_str}/{src.name}"
-        elif layout == "flat":
-            arc = src.name
-        else:
-            arc = f"{owner}/{indicator}/{src.name}"
-        valid.append((src, arc))
+    valid, missing, err = _resolve_pack_entries(
+        items,
+        layout=layout,
+        download_root=download_root,
+        custom_structure=custom_structure,
+    )
+    if err:
+        yield {
+            "event": "done",
+            "ok": False,
+            "count": 0,
+            "missing": missing,
+            "output": "",
+            "error": err,
+        }
+        return
 
     if not valid:
         yield {
@@ -1513,17 +1781,9 @@ def iter_pack_overview_files(
         dest.parent.mkdir(parents=True, exist_ok=True)
         zip_path = dest
 
-    used_names: set[str] = set()
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for idx, (src, arc) in enumerate(valid, start=1):
-            arc_name = arc
-            suffix_n = 1
-            while arc_name in used_names:
-                p = Path(arc)
-                arc_name = str(p.with_name(f"{p.stem}_{suffix_n}{p.suffix}")).replace("\\", "/")
-                suffix_n += 1
-            used_names.add(arc_name)
-            zf.write(src, arcname=arc_name)
+            zf.write(src, arcname=arc)
             yield {
                 "event": "progress",
                 "done": idx,
@@ -1631,6 +1891,8 @@ def pack_overview_files(
     mode: str = "zip",
     layout: str = "station_indicator",
     filename: str = "",
+    download_root: str | Path = "",
+    custom_structure: str = "",
 ) -> dict[str, Any]:
     """将框选的本地最新文件打包为 ZIP 或导出到目标文件夹。"""
     last: dict[str, Any] = {"ok": False, "count": 0, "missing": [], "output": "", "error": "打包未产出结果"}
@@ -1640,6 +1902,8 @@ def pack_overview_files(
         mode=mode,
         layout=layout,
         filename=filename,
+        download_root=download_root,
+        custom_structure=custom_structure,
     ):
         if ev.get("event") == "done":
             last = {k: v for k, v in ev.items() if k != "event"}

@@ -24,7 +24,6 @@ import {
   App as AntApp
 } from 'antd'
 import {
-  PlusOutlined,
   EditOutlined,
   EllipsisOutlined,
   DeleteOutlined,
@@ -32,13 +31,14 @@ import {
   ClockCircleOutlined,
   CalendarOutlined,
   ReloadOutlined,
-  ImportOutlined,
   ExportOutlined,
   FolderOutlined,
   AppstoreOutlined,
   ExclamationCircleOutlined,
   LockOutlined,
-  UnlockOutlined
+  UnlockOutlined,
+  DownOutlined,
+  RightOutlined
 } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { api, settingsStore, type BuiltinTaskStatusItem, type TaskScheduleInfo, type WorkflowInfo, type WorkflowGroup, type WorkflowOutput } from '../services/api'
@@ -555,6 +555,8 @@ export default function Tasks(): JSX.Element {
     }
   }, [tasks, message, refreshBuiltinStatus])
 
+  const [showLegacyTasks, setShowLegacyTasks] = useState(false)
+
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
     if (!kw) return tasks
@@ -569,6 +571,15 @@ export default function Tasks(): JSX.Element {
     )
   }, [tasks, keyword, workflows, groups])
 
+  const builtinFiltered = useMemo(
+    () => filtered.filter((t) => Boolean(t.builtinRole) || t.id === 'builtin_public' || t.id === 'builtin_private'),
+    [filtered]
+  )
+  const legacyCustomFiltered = useMemo(
+    () => filtered.filter((t) => !(Boolean(t.builtinRole) || t.id === 'builtin_public' || t.id === 'builtin_private')),
+    [filtered]
+  )
+
   const goNext = async (): Promise<void> => {
     if (step === 0) {
       try {
@@ -578,40 +589,6 @@ export default function Tasks(): JSX.Element {
       }
     }
     setStep((current) => Math.min(current + 1, TASK_EDITOR_STEPS.length - 1))
-  }
-
-  const openCreate = (): void => {
-    setEditing(null)
-    form.resetFields()
-    form.setFieldsValue({
-      name: '',
-      login: '',
-      indicators: [],
-      repeat: 'daily',
-      weekdays: [1, 2, 3, 4, 5],
-      time: dayjs('08:00', 'HH:mm'),
-      enabled: true,
-      remark: '',
-      uploadProfileId: undefined,
-      autoUpload: false,
-      indicatorRetry: 3,
-      ukeyStationIds: [],
-      stationMode: 'all',
-      retentionDays: 30,
-      retryTimesText: '',
-      autoFillGaps: false,
-      syncAllIndicators: false
-    })
-    setWindows({})
-    setOutputWindows({})
-    setPathTemplate(DEFAULT_PATH_TEMPLATE)
-    setPathFolders([])
-    setPathStructure('')
-    setCustomFilenames({})
-    setStructureBlocked(false)
-    setStructureSeen(false)
-    setStep(0)
-    setModalOpen(true)
   }
 
   const openEdit = (task: AutoTask): void => {
@@ -694,11 +671,22 @@ export default function Tasks(): JSX.Element {
         }
       }
       const timeStr = values.time.format('HH:mm')
+      const nextIndicators = values.indicators || []
+      const prevIndicators = editing?.indicators || []
+      const indicatorsEdited = Boolean(
+        editing?.builtinRole && (
+          nextIndicators.length !== prevIndicators.length
+          || nextIndicators.some((id, idx) => id !== prevIndicators[idx])
+        )
+      )
+      // 解锁手工改过内置任务的指标清单后，自动关闭自动全量同步，避免下次刷新被自动刷回原清单
+      const autoDisabledSync = indicatorsEdited && Boolean(editing?.syncAllIndicators) && Boolean(values.syncAllIndicators)
+      const resolvedSyncAll = autoDisabledSync ? false : Boolean(values.syncAllIndicators)
       const payload: AutoTask = {
         id: editing?.id || uid(),
         name: values.name.trim(),
         login: values.login || '',
-        indicators: values.indicators || [],
+        indicators: nextIndicators,
         repeat: values.repeat,
         weekdays: values.repeat === 'weekly' ? values.weekdays : undefined,
         time: timeStr,
@@ -721,10 +709,13 @@ export default function Tasks(): JSX.Element {
         retentionDays: values.autoFillGaps ? Math.max(1, Number(values.retentionDays ?? 30)) : 0,
         retryTimes: parseRetryTimesInput(values.retryTimesText, timeStr),
         autoFillGaps: Boolean(values.autoFillGaps),
-        syncAllIndicators: Boolean(values.syncAllIndicators),
+        syncAllIndicators: resolvedSyncAll,
         enabled: values.enabled,
         remark: values.remark?.trim() || undefined,
         createdAt: editing?.createdAt || Date.now()
+      }
+      if (autoDisabledSync) {
+        message.info('已保留你的手工指标清单，并自动关闭「自动同步新指标」以防被覆盖')
       }
       const next = editing
         ? tasks.map((t) => (t.id === editing.id ? payload : t))
@@ -871,47 +862,6 @@ export default function Tasks(): JSX.Element {
     })
   }
 
-  // ---- 导入任务配置（多文件 JSON） ----
-  const handleImportTaskConfigs = useCallback(async () => {
-    const results = await window.api.pickFiles([{ name: 'JSON', extensions: ['json'] }])
-    if (!results || results.length === 0) return
-
-    const files: Record<string, unknown>[] = []
-    let hasError = false
-    for (const r of results) {
-      if (r.error) {
-        message.error(`读取文件失败: ${r.error}`)
-        hasError = true
-        continue
-      }
-      try {
-        const parsed = JSON.parse(r.content)
-        if (!parsed.id) parsed.id = r.path.split(/[\\/]/).pop()?.replace(/\.json$/, '') || uid()
-        files.push(parsed)
-      } catch {
-        message.error(`JSON 解析失败: ${r.path}`)
-        hasError = true
-      }
-    }
-
-    if (files.length === 0) {
-      if (!hasError) message.warning('没有可导入的文件')
-      return
-    }
-
-    try {
-      const res = await api.importTaskConfigs(files)
-      const msg = res.imported.length > 0 ? `已导入: ${res.imported.join(', ')}` : ''
-      const err = res.errors.length > 0 ? ` | 失败: ${res.errors.join('; ')}` : ''
-      message.success(msg + err)
-      // 刷新列表
-      const remote = await loadTasksFromApi()
-      if (remote.length > 0) setTasks(remote)
-    } catch (e: unknown) {
-      message.error('导入失败: ' + (e instanceof Error ? e.message : String(e)))
-    }
-  }, [message])
-
   // ---- 导出全部任务配置 ----
   const handleExportAllTaskConfigs = useCallback(() => {
     void api.exportAllTaskConfigs().then((url) => window.open(url))
@@ -919,23 +869,33 @@ export default function Tasks(): JSX.Element {
 
   return (
     <div style={{ padding: '0 16px' }}>
-      {/* 顶部工具栏 */}
+      {/* 顶部工具栏：仅保留公有 / 私有双内置核心任务 */}
       <div
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           marginBottom: 16,
-          gap: 12
+          gap: 12,
+          flexWrap: 'wrap'
         }}
       >
-        <Input.Search
-          placeholder="搜索任务名称、指标或备注"
-          allowClear
-          style={{ maxWidth: 360 }}
-          onChange={(e) => setKeyword(e.target.value)}
-          onSearch={setKeyword}
-        />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <Input.Search
+            placeholder="搜索指标或备注"
+            allowClear
+            style={{ width: 260 }}
+            onChange={(e) => setKeyword(e.target.value)}
+            onSearch={setKeyword}
+          />
+          <span style={{ fontSize: 12.5, color: 'var(--app-text-muted, #6b7280)' }}>
+            系统由内置「公有 / 私有」双任务全量覆盖，按需取数请直接在
+            <Button type="link" size="small" style={{ padding: '0 4px', height: 'auto' }} onClick={() => navigate('/')}>
+              数据总览
+            </Button>
+            框选打包下载
+          </span>
+        </div>
         <Space>
           <Tooltip title="重新加载本地任务与补缺进度">
             <Button icon={<ReloadOutlined />} onClick={async () => {
@@ -944,11 +904,8 @@ export default function Tasks(): JSX.Element {
               void refreshBuiltinStatus()
             }} />
           </Tooltip>
-          <Button icon={<ImportOutlined />} onClick={handleImportTaskConfigs}>
-            导入
-          </Button>
           <Button icon={<ExportOutlined />} onClick={handleExportAllTaskConfigs}>
-            导出全部
+            导出配置
           </Button>
           <Button icon={<CalendarOutlined />} onClick={() => {
             setCatchupSeed((n) => n + 1)
@@ -956,13 +913,10 @@ export default function Tasks(): JSX.Element {
           }}>
             补数据
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新增任务
-          </Button>
         </Space>
       </div>
 
-      {/* 卡片网格 */}
+      {/* 内置公有 / 私有核心任务卡片网格 */}
       {initialLoading ? (
         <div
           style={{
@@ -977,10 +931,10 @@ export default function Tasks(): JSX.Element {
             </Card>
           ))}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : builtinFiltered.length === 0 ? (
         <Card style={{ textAlign: 'center', padding: '40px 0' }}>
           <Empty
-            description={keyword ? '没有匹配的任务' : '暂无自动化任务，点击右上角"新增任务"开始'}
+            description={keyword ? '没有匹配的内置任务' : '内置「公有 / 私有」任务尚未初始化，请点击右上角刷新重试'}
           />
         </Card>
       ) : (
@@ -991,7 +945,7 @@ export default function Tasks(): JSX.Element {
             gap: 16
           }}
         >
-          {filtered.map((task) => {
+          {builtinFiltered.map((task) => {
             const next = task.enabled ? nextRun(task) : null
             const dateLines = describeTaskDateLines(task, workflows, groups)
             const isBuiltin = Boolean(task.builtinRole)
@@ -1363,7 +1317,49 @@ export default function Tasks(): JSX.Element {
         </div>
       )}
 
-      {/* 新增/编辑 Modal */}
+      {/* 历史遗留自定义任务折叠区（不再参与总览，仅支持查看/清理） */}
+      {!initialLoading && legacyCustomFiltered.length > 0 && (
+        <div style={{ marginTop: 20 }}>
+          <Button
+            type="text"
+            size="small"
+            icon={showLegacyTasks ? <DownOutlined /> : <RightOutlined />}
+            style={{ color: 'var(--app-text-muted, #6b7280)', paddingLeft: 0 }}
+            onClick={() => setShowLegacyTasks((v) => !v)}
+          >
+            历史自定义任务（{legacyCustomFiltered.length} 条 · 已归档，不再参与数据总览）
+          </Button>
+          {showLegacyTasks && (
+            <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {legacyCustomFiltered.map((task) => (
+                <Card key={task.id} size="small" style={{ borderRadius: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13.5 }}>{task.name}</strong>
+                      <Tag>{task.enabled ? '已启用' : '已停用'}</Tag>
+                      <span style={{ fontSize: 12, color: 'var(--app-text-muted, #6b7280)' }}>
+                        {task.indicators.length} 项指标：{task.indicators.slice(0, 4).join('、')}{task.indicators.length > 4 ? ' 等' : ''}
+                      </span>
+                    </div>
+                    <Space size={6}>
+                      {task.enabled && (
+                        <Button size="small" onClick={() => toggleEnabled(task, false)}>
+                          停用
+                        </Button>
+                      )}
+                      <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDelete(task)}>
+                        删除
+                      </Button>
+                    </Space>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 编辑任务 Modal */}
       <Modal
         title={editing ? '编辑任务' : '新建采集任务'}
         open={modalOpen}
