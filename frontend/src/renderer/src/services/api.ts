@@ -208,6 +208,8 @@ export interface UploadParam {
   saved: boolean
 }
 
+export type UploadNetworkMode = 'default' | 'wifi' | 'interface'
+
 export interface UploadProfile {
   id: string
   name: string
@@ -216,10 +218,12 @@ export interface UploadProfile {
   fileFieldName: string
   headers: UploadHeader[]
   params: UploadParam[]
+  networkMode?: UploadNetworkMode
   wifiSsid: string
   wifiPassword: string
   wifiPasswordSaved: boolean
   wifiInterface: string
+  bindInterface?: string
 }
 
 export interface UploadProfileTestResult {
@@ -228,7 +232,45 @@ export interface UploadProfileTestResult {
   attempts?: number
   alreadyConnected?: boolean
   restored?: boolean
+  wifiMessage?: string
+  restoreMessage?: string
   details?: string[]
+}
+
+export interface DirectoryTemplate {
+  id: string
+  name: string
+  description?: string
+  builtin?: boolean
+  layout: OverviewPackLayout
+  customStructure?: string
+}
+
+export interface DirectoryTemplatesResponse {
+  templates: DirectoryTemplate[]
+  defaultId: string
+}
+
+export interface PersonalEnvCheckItem {
+  key: string
+  label: string
+  status: 'ok' | 'warn' | 'error'
+  detail: string
+  hint?: string
+}
+
+export interface PersonalEnvPreflightResult {
+  ok: boolean
+  canAutoRun: boolean
+  hasError: boolean
+  hasWarn: boolean
+  siteUrl: string
+  siteHost: string
+  loginMode: string
+  currentSsid: string
+  ukeyCount: number
+  certCount: number
+  checks: PersonalEnvCheckItem[]
 }
 
 export interface OverviewInspectItem {
@@ -1399,7 +1441,16 @@ export const api = {
     req<UploadProfileTestResult>('/api/upload-profiles/test-wifi', {
       method: 'POST',
       body: JSON.stringify(body)
-    })
+    }),
+
+  // ---- 全局目录结构模板库 & 个人单机环境快检 ----
+  listDirectoryTemplates: () => req<DirectoryTemplatesResponse>('/api/directory-templates'),
+  saveDirectoryTemplates: (templates: DirectoryTemplate[], defaultId?: string) =>
+    req<{ status: string } & DirectoryTemplatesResponse>('/api/directory-templates', {
+      method: 'PUT',
+      body: JSON.stringify({ templates, defaultId })
+    }),
+  checkPersonalEnv: () => req<PersonalEnvPreflightResult>('/api/preflight/personal-env')
 }
 
 // ── 设置缓存（内存，启动时从 SQLite 加载一次） ──

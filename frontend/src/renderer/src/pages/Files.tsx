@@ -42,6 +42,7 @@ import {
 } from '@ant-design/icons'
 import { settingsStore, api, type UploadProfile } from '../services/api'
 import { startDataUpload } from '../components/UploadProgress'
+import { useRunMode } from '../runMode'
 
 // ============================================================
 // Types & helpers
@@ -263,6 +264,7 @@ function FileTree({
 
 export default function Files(): JSX.Element {
   const { message, modal } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
   const [root, setRoot] = useState('')
   const [settingsReady, setSettingsReady] = useState(false)
   const [cwd, setCwd] = useState<string>('')
@@ -539,7 +541,7 @@ export default function Files(): JSX.Element {
     if (e.isDir) {
       items.push({ key: 'compress', label: '压缩为 ZIP', icon: <FileZipOutlined /> })
     }
-    if (e.ext === 'zip') {
+    if (e.ext === 'zip' && !isPersonal) {
       items.push({ key: 'upload', label: '发布到云端', icon: <CloudUploadOutlined /> })
     }
     if (!e.isDir) {
@@ -709,9 +711,11 @@ export default function Files(): JSX.Element {
             <Button icon={<ExportOutlined />} onClick={handleCompress} style={{ borderRadius: 6 }}>
               压缩下载 ({selCount})
             </Button>
-            <Button icon={<CloudUploadOutlined />} onClick={() => { void openUpload() }} style={{ borderRadius: 6 }}>
-              上传 ({selCount})
-            </Button>
+            {!isPersonal && (
+              <Button icon={<CloudUploadOutlined />} onClick={() => { void openUpload() }} style={{ borderRadius: 6 }}>
+                上传 ({selCount})
+              </Button>
+            )}
           </>
         )}
 

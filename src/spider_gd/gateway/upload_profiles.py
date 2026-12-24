@@ -116,9 +116,21 @@ class UploadProfile:
     file_field_name: str = DEFAULT_FILE_FIELD
     headers: list[UploadHeader] = field(default_factory=list)
     params: list[UploadParam] = field(default_factory=list)
+    network_mode: str = ""
     wifi_ssid: str = ""
     wifi_password: str = ""
     wifi_interface: str = ""
+    bind_interface: str = ""
+
+    def effective_network_mode(self) -> str:
+        raw = (self.network_mode or "").strip().lower()
+        if raw in {"default", "wifi", "interface"}:
+            return raw
+        if self.wifi_ssid.strip():
+            return "wifi"
+        if self.bind_interface.strip():
+            return "interface"
+        return "default"
 
 
 def new_profile_id() -> str:
@@ -333,6 +345,16 @@ def parse_profile(item: dict[str, Any]) -> UploadProfile:
     """
     if _is_legacy_token(item):
         item = _legacy_fields_as_modern(item, _text(item, "token"))
+    wifi_ssid = _text(item, "wifiSsid", "wifi_ssid")
+    bind_interface = _text(item, "bindInterface", "bind_interface")
+    raw_mode = _text(item, "networkMode", "network_mode").lower()
+    if raw_mode not in {"default", "wifi", "interface"}:
+        if wifi_ssid:
+            raw_mode = "wifi"
+        elif bind_interface:
+            raw_mode = "interface"
+        else:
+            raw_mode = "default"
     return UploadProfile(
         id=_text(item, "id") or new_profile_id(),
         name=_text(item, "name"),
@@ -341,9 +363,11 @@ def parse_profile(item: dict[str, Any]) -> UploadProfile:
         file_field_name=_file_field_name(item),
         headers=_parse_headers(item.get("headers", [])),
         params=_parse_params(item.get("params", [])),
-        wifi_ssid=_text(item, "wifiSsid", "wifi_ssid"),
+        network_mode=raw_mode,
+        wifi_ssid=wifi_ssid,
         wifi_password=_text(item, "wifiPassword", "wifi_password"),
         wifi_interface=_text(item, "wifiInterface", "wifi_interface"),
+        bind_interface=bind_interface,
     )
 
 
@@ -433,6 +457,11 @@ def validate_profile(profile: UploadProfile) -> None:
         seen_params.add(key)
         if param.location == "form" and param.name == file_field:
             raise ValueError(f"表单参数「{param.name}」与文件字段名冲突")
+    mode = profile.effective_network_mode()
+    if mode == "wifi" and not profile.wifi_ssid.strip():
+        raise ValueError(f"上传配置「{profile.name}」选择了切换 WiFi，请填写或选择 WiFi 名称")
+    if mode == "interface" and not profile.bind_interface.strip():
+        raise ValueError(f"上传配置「{profile.name}」选择了指定网卡，请选择一张本机网卡")
 
 
 def _merge_secret(profile: UploadProfile, previous: UploadProfile | None) -> UploadProfile:
@@ -766,9 +795,11 @@ def _stored_row(profile: UploadProfile, box: SecretBox) -> dict[str, Any]:
         "fileFieldName": profile.file_field_name.strip() or DEFAULT_FILE_FIELD,
         "headers": [_stored_entry(item, box) for item in profile.headers],
         "params": [_stored_entry(item, box) for item in profile.params],
+        "networkMode": profile.effective_network_mode(),
         "wifiSsid": profile.wifi_ssid.strip(),
         "wifiPasswordEnc": box.encrypt(profile.wifi_password),
         "wifiInterface": profile.wifi_interface.strip(),
+        "bindInterface": profile.bind_interface.strip(),
     }
 
 
@@ -819,10 +850,12 @@ def _public_row(profile: UploadProfile) -> dict[str, Any]:
         "fileFieldName": profile.file_field_name.strip() or DEFAULT_FILE_FIELD,
         "headers": [_public_entry(item) for item in profile.headers],
         "params": [_public_entry(item) for item in profile.params],
+        "networkMode": profile.effective_network_mode(),
         "wifiSsid": profile.wifi_ssid,
         "wifiPassword": "",
         "wifiPasswordSaved": bool(profile.wifi_password),
         "wifiInterface": profile.wifi_interface,
+        "bindInterface": profile.bind_interface,
     }
 
 

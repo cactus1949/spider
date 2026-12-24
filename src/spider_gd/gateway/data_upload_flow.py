@@ -220,6 +220,12 @@ async def maybe_upload_after_run(
     selected = (profile_id or "").strip()
     if not selected and not auto_upload:
         return None
+    from spider_gd.core.capabilities import is_data_upload_enabled
+
+    if not is_data_upload_enabled(store):
+        if auto_upload:
+            _log(store, exec_id, "☁️ 全局数据上传已关闭，本次产物已留存本地")
+        return None
     if not selected:
         _log(store, exec_id, "☁️ 已开启自动上传，但没有选择上传配置，跳过")
         return None
@@ -357,13 +363,22 @@ async def upload_selected_paths(
     )
 
 
-async def run_test_upload(store: object, payload: dict[str, Any], client: object | None = None) -> dict[str, Any]:
-    """设置页「测试上传」：发一个小文件，不切 WiFi。
+async def run_test_upload(
+    store: object,
+    payload: dict[str, Any],
+    client: object | None = None,
+    *,
+    wifi: object | None = None,
+    interface_name: str = "",
+) -> dict[str, Any]:
+    """设置页「测试上传」：发一个小文件；配置了专属 WiFi 或指定网卡时按该链路实测。
 
     Args:
         store: 状态库。
         payload: 配置 id 或草稿。
         client: HTTP 客户端。
+        wifi: WiFi 端口。
+        interface_name: 无线网卡回退名。
 
     Returns:
         dict[str, Any]: ``ok`` 和 ``message``。
@@ -376,8 +391,19 @@ async def run_test_upload(store: object, payload: dict[str, Any], client: object
         'https://a'
     """
     profile = resolve_submitted_profile(store, payload)
-    result = await upload_test_file(profile, client=client)  # type: ignore[arg-type]
-    return {"ok": result.ok, "message": result.message, "attempts": result.attempts}
+    result = await upload_test_file(
+        profile,
+        client=client,  # type: ignore[arg-type]
+        wifi=wifi,  # type: ignore[arg-type]
+        interface_name=interface_name,
+    )
+    return {
+        "ok": result.ok,
+        "message": result.message,
+        "attempts": result.attempts,
+        "wifiMessage": result.wifi_message,
+        "restoreMessage": result.restore_message,
+    }
 
 
 def run_test_wifi(store: object, payload: dict[str, Any], wifi: object | None = None, interface_name: str = "") -> dict[str, Any]:

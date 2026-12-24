@@ -916,6 +916,11 @@ def compute_task_next_run(
         "countdown_text": "",
         "skipped_retry_slots": [],
     }
+    if not scheduler_armed:
+        base_info["enabled"] = False
+        base_info["next_run_kind"] = "paused"
+        base_info["next_run_label"] = "手动模式（自动定时已关）"
+        return base_info
     if not enabled:
         return base_info
 

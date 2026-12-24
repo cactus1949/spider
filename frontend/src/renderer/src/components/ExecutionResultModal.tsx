@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, Modal, Tag } from 'antd'
 import { CloudUploadOutlined, FileTextOutlined, FolderOpenOutlined, FolderOutlined } from '@ant-design/icons'
 import { startDataUpload } from './UploadProgress'
+import { useRunMode } from '../runMode'
 import {
   buildResultTree,
   countTreeFiles,
@@ -56,6 +57,7 @@ function ResultTree({ nodes }: { nodes: ResultTreeNode[] }): JSX.Element {
 }
 
 export default function ExecutionResultModal(): JSX.Element {
+  const { isPersonal } = useRunMode()
   const [queue, setQueue] = useState<ExecutionResult[]>([])
 
   useEffect(() => subscribeExecutionResults(setQueue), [])
@@ -83,7 +85,7 @@ export default function ExecutionResultModal(): JSX.Element {
       onCancel={dismissExecutionResult}
       footer={
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          {current?.upload && current.upload.profileId && current.upload.paths.length > 0 && current.upload.ok !== true && (
+          {!isPersonal && current?.upload && current.upload.profileId && current.upload.paths.length > 0 && current.upload.ok !== true && (
             <Button
               icon={<CloudUploadOutlined />}
               onClick={() => {

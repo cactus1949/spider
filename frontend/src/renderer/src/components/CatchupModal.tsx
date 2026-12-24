@@ -12,6 +12,7 @@ import type { CustomFileNames } from './customFilename'
 import { TASK_EDITOR_STEPS } from './taskEditorSteps'
 import TaskUploadFields from './TaskUploadFields'
 import CatchupPeriodPicker from './CatchupPeriodPicker'
+import { useRunMode } from '../runMode'
 import {
   CATCHUP_LIMITS,
   CATCHUP_SOFT_WARN_DAYS,
@@ -133,6 +134,7 @@ export function matchCatchupTask(indicators: string[], tasks: CatchupTaskHint[])
 
 interface Props {
   open: boolean
+  title?: string
   workflows: WorkflowInfo[]
   groups: WorkflowGroup[]
   /** 已保存的任务，用来默认下载路径和存储结构 */
@@ -185,6 +187,7 @@ function describeIssue(sel: PeriodSelection, kind: PeriodKind, issue: SelectionI
 
 export default function CatchupModal({
   open,
+  title,
   workflows,
   groups,
   tasks = [],
@@ -193,6 +196,7 @@ export default function CatchupModal({
   onRun
 }: Props): JSX.Element {
   const { message } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
   const [step, setStep] = useState(0)
   const [login, setLogin] = useState(defaultLogin)
   const [indicators, setIndicators] = useState<string[]>([])
@@ -600,8 +604,8 @@ export default function CatchupModal({
       indicatorDates: dates,
       indicatorMonths: months,
       outputDates,
-      uploadProfileId,
-      autoUpload,
+      uploadProfileId: isPersonal ? '' : uploadProfileId,
+      autoUpload: isPersonal ? false : autoUpload,
       downloadDir,
       pathTemplate: structureEdited ? '' : suggested.template,
       pathFolders: structureEdited ? [] : suggested.folders,
@@ -736,7 +740,7 @@ export default function CatchupModal({
 
   return (
     <Modal
-      title="补数据"
+      title={title || '补数据'}
       open={open}
       onCancel={onCancel}
       width={1100}
@@ -750,7 +754,9 @@ export default function CatchupModal({
           <Button key="next" type="primary" onClick={goNext}>下一步</Button>
         ),
         step === TASK_EDITOR_STEPS.length - 1 && (
-          <Button key="ok" type="primary" disabled={!canRun} onClick={submit}>开始补数</Button>
+          <Button key="ok" type="primary" disabled={!canRun} onClick={submit}>
+            开始补数
+          </Button>
         )
       ]}
     >
@@ -766,16 +772,22 @@ export default function CatchupModal({
         <div className="catchup-editor">
           {step === 0 && (
             <>
-              <div className="catchup-intro">仅执行一次，不会修改定时任务。接下来再选补数时间和下载路径。</div>
-              <TaskUploadFields
-                active={open}
-                profileId={uploadProfileId}
-                autoUpload={autoUpload}
-                onChange={(next) => {
-                  setUploadProfileId(next.profileId)
-                  setAutoUpload(next.autoUpload)
-                }}
-              />
+              <div className="catchup-intro">
+                {isPersonal
+                  ? '单次手动采集，不影响已保存任务。'
+                  : '仅执行一次，不会修改定时任务。接下来再选补数时间和下载路径。'}
+              </div>
+              {!isPersonal && (
+                <TaskUploadFields
+                  active={open}
+                  profileId={uploadProfileId}
+                  autoUpload={autoUpload}
+                  onChange={(next) => {
+                    setUploadProfileId(next.profileId)
+                    setAutoUpload(next.autoUpload)
+                  }}
+                />
+              )}
               <div className="task-form-grid">
                 <div>
                   <div className="catchup-field-label">登录方式</div>

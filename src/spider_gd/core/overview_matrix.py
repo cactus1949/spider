@@ -1066,6 +1066,16 @@ def build_overview_matrix(
     pri_retention_days = 60
     # 只要存在系统内置「公有 / 私有」任务，数据总览严格以这两条内置任务为唯一真相源，
     # 避免停用或历史自定义任务把公有指标（如运行日报、交易日历）串到各场站下展示。
+    # 个人单机模式下用户自建手动任务可能指定了自定义下载目录，额外把这些目录纳入本地文件扫描，
+    # 保证个人手动下载的产物同样能在总览里显示（但不污染公共/私有指标归属）。
+    from spider_gd.core.capabilities import is_personal_mode
+
+    if is_personal_mode(state_store):
+        for t in task_configs:
+            t_dir = str(t.get("download_dir") or "").strip()
+            if t_dir:
+                roots.append(Path(t_dir))
+
     builtin_tasks = [
         t for t in task_configs
         if str(t.get("builtin_role") or "").strip().lower() in ("public", "private")

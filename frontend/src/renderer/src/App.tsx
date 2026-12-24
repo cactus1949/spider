@@ -13,9 +13,11 @@ import ExecutionResultModal from './components/ExecutionResultModal'
 import { UploadProgressHost } from './components/UploadProgress'
 import { api, settingsStore } from './services/api'
 import { filesFromLog, showExecutionResult, uploadOfferFromLog } from './services/executionResult'
+import { useRunMode } from './runMode'
 
 export default function App(): JSX.Element {
   const { notification: notif } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
   const [downloadState, setDownloadState] = useState<{
     percent: number
     version: string
@@ -28,6 +30,7 @@ export default function App(): JSX.Element {
   const seenScheduledRef = useRef<Set<string>>(new Set())
   const scheduledBaselineRef = useRef(false)
   useEffect(() => {
+    if (isPersonal) return
     let disposed = false
     const poll = async (): Promise<void> => {
       try {
@@ -70,7 +73,7 @@ export default function App(): JSX.Element {
       disposed = true
       window.clearInterval(timer)
     }
-  }, [])
+  }, [isPersonal])
 
   useEffect(() => {
     const offAvail = window.api.onUpdateAvailable((info) => {
@@ -171,7 +174,7 @@ export default function App(): JSX.Element {
       )}
       <Routes>
         <Route element={<AppLayout />}>
-          <Route path="/" element={<DataOverview />} />
+          <Route path="/" element={isPersonal ? <Navigate to="/tasks" replace /> : <DataOverview />} />
           <Route path="/tasks" element={<Tasks />} />
           <Route path="/files" element={<Files />} />
           <Route path="/indicators" element={<Indicators />} />
@@ -179,7 +182,7 @@ export default function App(): JSX.Element {
           <Route path="/record-workshop" element={<RecordWorkshop />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/site-settings" element={<Navigate to="/settings?tab=site" replace />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<Navigate to={isPersonal ? '/tasks' : '/'} replace />} />
         </Route>
       </Routes>
     </>

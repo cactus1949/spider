@@ -27,7 +27,7 @@ import {
   WifiOutlined
 } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import { api, type WorkflowInfo, type WorkflowOutput } from '../services/api'
+import { api, type DirectoryTemplate, type WorkflowInfo, type WorkflowOutput } from '../services/api'
 import {
   fileSuffix,
   previewCustomFilename,
@@ -103,6 +103,8 @@ interface StoragePathModalProps {
   indicatorWindows: Record<string, [number, number]>
   /** 嵌在任务编辑步骤里：不套弹窗，改动实时回传，保存由外层负责。 */
   embedded?: boolean
+  /** 在「设置 → 目录模板」里编辑模板本身时隐藏顶部模板套用栏。 */
+  hideTemplateBar?: boolean
   /** 根目录那一行右侧的说明。任务编辑指向设置；补数据说明只影响这一次。 */
   rootHint?: string
   onChange?: (structure: string, blocked: boolean) => void
@@ -561,6 +563,69 @@ function readDragData(event: DragEvent): DragPayload | null {
   }
 }
 
+function buildPresetStructureForIndicators(
+  layout: DirectoryTemplate['layout'],
+  indicators: string[],
+  workflows: WorkflowInfo[]
+): PathNode[] {
+  const fileNodes = (ind: string): PathNode[] => {
+    const wf = workflows.find((item) => item.name === ind)
+    return outputsFor(wf).map((out) => makeFile(ind, out.key, out.label))
+  }
+  const allFiles = (): PathNode[] => indicators.flatMap(fileNodes)
+  const indFolders = (withMonth = false): PathNode[] =>
+    indicators.map((ind) => {
+      const wf = workflows.find((item) => item.name === ind)
+      const label = (wf?.label || ind).replace(/[/\\[\]]/g, '-')
+      const folder = makeFolder(label)
+      if (withMonth) {
+        const month = makeDate('{YYYYMM}')
+        month.children = fileNodes(ind)
+        folder.children = [month]
+      } else {
+        folder.children = fileNodes(ind)
+      }
+      return folder
+    })
+
+  if (layout === 'flat') return allFiles()
+  if (layout === 'station_date') {
+    const wifi = makeWifi()
+    const day = makeDate('{YYYY-MM-DD}')
+    day.children = allFiles()
+    wifi.children = [day]
+    return [wifi]
+  }
+  if (layout === 'date_station') {
+    const day = makeDate('{YYYY-MM-DD}')
+    const wifi = makeWifi()
+    wifi.children = allFiles()
+    day.children = [wifi]
+    return [day]
+  }
+  if (layout === 'station_indicator') {
+    const wifi = makeWifi()
+    wifi.children = indFolders(false)
+    return [wifi]
+  }
+  if (layout === 'station_indicator_month') {
+    const wifi = makeWifi()
+    wifi.children = indFolders(true)
+    return [wifi]
+  }
+  if (layout === 'indicator_station') {
+    return indicators.map((ind) => {
+      const wf = workflows.find((item) => item.name === ind)
+      const folder = makeFolder((wf?.label || ind).replace(/[/\\[\]]/g, '-'))
+      const wifi = makeWifi()
+      wifi.children = fileNodes(ind)
+      folder.children = [wifi]
+      return folder
+    })
+  }
+  return indFolders(true)
+}
+
 export default function StoragePathModal({
   open,
   root,
@@ -571,6 +636,7 @@ export default function StoragePathModal({
   workflows,
   indicatorWindows,
   embedded = false,
+  hideTemplateBar = false,
   rootHint = '在设置里修改',
   onChange,
   onCancel,
@@ -580,6 +646,12 @@ export default function StoragePathModal({
 }: StoragePathModalProps): JSX.Element {
   const { message, modal } = AntApp.useApp()
   const [nodes, setNodes] = useState<PathNode[]>([])
+  const [globalTemplates, setGlobalTemplates] = useState<DirectoryTemplate[]>([])
+  const [selectedGlobalTplId, setSelectedGlobalTplId] = useState<string | undefined>(undefined)
+  const [saveTplModalOpen, setSaveTplModalOpen] = useState(false)
+  const [saveTplName, setSaveTplName] = useState('')
+  const [saveTplDesc, setSaveTplDesc] = useState('')
+  const [savingTpl, setSavingTpl] = useState(false)
   const [selectedId, setSelectedId] = useState<string>(ROOT_ID)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draftName, setDraftName] = useState('')
@@ -607,6 +679,109 @@ export default function StoragePathModal({
   const [flashId, setFlashId] = useState<string | null>(null)
   // 批量移动：勾选的文件/文件夹
   const [checked, setChecked] = useState<string[]>([])
+
+  useEffect(() => {
+    if (hideTemplateBar || (!open && !embedded)) return
+    let cancelled = false
+    void api.listDirectoryTemplates().then((res) => {
+      if (!cancelled) setGlobalTemplates(res.templates || [])
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [hideTemplateBar, open, embedded])
+
+  const applyGlobalTemplate = (tplId: string): void => {
+    const found = globalTemplates.find((t) => t.id === tplId)
+    if (!found) return
+    setSelectedGlobalTplId(tplId)
+    if (found.layout === 'custom_structure' && (found.customStructure || '').trim()) {
+      const parsed = dedupeFileNodes(parseStructure(found.customStructure || '', workflows))
+      const allowedSet = new Set(indicators)
+      // 按当前任务已选指标自动裁剪模板，避免带入无关指标触发红色报错
+      const pruneForIndicators = (items: PathNode[]): PathNode[] => {
+        const out: PathNode[] = []
+        for (const node of items) {
+          if (node.kind === 'file') {
+            if (node.indicator && allowedSet.has(node.indicator)) out.push(node)
+            continue
+          }
+          const prunedChildren = pruneForIndicators(node.children)
+          if (prunedChildren.length > 0) {
+            out.push({ ...node, children: prunedChildren })
+          }
+        }
+        return out
+      }
+      const stripFilesOnly = (items: PathNode[]): PathNode[] =>
+        items
+          .filter((n) => n.kind !== 'file')
+          .map((n) => ({ ...n, children: stripFilesOnly(n.children) }))
+      const filtered = indicators.length > 0 ? pruneForIndicators(parsed) : parsed
+      if (indicators.length > 0 && countFiles(filtered) === 0) {
+        setNodes(stripFilesOnly(parsed))
+        setSelectedId(ROOT_ID)
+        setChecked([])
+        message.info(`已套用「${found.name}」的目录骨架，请从左侧拖入当前任务指标`)
+        return
+      }
+      setNodes(filtered)
+      setSelectedId(ROOT_ID)
+      setChecked([])
+      message.success(`已套用模板「${found.name}」`)
+      return
+    }
+    const built = dedupeFileNodes(buildPresetStructureForIndicators(found.layout, indicators, workflows))
+    setNodes(built)
+    setSelectedId(ROOT_ID)
+    setChecked([])
+    message.success(`已按模板「${found.name}」生成目录结构`)
+  }
+
+  const handleSaveAsGlobalTemplate = async (): Promise<void> => {
+    const name = saveTplName.trim()
+    if (!name) {
+      message.warning('请填写模板名称')
+      return
+    }
+    const serialized = serializeStructure(nodes).join('\n').trim()
+    if (!serialized) {
+      message.warning('请先编排目录结构再保存为模板')
+      return
+    }
+    setSavingTpl(true)
+    try {
+      const latest = await api.listDirectoryTemplates().catch(() => ({ templates: globalTemplates, defaultId: 'builtin_original' }))
+      const existingCustom = (latest.templates || []).filter((t) => !t.builtin)
+      const duplicate = existingCustom.find((t) => t.name.trim().toLowerCase() === name.toLowerCase())
+      const nextCustom: DirectoryTemplate[] = duplicate
+        ? existingCustom.map((t) =>
+            t.id === duplicate.id
+              ? { ...t, description: saveTplDesc.trim() || t.description, customStructure: serialized }
+              : t
+          )
+        : [
+            ...existingCustom,
+            {
+              id: `tpl_${Date.now().toString(36)}`,
+              name,
+              description: saveTplDesc.trim(),
+              builtin: false,
+              layout: 'custom_structure',
+              customStructure: serialized
+            }
+          ]
+      const res = await api.saveDirectoryTemplates(nextCustom, latest.defaultId)
+      setGlobalTemplates(res.templates || [])
+      window.dispatchEvent(new Event('directory-templates-updated'))
+      setSaveTplModalOpen(false)
+      setSaveTplName('')
+      setSaveTplDesc('')
+      message.success(duplicate ? `已更新全局目录模板「${name}」` : `已保存至全局目录模板库「${name}」`)
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : '保存模板失败')
+    } finally {
+      setSavingTpl(false)
+    }
+  }
 
   const windowLabelFor = (indicator: string): string => {
     const workflow = workflows.find((item) => item.name === indicator)
@@ -700,7 +875,6 @@ export default function StoragePathModal({
   const invalidIds = useMemo(() => collectInvalidIds(nodes, preview.invalid), [nodes, preview.invalid])
   const outputIssues = useMemo(() => {
     const duplicated: string[] = []
-    const unnamed: string[] = []
     const needName: string[] = []
     const conflicts = new Set(preview.conflicts)
     for (const indicator of indicators) {
@@ -714,14 +888,13 @@ export default function StoragePathModal({
           seen.add(output.label)
           duplicated.push(`${source}：${output.label}`)
         }
-        if (!String(output.save_as || '').trim()) unnamed.push(`${source}：${output.label}`)
         if (output.duplicate) {
           positions.set(output.label, [...(positions.get(output.label) || []), output.position || output.key])
         }
       }
       positions.forEach((items, label) => needName.push(`${source}：${label}（${items.join('、')}）`))
     }
-    return { duplicated, unnamed, needName }
+    return { duplicated, needName }
   }, [indicators, workflows, preview.conflicts])
 
   const removeInvalid = (): void => {
@@ -1261,6 +1434,45 @@ export default function StoragePathModal({
           .some((output) => /[\\/]/.test(output.save_as))) && (
           <Alert type="info" showIcon message="工作流 save_as 里写了目录（运行时已忽略），已按它回显成文件夹结构。保存后由这里控制落盘，再把工作流里的 save_as 改成纯文件名。" />
         )}
+        {!hideTemplateBar && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '8px 12px',
+              borderRadius: 9,
+              border: '1px solid var(--app-border, #e5e7eb)',
+              background: 'var(--app-surface-subtle, #f8fafc)'
+            }}
+          >
+            <Space size={8} wrap>
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--app-text-secondary, #475569)' }}>
+                目录结构模板
+              </span>
+              <Select<string>
+                style={{ minWidth: 230 }}
+                size="small"
+                placeholder="从全局模板库一键套用…"
+                value={selectedGlobalTplId}
+                options={globalTemplates.map((t) => ({
+                  value: t.id,
+                  label: t.builtin ? t.name : `${t.name}（自定义）`
+                }))}
+                onChange={applyGlobalTemplate}
+              />
+            </Space>
+            <Button
+              size="small"
+              icon={<PlusOutlined />}
+              onClick={() => setSaveTplModalOpen(true)}
+            >
+              另存为全局模板
+            </Button>
+          </div>
+        )}
         <div className="sp-root">
           <FolderOpenOutlined />
           <span>根目录</span>
@@ -1431,13 +1643,6 @@ export default function StoragePathModal({
             description={`${outputIssues.needName.join('；')}。建议在工作流的导出步骤上补 name（如 name: 日前），增删步骤后才不会对不上。`}
           />
         )}
-        {outputIssues.unnamed.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            message={`未写 save_as：${outputIssues.unnamed.join('、')}。这些文件按步骤位置识别，工作流增删步骤后可能对不上；建议在工作流里补上文件名。`}
-          />
-        )}
 
         {preview.unassigned.length > 0 && (
           <Alert
@@ -1509,11 +1714,48 @@ export default function StoragePathModal({
     </Modal>
   )
 
+  const saveTplDialog = (
+    <Modal
+      open={saveTplModalOpen}
+      title="另存为全局目录模板"
+      okText="保存模板"
+      cancelText="取消"
+      confirmLoading={savingTpl}
+      onCancel={() => setSaveTplModalOpen(false)}
+      onOk={() => { void handleSaveAsGlobalTemplate() }}
+      zIndex={1500}
+      destroyOnClose
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
+        <div>
+          <div style={{ fontSize: 12.5, marginBottom: 4, fontWeight: 500 }}>模板名称</div>
+          <Input
+            autoFocus
+            value={saveTplName}
+            maxLength={64}
+            placeholder="例如：个人常用结构 / 给领导汇报结构"
+            onChange={(e) => setSaveTplName(e.target.value)}
+          />
+        </div>
+        <div>
+          <div style={{ fontSize: 12.5, marginBottom: 4, fontWeight: 500 }}>说明（选填）</div>
+          <Input
+            value={saveTplDesc}
+            maxLength={160}
+            placeholder="保存后可在总览打包下载、手动任务与补数据中直接下拉复用"
+            onChange={(e) => setSaveTplDesc(e.target.value)}
+          />
+        </div>
+      </div>
+    </Modal>
+  )
+
   if (embedded) {
     return (
       <>
         {body}
         {nameDialog}
+        {saveTplDialog}
       </>
     )
   }
@@ -1535,6 +1777,7 @@ export default function StoragePathModal({
         {body}
       </Modal>
       {nameDialog}
+      {saveTplDialog}
     </>
   )
 }

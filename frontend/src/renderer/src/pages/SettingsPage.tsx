@@ -29,7 +29,9 @@ import NotifySettingsPanel from '../components/NotifySettingsPanel'
 import VersionCenterPanel from '../components/VersionCenterPanel'
 import Workstation3DCard from '../components/Workstation3DCard'
 import AdvancedOpsPanel from '../components/AdvancedOpsPanel'
+import DirectoryTemplatesPanel from '../components/DirectoryTemplatesPanel'
 import { settingsStore } from '../services/api'
+import { useRunMode } from '../runMode'
 import {
   appearanceStore,
   DEFAULT_APPEARANCE,
@@ -49,6 +51,7 @@ export type SettingsTabKey =
   | 'site'
   | 'upload'
   | 'notify'
+  | 'templates'
   | 'basic'
   | 'about'
   | 'ops'
@@ -56,17 +59,20 @@ export type SettingsTabKey =
   | 'workbench'
   | 'advanced'
 
-export type PrimarySettingsTab = 'site' | 'dual_nic' | 'upload' | 'notify' | 'basic' | 'about' | 'ops'
+export type PrimarySettingsTab = 'site' | 'dual_nic' | 'upload' | 'notify' | 'templates' | 'basic' | 'about' | 'ops'
 export type OpsSubTab = 'workbench' | 'strategy' | 'maintenance'
 
 const LAST_TAB_STORAGE_KEY = 'spider-gd:settings-last-tab-v2'
 const LAST_OPS_SUB_STORAGE_KEY = 'spider-gd:settings-last-ops-sub-v2'
+
+const PERSONAL_ALLOWED_TABS = new Set<PrimarySettingsTab>(['site', 'templates', 'basic', 'about'])
 
 const VALID_PRIMARY_TABS = new Set<PrimarySettingsTab>([
   'site',
   'dual_nic',
   'upload',
   'notify',
+  'templates',
   'basic',
   'about',
   'ops'
@@ -125,6 +131,13 @@ const USER_NAV_GROUPS: { title: string; items: NavItemDef[] }[] = [
     title: '偏好与版本',
     items: [
       {
+        key: 'templates',
+        label: '目录模板',
+        sub: '导出与存储结构统一模板库',
+        icon: <FolderOpenOutlined />,
+        badgeBg: 'linear-gradient(145deg, #f59e0b, #d97706)'
+      },
+      {
         key: 'basic',
         label: '通用与外观',
         sub: '下载目录 · 主题 · 字号',
@@ -164,7 +177,8 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
   { title: '目标站点地址与登录方式', path: '站点与场站', keywords: '站点 url 地址 证书登录 密码登录 账号', tab: 'site' },
   { title: '默认证书密码', path: '站点与场站', keywords: '证书 密码 ukey 口令', tab: 'site' },
   { title: '多场站配置与随身 WiFi', path: '站点与场站', keywords: '场站 多场站 wifi ssid 证书单位 唤醒', tab: 'site' },
-  { title: '数据上传接口与请求头', path: '数据上传', keywords: '上传 multipart url 请求头 header 参数 token', tab: 'upload' },
+  { title: '数据上传接口与请求头', path: '数据上传', keywords: '上传 multipart url 请求头 header 参数 token wifi 网卡 网线 内网', tab: 'upload' },
+  { title: '目录结构模板库（导出/存储结构）', path: '目录模板', keywords: '目录 模板 存储 结构 文件夹 打包 导出 拖拽', tab: 'templates' },
   { title: '邮箱（SMTP）告警通知', path: '通知推送', keywords: '邮箱 smtp 发信 收件人 qq 163 企业邮 授权码', tab: 'notify' },
   { title: '企业微信 / 钉钉群机器人', path: '通知推送', keywords: '企业微信 钉钉 webhook 机器人 告警 推送 加签', tab: 'notify' },
   { title: '下载目录与开机自启动', path: '通用与外观', keywords: '下载 目录 路径 开机 自启 启动 存储', tab: 'basic' },
@@ -687,15 +701,35 @@ export default function SettingsPage({
   const activeTab = resolved.tab
   const activeOpsSub = resolved.opsSub
 
+  const { isPersonal } = useRunMode()
   const [searchQuery, setSearchQuery] = useState('')
   const [expandDeepSignal, setExpandDeepSignal] = useState(0)
 
+  const effectiveTab: PrimarySettingsTab =
+    isPersonal && !PERSONAL_ALLOWED_TABS.has(activeTab) ? 'site' : activeTab
+
+  const visibleNavGroups = useMemo(() => {
+    if (!isPersonal) return USER_NAV_GROUPS
+    return USER_NAV_GROUPS
+      .map((group) => ({
+        ...group,
+        items: group.items
+          .filter((it) => PERSONAL_ALLOWED_TABS.has(it.key))
+          .map((it) =>
+            it.key === 'site'
+              ? { ...it, label: '站点配置', sub: '站点地址 · 登录方式' }
+              : it
+          )
+      }))
+      .filter((group) => group.items.length > 0)
+  }, [isPersonal])
+
   const currentSiteTab: SiteTab | null =
-    activeTab === 'site'
+    effectiveTab === 'site'
       ? 'site'
-      : activeTab === 'dual_nic'
+      : effectiveTab === 'dual_nic'
         ? 'dual_nic'
-        : activeTab === 'ops' && activeOpsSub === 'workbench'
+        : effectiveTab === 'ops' && activeOpsSub === 'workbench'
           ? 'workbench'
           : null
 
@@ -738,14 +772,15 @@ export default function SettingsPage({
     if (!q) return []
     return SEARCH_INDEX.filter(
       (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.path.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q)
+        (!isPersonal || (PERSONAL_ALLOWED_TABS.has(item.tab) && !item.title.includes('多场站'))) &&
+        (item.title.toLowerCase().includes(q) ||
+          item.path.toLowerCase().includes(q) ||
+          item.keywords.toLowerCase().includes(q))
     )
-  }, [searchQuery])
+  }, [searchQuery, isPersonal])
 
   const renderNavItem = (item: NavItemDef): JSX.Element => {
-    const active = activeTab === item.key
+    const active = effectiveTab === item.key
     return (
       <button
         key={item.key}
@@ -768,7 +803,7 @@ export default function SettingsPage({
     )
   }
 
-  const isOpsWorkbench = activeTab === 'ops' && activeOpsSub === 'workbench'
+  const isOpsWorkbench = !isPersonal && effectiveTab === 'ops' && activeOpsSub === 'workbench'
 
   return (
     <div className="settings-shell">
@@ -819,7 +854,7 @@ export default function SettingsPage({
           </div>
         ) : (
           <>
-            {USER_NAV_GROUPS.map((group) => (
+            {visibleNavGroups.map((group) => (
               <div key={group.title} className="settings-nav-section">
                 <div className="settings-nav-group-label">{group.title}</div>
                 <div className="settings-nav-items">
@@ -828,22 +863,26 @@ export default function SettingsPage({
               </div>
             ))}
 
-            <div className="settings-nav-divider" role="separator" />
+            {!isPersonal && (
+              <>
+                <div className="settings-nav-divider" role="separator" />
 
-            <div className="settings-nav-section">
-              <div className="settings-nav-group-label">运维与装机</div>
-              <div className="settings-nav-items">
-                {renderNavItem(OPS_NAV_ITEM)}
-              </div>
-            </div>
+                <div className="settings-nav-section">
+                  <div className="settings-nav-group-label">运维与装机</div>
+                  <div className="settings-nav-items">
+                    {renderNavItem(OPS_NAV_ITEM)}
+                  </div>
+                </div>
+              </>
+            )}
           </>
         )}
       </nav>
 
       {/* 右侧内容区 */}
       <div ref={mainRef} className="settings-main">
-        {/* 运维中心顶部统一导航条（仅在运维中心显示） */}
-        {activeTab === 'ops' && (
+        {/* 运维中心顶部统一导航条（仅在公共值守的运维中心显示） */}
+        {!isPersonal && effectiveTab === 'ops' && (
           <div className="settings-pane" style={{ marginBottom: 18 }}>
             <div className="apple-pane-header">
               <div className="apple-pane-header-row">
@@ -870,7 +909,7 @@ export default function SettingsPage({
         {/* SiteSettings 保持常驻挂载，防止切换标签时丢失站点/双网卡/工作站未保存编辑 */}
         <div
           style={{
-            display: activeTab === 'site' || activeTab === 'dual_nic' || isOpsWorkbench ? 'flex' : 'none',
+            display: effectiveTab === 'site' || (!isPersonal && (effectiveTab === 'dual_nic' || isOpsWorkbench)) ? 'flex' : 'none',
             flexDirection: 'column',
             gap: 18,
             maxWidth: 860
@@ -884,17 +923,18 @@ export default function SettingsPage({
           {isOpsWorkbench && <Workstation3DCard />}
         </div>
 
-        {activeTab === 'upload' && <UploadProfilesPanel open pageMode />}
-        {activeTab === 'notify' && <NotifySettingsPanel />}
-        {activeTab === 'basic' && <GeneralAppearancePanel />}
-        {activeTab === 'about' && <AboutVersionsPanel />}
+        {!isPersonal && effectiveTab === 'upload' && <UploadProfilesPanel open pageMode />}
+        {!isPersonal && effectiveTab === 'notify' && <NotifySettingsPanel />}
+        {effectiveTab === 'templates' && <DirectoryTemplatesPanel />}
+        {effectiveTab === 'basic' && <GeneralAppearancePanel />}
+        {effectiveTab === 'about' && <AboutVersionsPanel />}
 
-        {activeTab === 'ops' && activeOpsSub === 'strategy' && (
+        {!isPersonal && effectiveTab === 'ops' && activeOpsSub === 'strategy' && (
           <div className="settings-pane">
             <AdvancedOpsPanel section="strategy" expandDeepSignal={expandDeepSignal} />
           </div>
         )}
-        {activeTab === 'ops' && activeOpsSub === 'maintenance' && (
+        {!isPersonal && effectiveTab === 'ops' && activeOpsSub === 'maintenance' && (
           <div className="settings-pane">
             <AdvancedOpsPanel section="maintenance" />
           </div>

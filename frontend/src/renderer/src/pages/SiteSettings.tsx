@@ -32,6 +32,7 @@ import {
   type WifiNetwork
 } from '../services/api'
 import { RefreshIconButton, buildWifiAutoCompleteOptions } from '../components/RefreshIconButton'
+import { useRunMode } from '../runMode'
 import './SiteSettings.css'
 
 export type SiteTab = 'site' | 'dual_nic' | 'workbench'
@@ -194,6 +195,7 @@ export default function SiteSettings({
   onGoToSite?: () => void
 } = {}): JSX.Element {
   const { message, modal } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
   const [form] = Form.useForm<SiteSettingsForm>()
 
   const [activeTab, setActiveTab] = useState<SiteTab>(embeddedTab ?? 'site')
@@ -709,11 +711,24 @@ export default function SiteSettings({
     const v = form.getFieldsValue(true) as SiteSettingsForm
     const hasConfiguredWifi = stationWifiList.length > 0 || Boolean(String(v.wifiSsid || '').trim())
     const kv: Record<string, string> = {}
-    for (const [k, val] of Object.entries(v)) {
-      kv[k] = String(val ?? '')
+    if (isPersonal) {
+      const personalKeys: Array<keyof SiteSettingsForm> = [
+        'siteUrl',
+        'loginMode',
+        'certPassword',
+        'account',
+        'accountPassword'
+      ]
+      for (const k of personalKeys) {
+        kv[k] = String(v[k] ?? '')
+      }
+    } else {
+      for (const [k, val] of Object.entries(v)) {
+        kv[k] = String(val ?? '')
+      }
+      kv.wifiAutoConnectEnabled = String(hasConfiguredWifi)
+      if (stationsReady) kv.stationProfiles = serializeStationDrafts(stations)
     }
-    kv.wifiAutoConnectEnabled = String(hasConfiguredWifi)
-    if (stationsReady) kv.stationProfiles = serializeStationDrafts(stations)
     const changed: Record<string, string> = {}
     for (const [key, value] of Object.entries(kv)) {
       if (baselineRef.current[key] === value) continue
@@ -1161,7 +1176,9 @@ export default function SiteSettings({
         <div className="site-topbar-left">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h2 className="site-topbar-title">
-              {embeddedTab ? EMBEDDED_TITLES[embeddedTab] : '网站与网络'}
+              {isPersonal && currentTab === 'site'
+                ? '站点配置'
+                : (embeddedTab ? EMBEDDED_TITLES[embeddedTab] : '网站与网络')}
             </h2>
             {dirtyHint && <span className="site-pill dirty">未保存</span>}
           </div>
@@ -1188,18 +1205,20 @@ export default function SiteSettings({
               硬件自检
             </Button>
           )}
-          <Button
-            icon={<SyncOutlined spin={usbLoading || wifiScanning || publicWifiScanning || interfacesLoading || serialPortsLoading} />}
-            onClick={() => {
-              void refreshUsbDevices()
-              void refreshWifiNetworks(undefined, { forceScan: true })
-              void refreshPublicWifiNetworks(undefined, { forceScan: true })
-              void refreshSerialPorts()
-              void refreshNetworkResources({ interfacesOnly: routeRulesDirty })
-            }}
-          >
-            刷新
-          </Button>
+          {!isPersonal && (
+            <Button
+              icon={<SyncOutlined spin={usbLoading || wifiScanning || publicWifiScanning || interfacesLoading || serialPortsLoading} />}
+              onClick={() => {
+                void refreshUsbDevices()
+                void refreshWifiNetworks(undefined, { forceScan: true })
+                void refreshPublicWifiNetworks(undefined, { forceScan: true })
+                void refreshSerialPorts()
+                void refreshNetworkResources({ interfacesOnly: routeRulesDirty })
+              }}
+            >
+              刷新
+            </Button>
+          )}
           <Button
             type="primary"
             icon={<SaveOutlined />}
@@ -1305,7 +1324,7 @@ export default function SiteSettings({
             </div>
           </section>
 
-          {loginMode === 'cert' && (
+          {!isPersonal && loginMode === 'cert' && (
             <section className="apple-section">
               <div className="apple-section-head">
                 <span className="apple-section-title">

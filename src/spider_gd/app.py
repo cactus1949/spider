@@ -74,6 +74,14 @@ class _RunnerPage:
 
 
 def build_alert_gateway(settings: AppSettings, state_store: TaskStateStore) -> IAlertGateway:
+    from spider_gd.core.capabilities import is_personal_mode
+
+    if is_personal_mode(state_store):
+        return AlertGateway(
+            [],
+            settings.alert.silence_window,
+            outbox_path=Path(settings.storage.data_dir) / "alert_outbox.jsonl",
+        )
     try:
         app_settings = state_store.get_all_settings()
     except Exception:
@@ -276,6 +284,10 @@ def _delivery_alert_channels(
 
 def _has_configured_multi_stations(ctx: AppContext) -> bool:
     """是否已启用多场站且至少配置了 1 个带随身 WiFi 的场站档案。"""
+    from spider_gd.core.capabilities import is_personal_mode
+
+    if is_personal_mode(ctx):
+        return False
     if not _bool_setting(_read_state_setting(ctx, "multiStationEnabled") or "", False):
         return False
     raw = (_read_state_setting(ctx, "stationProfiles") or "").strip()
@@ -302,7 +314,11 @@ def refresh_dual_nic_routes_only(
     ctx: AppContext, *, active_ssid: str = ""
 ) -> tuple[bool, str, list[str]]:
     """切完场站随身 WiFi 后，仅刷新双网卡 /32 静态路由以适配新网关。"""
+    from spider_gd.core.capabilities import is_dual_nic_enabled
     from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    if not is_dual_nic_enabled(ctx):
+        return True, "双网卡分流已关闭，沿用当前系统网络", []
 
     provider = resolve_hardware_provider(ctx)
     if provider.is_virtual:
@@ -348,6 +364,19 @@ def refresh_dual_nic_routes_only(
 
 def _ensure_real_dual_nic_ready(ctx: AppContext) -> tuple[bool, str, list[str]]:
     """物理硬件模式：有路由规则时，运行一次动态双网卡闭环预检。"""
+    from spider_gd.core.capabilities import is_dual_nic_enabled
+
+    if not is_dual_nic_enabled(ctx):
+        # 关闭双网卡分流时：不做办公外网 WiFi 切换，也不写 /32 专网路由；
+        # 若用户仍显式开启了单卡随身 WiFi 自动连接，则只做该 WiFi 准备。
+        if not _has_configured_multi_stations(ctx):
+            wifi_ok, wifi_message, wifi_details = prepare_wifi_connection(ctx)
+            if not wifi_ok:
+                return False, wifi_message, wifi_details
+            if wifi_details:
+                return True, f"{wifi_message}；双网卡分流已关闭，沿用当前系统网络", wifi_details
+        return True, "双网卡分流已关闭，沿用当前系统网络", []
+
     # 办公室网络为办公 WiFi 时，先尝试在办公无线网卡上拉起办公 WiFi（失败不阻断本地采集）
     pub_ok, pub_msg, pub_details = prepare_public_wifi_connection(ctx)
     extra_pub_details = pub_details if pub_details else ([] if pub_ok else [f"WARN 办公 WiFi: {pub_msg}"])
@@ -449,9 +478,12 @@ def _float_setting(value: str, default: float) -> float:
 
 
 def build_workbench_client(ctx: AppContext, *, require_enabled: bool = True):
-    """按当前硬件适配模式构造工作台客户端（纯软件模式返回虚拟工作台，未启用返回 None）。"""
+    """按当前硬件适配模式构造工作台客户端（纯软件模式返回虚拟工作台，个人单机或未启用返回 None）。"""
+    from spider_gd.core.capabilities import is_personal_mode
     from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
 
+    if is_personal_mode(ctx):
+        return None
     return resolve_hardware_provider(ctx).build_workbench_client(
         ctx, require_enabled=require_enabled
     )
@@ -504,6 +536,10 @@ def order_station_queue_for_mode(
 
 
 def _prepare_real_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
+    from spider_gd.core.capabilities import is_personal_mode
+
+    if is_personal_mode(ctx):
+        return True, "个人单机模式沿用当前本机网络", []
     enabled = _bool_setting(_read_state_setting(ctx, "wifiAutoConnectEnabled") or "", False)
     if not enabled:
         return True, "未启用自动连接 WiFi", []
@@ -608,7 +644,11 @@ def _prepare_real_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]
 
 def prepare_public_wifi_connection(ctx: AppContext) -> tuple[bool, str, list[str]]:
     """当办公室外网采用无线方式（publicNetworkType=wifi）时，在办公无线网卡上自动连接办公 WiFi。"""
+    from spider_gd.core.capabilities import is_dual_nic_enabled
     from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
+
+    if not is_dual_nic_enabled(ctx):
+        return True, "双网卡分流已关闭，跳过办公 WiFi 准备", []
 
     provider = resolve_hardware_provider(ctx)
     if provider.is_virtual:
@@ -3798,12 +3838,17 @@ def _load_task_config_from_yaml(task_name: str) -> dict | None:
 
 def _load_task_configs(ctx: AppContext) -> list[dict]:
     """从 SQLite 读取所有启用定时调度的任务配置（先确保内置公有/私有任务已就绪）。"""
+    from spider_gd.core.capabilities import is_auto_schedule_enabled
+
     try:
         from spider_gd.core.builtin_tasks import ensure_builtin_tasks
 
         ensure_builtin_tasks(ctx.state_store)
     except Exception as exc:
         logger.warning("初始化内置任务跳过: {}", exc)
+    if not is_auto_schedule_enabled(ctx):
+        logger.info("全局定时自动维护已关闭，跳过注册业务定时任务")
+        return []
     try:
         all_configs = ctx.state_store.list_task_configs()
     except Exception:
@@ -4046,7 +4091,10 @@ def _remember_task_schedule(ctx: AppContext, tasks: list[dict]) -> None:
         >>> _task_schedule_signature([])
         ()
     """
-    _TASK_SCHEDULE_SIGNATURES[id(ctx.scheduler)] = _task_schedule_signature(tasks)
+    from spider_gd.core.capabilities import is_auto_schedule_enabled
+
+    flag = "1" if is_auto_schedule_enabled(ctx) else "0"
+    _TASK_SCHEDULE_SIGNATURES[id(ctx.scheduler)] = (("__auto__", flag, ""),) + _task_schedule_signature(tasks)
 
 
 async def reload_task_jobs_if_changed(ctx: AppContext) -> bool:
@@ -4067,15 +4115,21 @@ async def reload_task_jobs_if_changed(ctx: AppContext) -> bool:
         ... ])
         (('a', '甲', '5 8 * * *'),)
     """
+    from spider_gd.core.capabilities import is_auto_schedule_enabled
+
+    auto_enabled = is_auto_schedule_enabled(ctx)
     tasks = _load_task_configs(ctx)
-    signature = _task_schedule_signature(tasks)
+    signature = (("__auto__", "1" if auto_enabled else "0", ""),) + _task_schedule_signature(tasks)
     key = id(ctx.scheduler)
     if _TASK_SCHEDULE_SIGNATURES.get(key) == signature:
         logger.info("定时任务调度未变化，跳过重复注册")
         return False
     existing = await ctx.scheduler.list_jobs()
     for job in existing:
-        if str(getattr(job, "job_id", "")).startswith("task_"):
+        jid = str(getattr(job, "job_id", ""))
+        if jid.startswith("task_") or (
+            not auto_enabled and (jid.startswith("crawl_daily_") or jid in {"backfill", "retention"})
+        ):
             await ctx.scheduler.remove_job(job.job_id)
     await register_jobs(ctx)
     _TASK_SCHEDULE_SIGNATURES[key] = signature
@@ -4119,31 +4173,34 @@ async def register_jobs(
             job_ids.append(await ctx.scheduler.add_job(spec, handler))
             logger.info("  注册: {} ({}) → cron={}", task.get("name", task_id), job_id, cron)
 
-    # 2. YAML 配置的 crawl_cron
-    for i, cron in enumerate(ctx.settings.schedule.crawl_cron):
-        spec = JobSpec(
-            job_id=f"crawl_daily_{i}",
-            cron=cron,
-            handler_name="crawl",
-            payload={"task_name": ctx.settings.schedule.task_name},
-        )
-        job_ids.append(await ctx.scheduler.add_job(spec, crawl_handler))
+    # 2. YAML 配置的 crawl_cron（仅在开启全局定时维护时注册）
+    from spider_gd.core.capabilities import is_auto_schedule_enabled
 
-    if ctx.settings.schedule.backfill_cron:
-        spec = JobSpec(
-            job_id="backfill",
-            cron=ctx.settings.schedule.backfill_cron,
-            handler_name="backfill",
-        )
-        job_ids.append(await ctx.scheduler.add_job(spec, backfill_handler))
+    if is_auto_schedule_enabled(ctx):
+        for i, cron in enumerate(ctx.settings.schedule.crawl_cron):
+            spec = JobSpec(
+                job_id=f"crawl_daily_{i}",
+                cron=cron,
+                handler_name="crawl",
+                payload={"task_name": ctx.settings.schedule.task_name},
+            )
+            job_ids.append(await ctx.scheduler.add_job(spec, crawl_handler))
 
-    if ctx.settings.schedule.retention_cron:
-        spec = JobSpec(
-            job_id="retention",
-            cron=ctx.settings.schedule.retention_cron,
-            handler_name="retention",
-        )
-        job_ids.append(await ctx.scheduler.add_job(spec, retention_handler))
+        if ctx.settings.schedule.backfill_cron:
+            spec = JobSpec(
+                job_id="backfill",
+                cron=ctx.settings.schedule.backfill_cron,
+                handler_name="backfill",
+            )
+            job_ids.append(await ctx.scheduler.add_job(spec, backfill_handler))
+
+        if ctx.settings.schedule.retention_cron:
+            spec = JobSpec(
+                job_id="retention",
+                cron=ctx.settings.schedule.retention_cron,
+                handler_name="retention",
+            )
+            job_ids.append(await ctx.scheduler.add_job(spec, retention_handler))
 
     # 执行日志清理：每天凌晨 3:00
     cleanup_logs_handler = _cleanup_execution_logs_job(ctx)

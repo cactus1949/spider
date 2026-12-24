@@ -431,6 +431,7 @@ async def upload_prepared_files(
     files: list[PreparedFile],
     *,
     client: httpx.AsyncClient | None = None,
+    local_address: str = "",
     max_attempts: int = DEFAULT_ATTEMPTS,
     retry_delay_sec: float = 0.5,
     on_progress: ProgressCallback | None = None,
@@ -480,7 +481,9 @@ async def upload_prepared_files(
 
     url, headers, params, data = build_request_parts(profile)
     owns = client is None
-    client = client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))
+    if client is None:
+        transport = httpx.AsyncHTTPTransport(local_address=local_address) if local_address else None
+        client = httpx.AsyncClient(timeout=httpx.Timeout(60.0), transport=transport)
     result = UploadJobResult(False, "上传失败", 0, states)
     try:
         for attempt in range(1, attempts + 1):
@@ -545,7 +548,11 @@ async def run_upload(
     from contextlib import nullcontext
     from spider_gd.infrastructure.hardware_lease import hardware_operation
 
-    operation = hardware_operation(hardware_lease) if switch_wifi else nullcontext()
+    operation = (
+        hardware_operation(hardware_lease)
+        if (switch_wifi and profile.effective_network_mode() == "wifi" and profile.wifi_ssid.strip())
+        else nullcontext()
+    )
     with operation:
         return await _run_upload_owned(
             profile, paths, client=client, wifi=wifi, interface_name=interface_name,
@@ -628,7 +635,10 @@ async def _run_upload_owned(
 
         from spider_gd.infrastructure.hardware_lease import run_hardware_blocking
 
+        net_mode = profile.effective_network_mode()
         hop = WifiHop(True, True, False, False, "", "", interface_name)
+        local_address = ""
+        route_note = ""
         result = None
 
         def switch():
@@ -637,7 +647,7 @@ async def _run_upload_owned(
             hop = switch_to_upload_wifi(profile, port, interface_name)
 
         try:
-            if switch_wifi:
+            if net_mode == "wifi" and switch_wifi:
                 await run_hardware_blocking(switch)
                 if on_progress is not None:
                     on_progress(
@@ -659,20 +669,51 @@ async def _run_upload_owned(
                             item["status"] = "failed"
                             item["message"] = hop.message
                     return UploadJobResult(False, hop.message, 0, states, wifi_message=hop.message)
+            elif net_mode == "interface" and profile.bind_interface.strip():
+                from spider_gd.infrastructure.network.nic_route import prepare_interface_route
+
+                plan = await asyncio.to_thread(
+                    prepare_interface_route,
+                    profile.bind_interface,
+                    profile.url,
+                )
+                route_note = plan.message
+                if on_progress is not None:
+                    on_progress(
+                        {
+                            "event": "upload_progress",
+                            "phase": "wifi",
+                            "message": plan.message,
+                            "ok": None if plan.ok else False,
+                            "attempt": 0,
+                            "done": 0,
+                            "total": len(states),
+                            "percent": 15,
+                            "files": states,
+                        }
+                    )
+                if not plan.ok:
+                    for item in states:
+                        if item["status"] != "failed":
+                            item["status"] = "failed"
+                            item["message"] = plan.message
+                    return UploadJobResult(False, plan.message, 0, states, wifi_message=plan.message)
+                local_address = plan.local_ip
 
             result = await upload_prepared_files(
                 profile,
                 prepared,
                 client=client,
+                local_address=local_address,
                 max_attempts=max_attempts,
                 retry_delay_sec=retry_delay_sec,
                 on_progress=_merge_failed(failed, on_progress),
             )
             result.files = [*failed, *result.files]
-            result.wifi_message = hop.message
+            result.wifi_message = route_note or hop.message
             return result
         finally:
-            if switch_wifi and hop.switched:
+            if net_mode == "wifi" and switch_wifi and hop.switched:
                 restored = await run_hardware_blocking(restore_original_wifi, hop, port)
                 if result is not None:
                     result.restore_message = restored.message
@@ -701,13 +742,19 @@ async def upload_test_file(
     profile: UploadProfile,
     *,
     client: httpx.AsyncClient | None = None,
+    wifi: WifiPort | None = None,
+    interface_name: str = "",
+    switch_wifi: bool | None = None,
     max_attempts: int = 1,
 ) -> UploadJobResult:
-    """上传一个很小的测试文件，不切换 WiFi。
+    """上传一个很小的测试文件；若配置了专属 WiFi 或指定网卡则按该链路实测。
 
     Args:
         profile: 上传配置。
         client: HTTP 客户端。
+        wifi: WiFi 端口。
+        interface_name: 网卡回退名。
+        switch_wifi: 显式指定是否切 WiFi；为 None 时当配置选择切换 WiFi 自动开启。
         max_attempts: 测试默认只请求一次，避免把对方接口打太多次。
 
     Returns:
@@ -720,6 +767,11 @@ async def upload_test_file(
     """
     import tempfile
 
+    do_switch = (
+        bool(switch_wifi)
+        if switch_wifi is not None
+        else (profile.effective_network_mode() == "wifi" and bool(profile.wifi_ssid.strip()))
+    )
     folder = Path(tempfile.mkdtemp(prefix="spider-gd-upload-test-"))
     sample = folder / TEST_FILE_NAME
     sample.write_bytes(TEST_FILE_BODY)
@@ -728,7 +780,9 @@ async def upload_test_file(
             profile,
             [sample],
             client=client,
-            switch_wifi=False,
+            wifi=wifi,
+            interface_name=interface_name,
+            switch_wifi=do_switch,
             max_attempts=max_attempts,
             retry_delay_sec=0,
             work_dir=folder,

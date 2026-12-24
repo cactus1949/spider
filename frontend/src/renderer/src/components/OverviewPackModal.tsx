@@ -14,6 +14,7 @@ import {
 import dayjs from 'dayjs'
 import {
   api,
+  type DirectoryTemplate,
   type OverviewPackItemPayload,
   type OverviewPackLayout,
   type OverviewPackPreviewNode,
@@ -22,66 +23,76 @@ import {
 } from '../services/api'
 import StoragePathModal from './StoragePathModal'
 
-const LAYOUT_STORAGE_KEY = 'spider_overview_pack_layout'
+const TEMPLATE_STORAGE_KEY = 'spider_overview_pack_template_id'
 const CUSTOM_STRUCT_STORAGE_KEY = 'spider_overview_pack_custom_structure'
 
-interface LayoutOptionMeta {
-  value: OverviewPackLayout
-  label: string
-  example: string
-}
-
-const LAYOUT_OPTIONS: LayoutOptionMeta[] = [
+const FALLBACK_TEMPLATES: DirectoryTemplate[] = [
   {
-    value: 'original',
-    label: '原存储目录结构（推荐）',
-    example: '保持本机归档层级：公有/市场用电信息/202612/文件'
+    id: 'builtin_original',
+    name: '原存储目录结构',
+    description: '保持本机归档层级：公有数据/市场信息/202612/文件',
+    builtin: true,
+    layout: 'original',
+    customStructure: ''
   },
   {
-    value: 'station_indicator',
-    label: '按归属 / 指标分目录',
-    example: '公有数据/运行日报/文件 · 场站一/日前交易结果/文件'
+    id: 'builtin_station_indicator',
+    name: '按归属 / 指标分目录',
+    description: '公有数据/运行日报/文件 · 场站一/日前交易结果/文件',
+    builtin: true,
+    layout: 'station_indicator',
+    customStructure: ''
   },
   {
-    value: 'station_indicator_month',
-    label: '按归属 / 指标 / 月份分目录',
-    example: '场站一/日前交易结果/202612/文件'
+    id: 'builtin_station_indicator_month',
+    name: '按归属 / 指标 / 月份分目录',
+    description: '场站一/日前交易结果/202612/文件',
+    builtin: true,
+    layout: 'station_indicator_month',
+    customStructure: ''
   },
   {
-    value: 'station_date',
-    label: '按归属 / 日期分目录',
-    example: '公有数据/2026-12-22/文件 · 场站一/2026-12-22/文件'
+    id: 'builtin_station_date',
+    name: '按归属 / 日期分目录',
+    description: '公有数据/2026-12-22/文件 · 场站一/2026-12-22/文件',
+    builtin: true,
+    layout: 'station_date',
+    customStructure: ''
   },
   {
-    value: 'date_station',
-    label: '按日期 / 归属分目录',
-    example: '2026-12-22/公有数据/文件 · 2026-12-22/场站一/文件'
+    id: 'builtin_date_station',
+    name: '按日期 / 归属分目录',
+    description: '2026-12-22/公有数据/文件 · 2026-12-22/场站一/文件',
+    builtin: true,
+    layout: 'date_station',
+    customStructure: ''
   },
   {
-    value: 'indicator_station',
-    label: '按指标 / 归属分目录',
-    example: '日前交易结果/场站一/文件 · 日前交易结果/场站二/文件'
+    id: 'builtin_indicator_station',
+    name: '按指标 / 归属分目录',
+    description: '日前交易结果/场站一/文件 · 日前交易结果/场站二/文件',
+    builtin: true,
+    layout: 'indicator_station',
+    customStructure: ''
   },
   {
-    value: 'flat',
-    label: '全部平铺在同一目录',
-    example: '不建子文件夹，所有选中文件直接放在一层目录内'
-  },
-  {
-    value: 'custom_structure',
-    label: '自定义目录结构（编排树）',
-    example: '拖拽自定义文件夹层级与日期变量，自动记忆下次复用'
+    id: 'builtin_flat',
+    name: '全部平铺在同一目录',
+    description: '不建子文件夹，所有选中文件直接放在一层目录内',
+    builtin: true,
+    layout: 'flat',
+    customStructure: ''
   }
 ]
 
-function loadSavedLayout(): OverviewPackLayout {
+const ADHOC_CUSTOM_ID = '__adhoc_custom__'
+
+function loadSavedTemplateId(): string {
   try {
-    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY) || ''
-    if (LAYOUT_OPTIONS.some((o) => o.value === raw)) {
-      return raw as OverviewPackLayout
-    }
-  } catch { /* ignore */ }
-  return 'original'
+    return localStorage.getItem(TEMPLATE_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
 }
 
 function loadSavedCustomStructure(): string {
@@ -160,7 +171,8 @@ export default function OverviewPackModal({
   onConfirm
 }: OverviewPackModalProps): JSX.Element {
   const [mode, setMode] = useState<'zip' | 'folder'>(initialMode)
-  const [layout, setLayout] = useState<OverviewPackLayout>(loadSavedLayout)
+  const [templates, setTemplates] = useState<DirectoryTemplate[]>(FALLBACK_TEMPLATES)
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(loadSavedTemplateId() || 'builtin_original')
   const [customStructure, setCustomStructure] = useState<string>(loadSavedCustomStructure)
   const [structureEditorOpen, setStructureEditorOpen] = useState(false)
   const [workflows, setWorkflows] = useState<WorkflowInfo[]>([])
@@ -171,6 +183,34 @@ export default function OverviewPackModal({
   useEffect(() => {
     if (open) setMode(initialMode)
   }, [open, initialMode])
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    void api.listDirectoryTemplates().then((res) => {
+      if (cancelled) return
+      const list = res.templates?.length ? res.templates : FALLBACK_TEMPLATES
+      setTemplates(list)
+      setSelectedTemplateId((prev) => {
+        if (prev === ADHOC_CUSTOM_ID) return prev
+        if (prev && list.some((t) => t.id === prev)) return prev
+        return res.defaultId && list.some((t) => t.id === res.defaultId)
+          ? res.defaultId
+          : list[0].id
+      })
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [open])
+
+  const activeTemplate = useMemo(
+    () => templates.find((t) => t.id === selectedTemplateId) || null,
+    [templates, selectedTemplateId]
+  )
+
+  const layout: OverviewPackLayout =
+    selectedTemplateId === ADHOC_CUSTOM_ID
+      ? 'custom_structure'
+      : (activeTemplate?.layout || 'original')
 
   const selectedIndicators = useMemo(() => {
     const seen = new Set<string>()
@@ -185,7 +225,7 @@ export default function OverviewPackModal({
     return out
   }, [items])
 
-  // 默认生成一份清晰的起始自定义结构（仅在用户尚未保存自定义结构且选了自定义模式时）
+  // 默认生成一份清晰的起始自定义结构（仅在用户尚未保存自定义结构且选了临时自定义模式时）
   const defaultCustomStructure = useMemo(() => {
     if (selectedIndicators.length === 0) return ''
     const lines = ['- {YYYYMM}']
@@ -196,7 +236,10 @@ export default function OverviewPackModal({
     return lines.join('\n')
   }, [selectedIndicators])
 
-  const effectiveCustomStructure = customStructure.trim() || defaultCustomStructure
+  const effectiveCustomStructure =
+    selectedTemplateId === ADHOC_CUSTOM_ID
+      ? (customStructure.trim() || defaultCustomStructure)
+      : (activeTemplate?.customStructure || '').trim()
 
   useEffect(() => {
     if (!open || !structureEditorOpen || workflows.length > 0) return
@@ -254,12 +297,12 @@ export default function OverviewPackModal({
     }
   }, [open, items, layout, effectiveCustomStructure, missingCellCount])
 
-  const handleLayoutChange = (nextLayout: OverviewPackLayout): void => {
-    setLayout(nextLayout)
+  const handleTemplateChange = (nextId: string): void => {
+    setSelectedTemplateId(nextId)
     try {
-      localStorage.setItem(LAYOUT_STORAGE_KEY, nextLayout)
+      localStorage.setItem(TEMPLATE_STORAGE_KEY, nextId)
     } catch { /* ignore */ }
-    if (nextLayout === 'custom_structure' && !customStructure.trim() && defaultCustomStructure) {
+    if (nextId === ADHOC_CUSTOM_ID && !customStructure.trim() && defaultCustomStructure) {
       setCustomStructure(defaultCustomStructure)
     }
   }
@@ -404,26 +447,35 @@ export default function OverviewPackModal({
             </div>
 
             <div className="overview-pack-field is-grow">
-              <div className="overview-pack-label">导出目录结构</div>
+              <div className="overview-pack-label">导出目录结构（来自全局目录模板库）</div>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <Select<OverviewPackLayout>
+                <Select<string>
                   style={{ flex: 1, minWidth: 220 }}
-                  value={layout}
-                  onChange={handleLayoutChange}
+                  value={selectedTemplateId}
+                  onChange={handleTemplateChange}
                   optionLabelProp="label"
-                  options={LAYOUT_OPTIONS.map((opt) => ({
-                    value: opt.value,
-                    label: opt.label,
-                    desc: opt.example
-                  }))}
+                  options={[
+                    ...templates.map((tpl) => ({
+                      value: tpl.id,
+                      label: tpl.builtin ? tpl.name : `${tpl.name}（自定义模板）`,
+                      desc: tpl.description || (tpl.builtin ? '' : '自定义拖拽目录树模板')
+                    })),
+                    {
+                      value: ADHOC_CUSTOM_ID,
+                      label: '临时自定义编排树',
+                      desc: '现场拖拽调整文件夹层级，支持另存为全局模板'
+                    }
+                  ]}
                   optionRender={(opt) => (
                     <div style={{ padding: '2px 0' }}>
                       <div style={{ fontWeight: 500, fontSize: 13 }}>{opt.data.label}</div>
-                      <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 1 }}>{opt.data.desc}</div>
+                      {opt.data.desc && (
+                        <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 1 }}>{opt.data.desc}</div>
+                      )}
                     </div>
                   )}
                 />
-                {layout === 'custom_structure' && (
+                {selectedTemplateId === ADHOC_CUSTOM_ID && (
                   <Tooltip title="打开可视化拖拽目录编排器自定义层级">
                     <Button
                       icon={<EditOutlined />}

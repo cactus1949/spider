@@ -15,6 +15,7 @@ import {
   FolderOpenOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   SyncOutlined,
   UpOutlined
 } from '@ant-design/icons'
@@ -37,6 +38,8 @@ import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
 import SchedulePlanPopover from '../components/SchedulePlanPopover'
 import CompletenessRuleModal from '../components/CompletenessRuleModal'
 import OverviewPackModal from '../components/OverviewPackModal'
+import { useRunMode } from '../runMode'
+import { usePersonalPreflightGate } from '../components/PersonalEnvCheckModal'
 import './DataOverview.css'
 
 type Density = 'compact' | 'normal' | 'large'
@@ -240,6 +243,8 @@ function mergeMatrices(
 export default function DataOverview(): JSX.Element {
   const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
+  const { checking: personalChecking, gateRun, openManualCheck, preflightModal } = usePersonalPreflightGate()
   const todayIso = useMemo(() => dayjs().format('YYYY-MM-DD'), [])
   const [builtinStatusResp, setBuiltinStatusResp] = useState<BuiltinTaskStatusResponse | null>(null)
   const [range, setRange] = useState(() => ({
@@ -433,6 +438,16 @@ export default function DataOverview(): JSX.Element {
     void loadBuiltinSchedule()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 模式切换时刷新矩阵（个人单机模式会额外纳入自定义手动任务的下载目录）
+  const prevPersonalRef = useRef(isPersonal)
+  useEffect(() => {
+    if (prevPersonalRef.current === isPersonal) return
+    prevPersonalRef.current = isPersonal
+    if (isPersonal) setOnlyTodayIssues(false)
+    void loadRange(rangeRef.current.start, rangeRef.current.end, 'replace', undefined, true)
+    if (!isPersonal) void loadBuiltinSchedule()
+  }, [isPersonal, loadRange, loadBuiltinSchedule])
 
   // 无人值守画面自动刷新（每 30 秒静默同步本地最新采集文件，拖拽/补数弹窗期间跳过）
   useEffect(() => {
@@ -1175,8 +1190,8 @@ export default function DataOverview(): JSX.Element {
           autoUpload: false,
           downloadDir: matrix?.download_dir || '',
           stationMode: isPublic ? 'any_one' : 'all',
-          ukeyStationIds: isPublic || grp.scopeId === 'private_default' ? undefined : [grp.scopeId],
-          waitForHardware: true,
+          ukeyStationIds: isPersonal || isPublic || grp.scopeId === 'private_default' ? undefined : [grp.scopeId],
+          waitForHardware: !isPersonal,
           storageOverridden: false
         }
       }
@@ -1227,12 +1242,14 @@ export default function DataOverview(): JSX.Element {
             </div>
           )}
           <div style={{ fontSize: 12, color: '#8c929a', marginTop: 4 }}>
-            执行过程将显式打开浏览器；若当前有自动采集任务正在运行，会自动单轨排队等待完成后执行，不产生冲突。
+            {isPersonal
+              ? '执行前将自动检测本机网络与 U-Key 状态；执行过程将显式打开浏览器。'
+              : '执行过程将显式打开浏览器；若当前有自动采集任务正在运行，会自动单轨排队等待完成后执行，不产生冲突。'}
           </div>
         </div>
       ),
       onOk: () => {
-        executeCatchupBatches(items, clearSelectionAfter)
+        gateRun('开始重采', () => executeCatchupBatches(items, clearSelectionAfter))
       }
     })
   }
@@ -1347,16 +1364,23 @@ export default function DataOverview(): JSX.Element {
       <div className="overview-toolbar">
         <div className="overview-scopes">
           {(matrix?.scopes.length || 0) > 1 && (() => {
-            const allRet = retentionByScope.all_all
+            const allRet = isPersonal ? undefined : retentionByScope.all_all
             const allStats = Object.values(todayOverview.scopeStats)
             const hasMiss = allStats.some((s) => s.miss > 0)
             const hasPart = allStats.some((s) => s.part > 0)
-            const allLvl: 'err' | 'warn' | 'ok' = hasMiss ? 'err' : hasPart ? 'warn' : 'ok'
+            const allLvl: 'err' | 'warn' | 'ok' = isPersonal ? 'ok' : (hasMiss ? 'err' : hasPart ? 'warn' : 'ok')
             const ringCol = allRet ? quotaColor(allRet) : '#10B981'
             const pctStr = allRet && allRet.total > 0 ? `${Math.round(allRet.pct)}%` : ''
             return (
               <>
-                <Tooltip title={allRet ? renderRetentionTooltip('全部总览', allRet) : `全部总览 · 今日到位 ${todayOverview.ok}/${todayOverview.total}`} placement="bottom">
+                <Tooltip
+                  title={
+                    isPersonal
+                      ? '查看本机全部已下载数据（拖拽可框选重采或打包导出）'
+                      : (allRet ? renderRetentionTooltip('全部总览', allRet) : `全部总览 · 今日到位 ${todayOverview.ok}/${todayOverview.total}`)
+                  }
+                  placement="bottom"
+                >
                   <button
                     type="button"
                     className={`overview-scope-btn${!onlyTodayIssues && currentScope === 'all_all' ? ' active' : ''}`}
@@ -1382,13 +1406,15 @@ export default function DataOverview(): JSX.Element {
             const prev = idx > 0 ? matrix?.scopes[idx - 1] : null
             const needSep = prev && prev.kind !== sc.kind
             const st = todayOverview.scopeStats[sc.id]
-            const lvl: 'err' | 'warn' | 'ok' = st?.miss ? 'err' : st?.part ? 'warn' : 'ok'
-            const scRet = retentionByScope[sc.id]
+            const lvl: 'err' | 'warn' | 'ok' = isPersonal ? 'ok' : (st?.miss ? 'err' : st?.part ? 'warn' : 'ok')
+            const scRet = isPersonal ? undefined : retentionByScope[sc.id]
             const ringCol = scRet ? quotaColor(scRet) : '#10B981'
             const pctStr = scRet && scRet.total > 0 ? `${Math.round(scRet.pct)}%` : ''
-            const fallbackTip = st
-              ? `今日到位 ${st.ok}/${st.total}${st.miss ? ` · 缺 ${st.miss}` : ''}${st.part ? ` · 空/残 ${st.part}` : ''}`
-              : sc.name
+            const fallbackTip = isPersonal
+              ? `查看「${sc.name}」本机已下载数据`
+              : (st
+                ? `今日到位 ${st.ok}/${st.total}${st.miss ? ` · 缺 ${st.miss}` : ''}${st.part ? ` · 空/残 ${st.part}` : ''}`
+                : sc.name)
             return (
               <span key={sc.id} style={{ display: 'inline-flex', alignItems: 'center' }}>
                 {needSep && <span className="overview-scope-sep" />}
@@ -1463,6 +1489,19 @@ export default function DataOverview(): JSX.Element {
             <span className="overview-lg"><i className="overview-lg-box upd" /> 今日覆盖更新</span>
           </div>
           <div className="overview-legend-right">
+            {isPersonal ? (
+              <Tooltip title="检测本机网络与 U-Key 状态">
+                <Button
+                  size="small"
+                  icon={<SafetyCertificateOutlined />}
+                  loading={personalChecking}
+                  onClick={openManualCheck}
+                >
+                  环境自检
+                </Button>
+              </Tooltip>
+            ) : (
+            <>
             {(() => {
               const items = builtinStatusResp?.items || {}
               const pubPlan = items.builtin_public
@@ -1694,6 +1733,8 @@ export default function DataOverview(): JSX.Element {
                 )}
               </>
             )}
+            </>
+            )}
           </div>
         </div>
 
@@ -1726,6 +1767,14 @@ export default function DataOverview(): JSX.Element {
                       )
                     }
                     if (currentScope === 'all_all') {
+                      if (isPersonal) {
+                        return (
+                          <div className="overview-corner-head">
+                            <span className="overview-corner-title">全部总览</span>
+                            <span className="overview-corner-meta">本机已下载</span>
+                          </div>
+                        )
+                      }
                       const pubDays = retentionByScope.public?.retentionDays
                       const priDays = retentionByScope.__private_all?.retentionDays
                       const metaText = pubDays && priDays
@@ -1744,7 +1793,7 @@ export default function DataOverview(): JSX.Element {
                     const rangeSub = cornerStat?.startDate && cornerStat?.endDate
                       ? ` · ${cornerStat.startDate.slice(5)}~${cornerStat.endDate.slice(5)}`
                       : ''
-                    const retText = ret ? `近${ret}天${rangeSub}` : '本地留存'
+                    const retText = isPersonal ? '本机已下载' : (ret ? `近${ret}天${rangeSub}` : '本地留存')
                     if (currentScope === 'public') {
                       return (
                         <div className="overview-corner-head">
@@ -1781,7 +1830,17 @@ export default function DataOverview(): JSX.Element {
               {visibleGroups.length === 0 ? (
                 <tr>
                   <td colSpan={Math.max(2, totalColumns)} style={{ padding: 36, textAlign: 'center', color: '#8c929a' }}>
-                    当前还没有已配置的采集任务或本地数据文件，请先到「更多功能 → 任务配置」检查或点击右上角刷新。
+                    {isPersonal ? (
+                      <>
+                        暂无本地数据，请前往
+                        <Button type="link" size="small" style={{ padding: '0 4px', height: 'auto' }} onClick={() => navigate('/tasks')}>
+                          我的任务
+                        </Button>
+                        执行采集或补数据。
+                      </>
+                    ) : (
+                      '当前还没有已配置的采集任务或本地数据文件，请先到「更多功能 → 任务配置」检查或点击右上角刷新。'
+                    )}
                   </td>
                 </tr>
               ) : (
@@ -1893,7 +1952,7 @@ export default function DataOverview(): JSX.Element {
           >
             <SyncOutlined /> 重采
           </button>
-          {(ctxMenu.cell.status === 'no_data' || ctxMenu.cell.cooldown?.active) && ctxMenu.cell.cooldown && (
+          {!isPersonal && (ctxMenu.cell.status === 'no_data' || ctxMenu.cell.cooldown?.active) && ctxMenu.cell.cooldown && (
             <button
               type="button"
               className="overview-ctx-item"
@@ -2086,13 +2145,15 @@ export default function DataOverview(): JSX.Element {
                     >
                       导出文件夹
                     </Button>
-                    <Button
-                      loading={uploadingSelected}
-                      icon={<CloudUploadOutlined />}
-                      onClick={() => void handleManualUploadSelected()}
-                    >
-                      补传云端
-                    </Button>
+                    {!isPersonal && (
+                      <Button
+                        loading={uploadingSelected}
+                        icon={<CloudUploadOutlined />}
+                        onClick={() => void handleManualUploadSelected()}
+                      >
+                        补传云端
+                      </Button>
+                    )}
                   </Space>
                   <Button
                     type="primary"
@@ -2282,6 +2343,7 @@ export default function DataOverview(): JSX.Element {
           void handlePackDownload(mode, layout, customStructure)
         }}
       />
+      {preflightModal}
     </div>
   )
 }

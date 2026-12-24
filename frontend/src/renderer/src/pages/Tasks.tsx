@@ -28,11 +28,13 @@ import {
   EllipsisOutlined,
   DeleteOutlined,
   PlayCircleOutlined,
+  PlusOutlined,
   ClockCircleOutlined,
   CalendarOutlined,
   ReloadOutlined,
   ExportOutlined,
   FolderOutlined,
+  FolderOpenOutlined,
   AppstoreOutlined,
   ExclamationCircleOutlined,
   LockOutlined,
@@ -54,6 +56,8 @@ import ProgressModal, { type CatchupRun } from '../components/ProgressModal'
 import SchedulePlanPopover from '../components/SchedulePlanPopover'
 import TaskUploadFields from '../components/TaskUploadFields'
 import CatchupModal from '../components/CatchupModal'
+import { useRunMode } from '../runMode'
+import { usePersonalPreflightGate } from '../components/PersonalEnvCheckModal'
 import { formatPeriodSummary, type PeriodKind } from '../components/catchupDates'
 import { TASK_EDITOR_STEPS } from '../components/taskEditorSteps'
 import { OutputName, OutputPanel } from '../components/OutputPanel'
@@ -385,6 +389,20 @@ function summarizeForm(values: Partial<FormValues>): string {
 export default function Tasks(): JSX.Element {
   const navigate = useNavigate()
   const { message, modal } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
+  const {
+    checking: personalChecking,
+    lastResult: envStatus,
+    gateRun,
+    openManualCheck,
+    silentProbe,
+    preflightModal
+  } = usePersonalPreflightGate()
+
+  useEffect(() => {
+    if (!isPersonal) return
+    void silentProbe()
+  }, [isPersonal, silentProbe])
   const [tasks, setTasks] = useState<AutoTask[]>([])
   const [initialLoading, setInitialLoading] = useState(true)
   const [unlockedBuiltinIds, setUnlockedBuiltinIds] = useState<Set<string>>(() => new Set())
@@ -432,6 +450,7 @@ export default function Tasks(): JSX.Element {
   const [pathFolders, setPathFolders] = useState<PathFolder[]>([])
   const [pathStructure, setPathStructure] = useState('')
   const [customFilenames, setCustomFilenames] = useState<CustomFileNames>({})
+  const [taskDownloadDir, setTaskDownloadDir] = useState('')
   const [structureBlocked, setStructureBlocked] = useState(false)
   // 进过第 3 步才会把回显的文件夹结构提交上来
   const [structureSeen, setStructureSeen] = useState(false)
@@ -591,6 +610,49 @@ export default function Tasks(): JSX.Element {
     setStep((current) => Math.min(current + 1, TASK_EDITOR_STEPS.length - 1))
   }
 
+  const openCreate = (): void => {
+    setEditing(null)
+    form.setFieldsValue({
+      name: '',
+      login: defaultLoginOf(tasks, workflows),
+      indicators: [],
+      repeat: 'daily',
+      weekdays: [1, 2, 3, 4, 5],
+      time: dayjs('09:00', 'HH:mm'),
+      enabled: false,
+      remark: '',
+      uploadProfileId: undefined,
+      autoUpload: false,
+      indicatorRetry: 3,
+      ukeyStationIds: [],
+      stationMode: 'all',
+      retentionDays: 30,
+      retryTimesText: '',
+      autoFillGaps: false,
+      syncAllIndicators: false
+    })
+    setWindows({})
+    setOutputWindows({})
+    setPathTemplate(DEFAULT_PATH_TEMPLATE)
+    setPathFolders([])
+    setPathStructure('')
+    setCustomFilenames({})
+    setTaskDownloadDir('')
+    setStructureBlocked(false)
+    setStructureSeen(false)
+    setStep(0)
+    setModalOpen(true)
+  }
+
+  const pickTaskDownloadDir = async (): Promise<void> => {
+    if (!window.api?.pickDir) {
+      message.warning('请在桌面端里选择文件夹，或直接输入完整路径')
+      return
+    }
+    const picked = await window.api.pickDir()
+    if (picked) setTaskDownloadDir(picked)
+  }
+
   const openEdit = (task: AutoTask): void => {
     setEditing(task)
     form.setFieldsValue({
@@ -623,6 +685,7 @@ export default function Tasks(): JSX.Element {
     setPathFolders(task.pathFolders || [])
     setPathStructure(task.pathStructure || '')
     setCustomFilenames(task.customFilenames || {})
+    setTaskDownloadDir(task.downloadDir || '')
     setStructureBlocked(false)
     setStructureSeen(false)
     setStep(0)
@@ -670,7 +733,8 @@ export default function Tasks(): JSX.Element {
           savedOutputWindows[key] = { start: span[0], end: span[1] }
         }
       }
-      const timeStr = values.time.format('HH:mm')
+      const timeStr = values.time ? values.time.format('HH:mm') : (editing?.time || '09:00')
+      const resolvedRepeat: 'daily' | 'weekly' = values.repeat || editing?.repeat || 'daily'
       const nextIndicators = values.indicators || []
       const prevIndicators = editing?.indicators || []
       const indicatorsEdited = Boolean(
@@ -687,30 +751,30 @@ export default function Tasks(): JSX.Element {
         name: values.name.trim(),
         login: values.login || '',
         indicators: nextIndicators,
-        repeat: values.repeat,
-        weekdays: values.repeat === 'weekly' ? values.weekdays : undefined,
+        repeat: resolvedRepeat,
+        weekdays: resolvedRepeat === 'weekly' ? values.weekdays : undefined,
         time: timeStr,
         backfillDays: dayWindow ? (dayWindow.start < 0 ? -dayWindow.start : 0) : (editing?.backfillDays ?? 1),
         coverDays: dayWindow ? (dayWindow.end >= 0 ? dayWindow.end + 1 : 0) : (editing?.coverDays ?? 0),
         indicatorWindows,
         outputWindows: savedOutputWindows,
         pathTemplate,
-        // 下载根目录统一用设置里的全局目录
-        downloadDir: '',
+        // 内置公有/私有任务统一走全局目录；手动任务支持单独指定下载根目录
+        downloadDir: editing?.builtinRole ? '' : taskDownloadDir.trim(),
         pathFolders,
         pathStructure,
         customFilenames,
-        uploadProfileId: values.uploadProfileId || '',
-        autoUpload: Boolean(values.autoUpload),
+        uploadProfileId: isPersonal ? '' : (values.uploadProfileId || ''),
+        autoUpload: isPersonal ? false : Boolean(values.autoUpload),
         indicatorRetry: Number(values.indicatorRetry ?? 3),
-        ukeyStationIds: values.ukeyStationIds || [],
-        stationMode: values.stationMode === 'any_one' ? 'any_one' : 'all',
+        ukeyStationIds: isPersonal ? [] : (values.ukeyStationIds || []),
+        stationMode: isPersonal ? 'all' : (values.stationMode === 'any_one' ? 'any_one' : 'all'),
         builtinRole: editing?.builtinRole || '',
-        retentionDays: values.autoFillGaps ? Math.max(1, Number(values.retentionDays ?? 30)) : 0,
-        retryTimes: parseRetryTimesInput(values.retryTimesText, timeStr),
-        autoFillGaps: Boolean(values.autoFillGaps),
-        syncAllIndicators: resolvedSyncAll,
-        enabled: values.enabled,
+        retentionDays: !isPersonal && values.autoFillGaps ? Math.max(1, Number(values.retentionDays ?? 30)) : 0,
+        retryTimes: isPersonal ? [] : parseRetryTimesInput(values.retryTimesText, timeStr),
+        autoFillGaps: isPersonal ? false : Boolean(values.autoFillGaps),
+        syncAllIndicators: isPersonal ? false : resolvedSyncAll,
+        enabled: isPersonal ? false : Boolean(values.enabled),
         remark: values.remark?.trim() || undefined,
         createdAt: editing?.createdAt || Date.now()
       }
@@ -809,6 +873,10 @@ export default function Tasks(): JSX.Element {
 
   const runNow = async (task: AutoTask, options?: { forceRerun?: boolean }): Promise<void> => {
     const forceRerun = Boolean(options?.forceRerun)
+    if (isPersonal) {
+      gateRun(`执行「${task.name}」`, () => startTaskProgress(task, true))
+      return
+    }
     try {
       const pre = await api.checkPreflight(task.id)
       if (!pre.ok && pre.issues.length > 0) {
@@ -869,7 +937,7 @@ export default function Tasks(): JSX.Element {
 
   return (
     <div style={{ padding: '0 16px' }}>
-      {/* 顶部工具栏：仅保留公有 / 私有双内置核心任务 */}
+      {/* 顶部工具栏：个人单机模式支持自建手动任务，公共值守模式保持内置双核心任务 */}
       <div
         style={{
           display: 'flex',
@@ -882,40 +950,268 @@ export default function Tasks(): JSX.Element {
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <Input.Search
-            placeholder="搜索指标或备注"
+            placeholder={isPersonal ? '搜索任务名、指标或备注' : '搜索指标或备注'}
             allowClear
             style={{ width: 260 }}
             onChange={(e) => setKeyword(e.target.value)}
             onSearch={setKeyword}
           />
-          <span style={{ fontSize: 12.5, color: 'var(--app-text-muted, #6b7280)' }}>
-            系统由内置「公有 / 私有」双任务全量覆盖，按需取数请直接在
-            <Button type="link" size="small" style={{ padding: '0 4px', height: 'auto' }} onClick={() => navigate('/')}>
-              数据总览
-            </Button>
-            框选打包下载
-          </span>
+          {!isPersonal && (
+            <span style={{ fontSize: 12.5, color: 'var(--app-text-muted, #6b7280)' }}>
+              系统由内置「公有 / 私有」双任务全量覆盖，按需取数请直接在
+              <Button type="link" size="small" style={{ padding: '0 4px', height: 'auto' }} onClick={() => navigate('/')}>
+                数据总览
+              </Button>
+              框选打包下载
+            </span>
+          )}
         </div>
         <Space>
-          <Tooltip title="重新加载本地任务与补缺进度">
+          <Tooltip title={isPersonal ? '刷新任务列表' : '重新加载本地任务与补缺进度'}>
             <Button icon={<ReloadOutlined />} onClick={async () => {
               const remote = await loadTasksFromApi()
               setTasks(remote)
-              void refreshBuiltinStatus()
+              if (!isPersonal) void refreshBuiltinStatus()
             }} />
           </Tooltip>
-          <Button icon={<ExportOutlined />} onClick={handleExportAllTaskConfigs}>
-            导出配置
-          </Button>
-          <Button icon={<CalendarOutlined />} onClick={() => {
-            setCatchupSeed((n) => n + 1)
-            setCatchupOpen(true)
-          }}>
-            补数据
-          </Button>
+          {isPersonal ? (
+            <>
+              {(() => {
+                const netCheck = envStatus?.checks?.find((c) => c.key === 'network')
+                const ukeyCheck = envStatus?.checks?.find((c) => c.key === 'ukey')
+                const dotColor = !envStatus
+                  ? '#94a3b8'
+                  : envStatus.canAutoRun
+                    ? '#10b981'
+                    : envStatus.hasError
+                      ? '#ef4444'
+                      : '#f59e0b'
+                const statusLabel = !envStatus
+                  ? '环境自检'
+                  : envStatus.canAutoRun
+                    ? '环境就绪'
+                    : netCheck && netCheck.status !== 'ok'
+                      ? '网络未通'
+                      : ukeyCheck && ukeyCheck.status !== 'ok'
+                        ? '待插 U-Key'
+                        : '环境待确认'
+                return (
+                  <Tooltip title="点击查看网络与 U-Key 实时状态并重新检测">
+                    <Button
+                      loading={personalChecking}
+                      onClick={openManualCheck}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    >
+                      {!personalChecking && (
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: '50%',
+                            background: dotColor,
+                            display: 'inline-block',
+                            flexShrink: 0
+                          }}
+                        />
+                      )}
+                      <span>{statusLabel}</span>
+                    </Button>
+                  </Tooltip>
+                )
+              })()}
+              <Button icon={<CalendarOutlined />} onClick={() => {
+                setCatchupSeed((n) => n + 1)
+                setCatchupOpen(true)
+              }}>
+                补数据
+              </Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+                新建手动任务
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button icon={<ExportOutlined />} onClick={handleExportAllTaskConfigs}>
+                导出配置
+              </Button>
+              <Button icon={<CalendarOutlined />} onClick={() => {
+                setCatchupSeed((n) => n + 1)
+                setCatchupOpen(true)
+              }}>
+                补数据
+              </Button>
+            </>
+          )}
         </Space>
       </div>
 
+      {/* 个人单机：手动任务列表 */}
+      {isPersonal ? (
+        initialLoading ? (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
+              gap: 16
+            }}
+          >
+            {[0, 1].map((idx) => (
+              <Card key={idx} style={{ borderRadius: 12 }}>
+                <Skeleton active title={{ width: '45%' }} paragraph={{ rows: 3 }} />
+              </Card>
+            ))}
+          </div>
+        ) : legacyCustomFiltered.length === 0 ? (
+          <Card style={{ textAlign: 'center', padding: '44px 16px', borderRadius: 12 }}>
+            <Empty
+              description={keyword ? '没有匹配的任务' : '暂无手动任务'}
+            >
+              {!keyword && (
+                <Space>
+                  <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+                    新建手动任务
+                  </Button>
+                  <Button icon={<CalendarOutlined />} onClick={() => {
+                    setCatchupSeed((n) => n + 1)
+                    setCatchupOpen(true)
+                  }}>
+                    补数据
+                  </Button>
+                </Space>
+              )}
+            </Empty>
+          </Card>
+        ) : (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
+              gap: 16
+            }}
+          >
+            {legacyCustomFiltered.map((task) => {
+              const dateLines = describeTaskDateLines(task, workflows, groups)
+              return (
+                <Card
+                  key={task.id}
+                  styles={{
+                    body: {
+                      padding: 18,
+                      height: '100%',
+                      display: 'flex',
+                      flexDirection: 'column'
+                    }
+                  }}
+                  style={{
+                    borderRadius: 12,
+                    height: '100%',
+                    position: 'relative',
+                    background: 'var(--app-surface, #ffffff)'
+                  }}
+                  hoverable
+                >
+                  <div style={{ position: 'absolute', top: 12, right: 12, display: 'flex', gap: 4 }}>
+                    <Tooltip title="编辑任务">
+                      <Button type="text" icon={<EditOutlined />} onClick={() => openEdit(task)} />
+                    </Tooltip>
+                    <Tooltip title="删除任务">
+                      <Button type="text" danger icon={<DeleteOutlined />} onClick={() => handleDelete(task)} />
+                    </Tooltip>
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      flexWrap: 'nowrap',
+                      minWidth: 0,
+                      marginBottom: 12,
+                      paddingRight: 72
+                    }}
+                  >
+                    <Tooltip title={task.name}>
+                      <span
+                        style={{
+                          fontSize: 16,
+                          fontWeight: 600,
+                          color: 'var(--app-text, #1A1D21)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          minWidth: 0
+                        }}
+                      >
+                        {task.name}
+                      </span>
+                    </Tooltip>
+                    <Tag color="cyan" bordered={false} style={{ margin: 0, flexShrink: 0 }}>
+                      手动任务
+                    </Tag>
+                    <Tag bordered={false} style={{ margin: 0, flexShrink: 0 }}>
+                      {task.indicators.length} 项指标
+                    </Tag>
+                  </div>
+
+                  <div style={{ fontSize: 13, color: '#5A6068', lineHeight: 1.9, display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 14 }}>
+                    <InfoLine
+                      icon={<CalendarOutlined />}
+                      label="指标日期"
+                      value={dateLines.join('；')}
+                      tooltip={
+                        <div>{dateLines.map((line, index) => <div key={index} style={{ whiteSpace: 'nowrap' }}>{line}</div>)}</div>
+                      }
+                    />
+                    <InfoLine
+                      icon={<FolderOutlined />}
+                      label="存储结构"
+                      value={task.pathStructure?.trim() ? '自定义目录结构' : describeStorage(task.pathTemplate)}
+                    />
+                    {task.downloadDir?.trim() && (
+                      <InfoLine
+                        icon={<FolderOpenOutlined />}
+                        label="下载目录"
+                        value={task.downloadDir.trim()}
+                      />
+                    )}
+                    {task.remark?.trim() && (
+                      <InfoLine
+                        icon={<ExclamationCircleOutlined />}
+                        label="备注"
+                        value={task.remark.trim()}
+                      />
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginTop: 'auto',
+                      paddingTop: 12,
+                      borderTop: '1px solid var(--app-border-subtle, #F0F1F2)'
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: 'var(--app-text-muted, #8A8F95)' }}>
+                      手动执行
+                    </span>
+                    <Button
+                      type="primary"
+                      icon={<PlayCircleOutlined />}
+                      loading={personalChecking}
+                      onClick={() => { void runNow(task, { forceRerun: true }) }}
+                    >
+                      立即运行
+                    </Button>
+                  </div>
+                </Card>
+              )
+            })}
+          </div>
+        )
+      ) : (
+      <>
       {/* 内置公有 / 私有核心任务卡片网格 */}
       {initialLoading ? (
         <div
@@ -1358,10 +1654,16 @@ export default function Tasks(): JSX.Element {
           )}
         </div>
       )}
+      </>
+      )}
 
       {/* 编辑任务 Modal */}
       <Modal
-        title={editing ? '编辑任务' : '新建采集任务'}
+        title={
+          editing
+            ? (isPersonal ? '编辑手动任务' : '编辑任务')
+            : (isPersonal ? '新建手动任务' : '新建采集任务')
+        }
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
         width={1100}
@@ -1406,26 +1708,30 @@ export default function Tasks(): JSX.Element {
             <Form.Item label="任务名称" name="name" rules={[{ required: true, message: '请输入任务名称' }]}>
               <Input placeholder="例如：现货出清电量采集" maxLength={64} showCount value={nameWatch} />
             </Form.Item>
-            <Form.Item label="UKey" name="ukeyStationIds">
-              <Select
-                mode="multiple"
-                allowClear
-                placeholder="选择场站"
-                options={stationOptions}
-              />
-            </Form.Item>
-            <Form.Item
-              label="多场站策略"
-              name="stationMode"
-              tooltip="专有数据逐个场站轮询下载；公有数据只需任意一套可用 WiFi+UKey 成功下载即结束，优先选用已在线设备"
-            >
-              <Select
-                options={[
-                  { label: '专有数据（全部选中场站轮询）', value: 'all' },
-                  { label: '公有数据（任一可用场站成功即止）', value: 'any_one' }
-                ]}
-              />
-            </Form.Item>
+            {!isPersonal && (
+              <>
+                <Form.Item label="UKey" name="ukeyStationIds">
+                  <Select
+                    mode="multiple"
+                    allowClear
+                    placeholder="选择场站"
+                    options={stationOptions}
+                  />
+                </Form.Item>
+                <Form.Item
+                  label="多场站策略"
+                  name="stationMode"
+                  tooltip="专有数据逐个场站轮询下载；公有数据只需任意一套可用 WiFi+UKey 成功下载即结束，优先选用已在线设备"
+                >
+                  <Select
+                    options={[
+                      { label: '专有数据（全部选中场站轮询）', value: 'all' },
+                      { label: '公有数据（任一可用场站成功即止）', value: 'any_one' }
+                    ]}
+                  />
+                </Form.Item>
+              </>
+            )}
             <Form.Item label="登录方式" name="login" tooltip="选择用于登录的工作流">
               <Select
                 placeholder="选择登录工作流"
@@ -1433,6 +1739,15 @@ export default function Tasks(): JSX.Element {
                 options={workflows.filter(w => w.type === 'login').map((v) => ({ label: v.label || v.name, value: v.name }))}
               />
             </Form.Item>
+            {isPersonal && (
+              <Form.Item
+                label="单指标重试次数"
+                name="indicatorRetry"
+                tooltip="下载超时、元素等待超时、业务页丢失、导航失败时，先回到工作台再试。默认 3 次。"
+              >
+                <InputNumber min={0} max={10} precision={0} style={{ width: '100%' }} />
+              </Form.Item>
+            )}
           </div>
 
           <Form.Item
@@ -1451,133 +1766,137 @@ export default function Tasks(): JSX.Element {
             <IndicatorTreeSelect workflows={workflows} groups={groups} placeholder="选择采集指标" />
           </Form.Item>
 
-          {/* 保留期全量补缺 */}
-          <div
-            style={{
-              background: 'var(--app-surface-subtle, #fafbf9)',
-              border: '1px solid var(--app-border, #e7e8e3)',
-              borderRadius: 10,
-              padding: '10px 14px',
-              marginBottom: 14
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: autoFillWatch ? 10 : 0 }}>
-              <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--app-text, #1A1D21)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span>保留期自动补缺</span>
-                <Tooltip title="自动扫描本地缺失、空表或缺列文件，在重试时段再次尝试，已完整到位的自动跳过">
-                  <ExclamationCircleOutlined style={{ color: '#98a2b3', fontSize: 13, cursor: 'help' }} />
-                </Tooltip>
-              </span>
-              <Form.Item name="autoFillGaps" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Switch checkedChildren="开" unCheckedChildren="关" />
-              </Form.Item>
-            </div>
-            {autoFillWatch && (
-              <div className="task-form-grid" style={{ marginTop: 8 }}>
-                <Form.Item
-                  label="保留天数"
-                  name="retentionDays"
-                  tooltip="保证最近 N 天内到期数据本地齐全"
-                >
-                  <InputNumber min={1} max={365} precision={0} addonAfter="天" style={{ width: '100%' }} />
-                </Form.Item>
-                <Form.Item
-                  label="重试时间点"
-                  name="retryTimesText"
-                  tooltip="逗号分隔，如 11:30, 15:00, 18:30, 21:30；已满自动跳过"
-                >
-                  <Input placeholder="11:30, 15:00, 18:30, 21:30" />
-                </Form.Item>
-                {editing?.builtinRole && (
-                  <Form.Item
-                    label="自动同步新指标"
-                    name="syncAllIndicators"
-                    tooltip="导入新的公有或私有指标工作流时自动纳入本任务"
-                    valuePropName="checked"
-                  >
+          {!isPersonal && (
+            <>
+              {/* 保留期全量补缺 */}
+              <div
+                style={{
+                  background: 'var(--app-surface-subtle, #fafbf9)',
+                  border: '1px solid var(--app-border, #e7e8e3)',
+                  borderRadius: 10,
+                  padding: '10px 14px',
+                  marginBottom: 14
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: autoFillWatch ? 10 : 0 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--app-text, #1A1D21)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span>保留期自动补缺</span>
+                    <Tooltip title="自动扫描本地缺失、空表或缺列文件，在重试时段再次尝试，已完整到位的自动跳过">
+                      <ExclamationCircleOutlined style={{ color: '#98a2b3', fontSize: 13, cursor: 'help' }} />
+                    </Tooltip>
+                  </span>
+                  <Form.Item name="autoFillGaps" valuePropName="checked" style={{ marginBottom: 0 }}>
                     <Switch checkedChildren="开" unCheckedChildren="关" />
                   </Form.Item>
+                </div>
+                {autoFillWatch && (
+                  <div className="task-form-grid" style={{ marginTop: 8 }}>
+                    <Form.Item
+                      label="保留天数"
+                      name="retentionDays"
+                      tooltip="保证最近 N 天内到期数据本地齐全"
+                    >
+                      <InputNumber min={1} max={365} precision={0} addonAfter="天" style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="重试时间点"
+                      name="retryTimesText"
+                      tooltip="逗号分隔，如 11:30, 15:00, 18:30, 21:30；已满自动跳过"
+                    >
+                      <Input placeholder="11:30, 15:00, 18:30, 21:30" />
+                    </Form.Item>
+                    {editing?.builtinRole && (
+                      <Form.Item
+                        label="自动同步新指标"
+                        name="syncAllIndicators"
+                        tooltip="导入新的公有或私有指标工作流时自动纳入本任务"
+                        valuePropName="checked"
+                      >
+                        <Switch checkedChildren="开" unCheckedChildren="关" />
+                      </Form.Item>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
 
-          <div className="task-form-grid task-schedule-grid">
-          <Form.Item label="执行时间" required style={{ marginBottom: 8 }}>
-            <Space.Compact style={{ width: '100%' }}>
-              <Form.Item name="repeat" noStyle>
-                <Select
-                  style={{ width: 120 }}
-                  options={[
-                    { label: '每天', value: 'daily' },
-                    { label: '每周', value: 'weekly' }
+              <div className="task-form-grid task-schedule-grid">
+                <Form.Item label="执行时间" required style={{ marginBottom: 8 }}>
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Form.Item name="repeat" noStyle>
+                      <Select
+                        style={{ width: 120 }}
+                        options={[
+                          { label: '每天', value: 'daily' },
+                          { label: '每周', value: 'weekly' }
+                        ]}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="time"
+                      noStyle
+                      rules={[{ required: true, message: '请选择时间' }]}
+                    >
+                      <TimePicker
+                        format="HH:mm"
+                        minuteStep={5}
+                        style={{ flex: 1 }}
+                        placeholder="选择时间"
+                        needConfirm={false}
+                      />
+                    </Form.Item>
+                  </Space.Compact>
+                </Form.Item>
+
+                <Form.Item label="状态" name="enabled" valuePropName="checked">
+                  <Switch checkedChildren="启用" unCheckedChildren="关闭" />
+                </Form.Item>
+                <Form.Item
+                  label="单指标重试次数"
+                  name="indicatorRetry"
+                  tooltip="下载超时、元素等待超时、业务页丢失、导航失败时，先回到工作台再试。默认 3 次。登录失败、证书错误和第二次 HTTP 400 会停止整个任务。"
+                >
+                  <InputNumber min={0} max={10} precision={0} style={{ width: '100%' }} />
+                </Form.Item>
+              </div>
+
+              {repeatWatch === 'weekly' && (
+                <Form.Item
+                  name="weekdays"
+                  rules={[
+                    {
+                      validator: (_, val: number[]) =>
+                        val && val.length > 0 ? Promise.resolve() : Promise.reject(new Error('请选择星期'))
+                    }
                   ]}
-                />
-              </Form.Item>
-              <Form.Item
-                name="time"
-                noStyle
-                rules={[{ required: true, message: '请选择时间' }]}
-              >
-                <TimePicker
-                  format="HH:mm"
-                  minuteStep={5}
-                  style={{ flex: 1 }}
-                  placeholder="选择时间"
-                  needConfirm={false}
-                />
-              </Form.Item>
-            </Space.Compact>
-          </Form.Item>
+                  style={{ marginBottom: 12 }}
+                >
+                  <Checkbox.Group
+                    options={WEEKDAY_LABELS.map((label, idx) => ({
+                      label,
+                      // 业务习惯：周一到周日的展示顺序，但 value 仍按 dayjs 习惯（0=周日）
+                      value: idx
+                    })).sort((a, b) => {
+                      const order = (v: number): number => (v === 0 ? 7 : v)
+                      return order(a.value) - order(b.value)
+                    })}
+                  />
+                </Form.Item>
+              )}
 
-          <Form.Item label="状态" name="enabled" valuePropName="checked">
-            <Switch checkedChildren="启用" unCheckedChildren="关闭" />
-          </Form.Item>
-          <Form.Item
-            label="单指标重试次数"
-            name="indicatorRetry"
-            tooltip="下载超时、元素等待超时、业务页丢失、导航失败时，先回到工作台再试。默认 3 次。登录失败、证书错误和第二次 HTTP 400 会停止整个任务。"
-          >
-            <InputNumber min={0} max={10} precision={0} style={{ width: '100%' }} />
-          </Form.Item>
-          </div>
+              <div className="task-schedule-summary">
+                执行计划：
+                <strong>
+                  {summarizeForm({
+                    repeat: repeatWatch,
+                    weekdays: weekdaysWatch,
+                    time: timeWatch
+                  })}
+                </strong>
+              </div>
 
-          {repeatWatch === 'weekly' && (
-            <Form.Item
-              name="weekdays"
-              rules={[
-                {
-                  validator: (_, val: number[]) =>
-                    val && val.length > 0 ? Promise.resolve() : Promise.reject(new Error('请选择星期'))
-                }
-              ]}
-              style={{ marginBottom: 12 }}
-            >
-              <Checkbox.Group
-                options={WEEKDAY_LABELS.map((label, idx) => ({
-                  label,
-                  // 业务习惯：周一到周日的展示顺序，但 value 仍按 dayjs 习惯（0=周日）
-                  value: idx
-                })).sort((a, b) => {
-                  const order = (v: number): number => (v === 0 ? 7 : v)
-                  return order(a.value) - order(b.value)
-                })}
-              />
-            </Form.Item>
+              <TaskUploadFields active={modalOpen && step === 0} />
+            </>
           )}
-
-          <div className="task-schedule-summary">
-            执行计划：
-            <strong>
-              {summarizeForm({
-                repeat: repeatWatch,
-                weekdays: weekdaysWatch,
-                time: timeWatch
-              })}
-            </strong>
-          </div>
-
-          <TaskUploadFields active={modalOpen && step === 0} />
 
           <Form.Item label="备注" name="remark">
             <Input.TextArea
@@ -1646,24 +1965,44 @@ export default function Tasks(): JSX.Element {
         )}
 
         {step === 2 && (
-          <StoragePathModal
-            embedded
-            open
-            root={downloadRoot}
-            structure={pathStructure}
-            template={pathTemplate}
-            folders={pathFolders}
-            indicators={selectedIndicators}
-            workflows={workflows}
-            indicatorWindows={windows}
-            customNames={customFilenames}
-            onCustomNamesChange={setCustomFilenames}
-            onChange={(nextStructure, blocked) => {
-              setPathStructure(nextStructure)
-              setStructureBlocked(blocked)
-              setStructureSeen(true)
-            }}
-          />
+          <>
+            {!editing?.builtinRole && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6, color: 'var(--app-text, #1A1D21)' }}>
+                  下载目录（可选）
+                </div>
+                <Space.Compact style={{ width: '100%' }}>
+                  <Input
+                    value={taskDownloadDir}
+                    placeholder={downloadRoot ? `留空默认使用全局目录：${downloadRoot}` : '留空则使用设置里的全局下载目录'}
+                    onChange={(e) => setTaskDownloadDir(e.target.value)}
+                    allowClear
+                  />
+                  <Button icon={<FolderOpenOutlined />} onClick={() => { void pickTaskDownloadDir() }}>
+                    选择
+                  </Button>
+                </Space.Compact>
+              </div>
+            )}
+            <StoragePathModal
+              embedded
+              open
+              root={taskDownloadDir.trim() || downloadRoot}
+              structure={pathStructure}
+              template={pathTemplate}
+              folders={pathFolders}
+              indicators={selectedIndicators}
+              workflows={workflows}
+              indicatorWindows={windows}
+              customNames={customFilenames}
+              onCustomNamesChange={setCustomFilenames}
+              onChange={(nextStructure, blocked) => {
+                setPathStructure(nextStructure)
+                setStructureBlocked(blocked)
+                setStructureSeen(true)
+              }}
+            />
+          </>
         )}
         </div>
       </Modal>
@@ -1673,9 +2012,9 @@ export default function Tasks(): JSX.Element {
         open={catchupOpen}
         workflows={workflows}
         groups={groups}
-        defaultLogin={defaultLoginOf(tasks, workflows)}
+        defaultLogin={defaultLoginOf(isPersonal ? legacyCustomFiltered : tasks, workflows)}
         onCancel={() => setCatchupOpen(false)}
-        tasks={tasks}
+        tasks={isPersonal ? tasks.filter((t) => !(Boolean(t.builtinRole) || t.id === 'builtin_public' || t.id === 'builtin_private')) : tasks}
         onRun={(selection) => {
           const periodEntries: { kind: PeriodKind; values: string[] }[] = [
             ...Object.entries(selection.indicatorDates).map(([name, values]) => {
@@ -1694,24 +2033,27 @@ export default function Tasks(): JSX.Element {
           const title = same
             ? formatPeriodSummary(periodEntries[0].values, periodEntries[0].kind, 2)
             : `${selection.indicators.length} 个指标分别补数`
-          setCatchupTitle(`补数据：${title}`)
-          setCatchupRun({
-            login: selection.login,
-            indicators: selection.indicators,
-            indicatorDates: selection.indicatorDates,
-            indicatorMonths: selection.indicatorMonths,
-            outputDates: selection.outputDates,
-            uploadProfileId: selection.uploadProfileId || '',
-            autoUpload: Boolean(selection.autoUpload),
-            downloadDir: selection.downloadDir,
-            pathTemplate: selection.pathTemplate,
-            pathFolders: selection.pathFolders,
-            pathStructure: selection.pathStructure,
-            customFilenames: selection.customFilenames
-          })
           setCatchupOpen(false)
-          setTaskProgressOpen(false)
-          setCatchupProgressOpen(true)
+          gateRun('开始补数', () => {
+            setCatchupTitle(`补数据：${title}`)
+            setCatchupRun({
+              login: selection.login,
+              indicators: selection.indicators,
+              indicatorDates: selection.indicatorDates,
+              indicatorMonths: selection.indicatorMonths,
+              outputDates: selection.outputDates,
+              uploadProfileId: isPersonal ? '' : (selection.uploadProfileId || ''),
+              autoUpload: isPersonal ? false : Boolean(selection.autoUpload),
+              downloadDir: selection.downloadDir,
+              pathTemplate: selection.pathTemplate,
+              pathFolders: selection.pathFolders,
+              pathStructure: selection.pathStructure,
+              customFilenames: selection.customFilenames,
+              waitForHardware: !isPersonal
+            })
+            setTaskProgressOpen(false)
+            setCatchupProgressOpen(true)
+          })
         }}
       />
 
@@ -1741,9 +2083,10 @@ export default function Tasks(): JSX.Element {
         catchup={catchupRun}
         onClose={() => {
           setCatchupProgressOpen(false)
-          void refreshBuiltinStatus()
+          if (!isPersonal) void refreshBuiltinStatus()
         }}
       />
+      {preflightModal}
     </div>
   )
 }

@@ -13,6 +13,7 @@ import type { ColumnsType } from 'antd/es/table'
 import type { Dayjs } from 'dayjs'
 import { api, settingsStore, type ExecutionLogItem, type ExecutionLogDetail } from '../services/api'
 import ProgressModal from '../components/ProgressModal'
+import { useRunMode } from '../runMode'
 
 const { Text } = Typography
 
@@ -40,6 +41,7 @@ const PAGE_SIZE_OPTIONS = ['10', '20', '50', '100']
 
 export default function ExecutionLogs(): JSX.Element {
   const { message } = AntApp.useApp()
+  const { isPersonal } = useRunMode()
   const [data, setData] = useState<ExecutionLogItem[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
@@ -275,16 +277,24 @@ export default function ExecutionLogs(): JSX.Element {
             style={{ width: 130 }}
             value={filterType || undefined}
             onChange={(v) => { setFilterType(v || ''); }}
-            options={[
-              { label: '定时自动', value: 'scheduled_auto' },
-              { label: '定时手动', value: 'scheduled_manual' },
-              { label: '补数据', value: 'catchup' },
-              { label: '指标播放', value: 'workflow' },
-              { label: '数据上传', value: 'data_upload' },
-              { label: '打包导出', value: 'overview_pack' },
-              { label: '双网卡校验', value: 'network_route' },
-              { label: '工作站联动', value: 'workbench' }
-            ]}
+            options={
+              isPersonal
+                ? [
+                    { label: '手动任务', value: 'scheduled_manual' },
+                    { label: '补数据', value: 'catchup' },
+                    { label: '指标播放', value: 'workflow' }
+                  ]
+                : [
+                    { label: '定时自动', value: 'scheduled_auto' },
+                    { label: '定时手动', value: 'scheduled_manual' },
+                    { label: '补数据', value: 'catchup' },
+                    { label: '指标播放', value: 'workflow' },
+                    { label: '数据上传', value: 'data_upload' },
+                    { label: '打包导出', value: 'overview_pack' },
+                    { label: '双网卡校验', value: 'network_route' },
+                    { label: '工作站联动', value: 'workbench' }
+                  ]
+            }
           />
           <Select
             placeholder="状态筛选"

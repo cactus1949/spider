@@ -1693,6 +1693,7 @@ def create_app(
             ensure_builtin_tasks,
             plan_task_gap_fill,
         )
+        from spider_gd.core.capabilities import is_auto_schedule_enabled
         from spider_gd.core.runtime_ops import load_runtime_ops_config
         from spider_gd.release_channel import runtime_release
 
@@ -1700,7 +1701,7 @@ def create_app(
         default_dl = str(getattr(service._ctx.settings.storage, "data_dir", "") or "")
         ops_cfg = load_runtime_ops_config(service._ctx.state_store)
         channel = str(runtime_release().get("channel") or "stable")
-        scheduler_armed = True
+        scheduler_armed = is_auto_schedule_enabled(service._ctx.state_store)
 
         statuses: dict[str, Any] = {}
         schedules: dict[str, dict[str, Any]] = {}
@@ -2673,21 +2674,29 @@ def create_app(
             format_station_report,
         )
 
-        try:
-            saved_profiles = parse_station_profiles(
-                service._ctx.state_store.get_setting("stationProfiles") or ""
-            )
-        except ValueError as exc:
-            _fail_early_log(str(exc))
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        selected_ids = configured_ukey_ids(cfg)
-        station_mode = configured_station_mode(cfg)
+        from spider_gd.core.capabilities import is_personal_mode
+
+        personal_mode = is_personal_mode(service._ctx)
+        if personal_mode:
+            saved_profiles = []
+            selected_ids = []
+            station_mode = "all"
+        else:
+            try:
+                saved_profiles = parse_station_profiles(
+                    service._ctx.state_store.get_setting("stationProfiles") or ""
+                )
+            except ValueError as exc:
+                _fail_early_log(str(exc))
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            selected_ids = configured_ukey_ids(cfg)
+            station_mode = configured_station_mode(cfg)
         from spider_gd.infrastructure.hardware_provider import resolve_hardware_provider
 
         hw_provider = resolve_hardware_provider(service._ctx)
-        workbench_client = build_workbench_client(service._ctx)
+        workbench_client = None if personal_mode else build_workbench_client(service._ctx)
         wifi_iface = str(service._ctx.state_store.get_setting("wifiInterfaceName") or "").strip()
-        cfg["_scope_station_dir"] = bool(saved_profiles) and station_mode != "any_one"
+        cfg["_scope_station_dir"] = (not personal_mode) and bool(saved_profiles) and station_mode != "any_one"
         if saved_profiles or selected_ids:
             from spider_gd.infrastructure.hardware_provider import (
                 VirtualHardwareProvider,
@@ -3365,6 +3374,11 @@ def create_app(
             _sync_browser_download_dir()
         if "siteUrl" in kv:
             _sync_browser_target_origin()
+        if "autoScheduleEnabled" in kv or "runModePreset" in kv:
+            try:
+                await reload_schedule()
+            except Exception as exc:
+                logger.warning("切换运行模式/定时开关后刷新调度器失败: {}", exc)
         try:
             from spider_gd.app import build_alert_gateway
 
@@ -5965,6 +5979,176 @@ def create_app(
             "remote": result.response or {},
         }
 
+    # ---- 全局目录结构模板库与个人单机跑前环境快检 ----
+
+    @app.get("/api/directory-templates")
+    async def get_directory_templates() -> dict[str, Any]:
+        """返回全局目录结构模板库（内置 + 自定义）及默认模板 id。"""
+        from spider_gd.core.directory_templates import load_directory_templates
+
+        return load_directory_templates(service._ctx.state_store)
+
+    @app.put("/api/directory-templates")
+    async def put_directory_templates(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """保存用户自定义目录结构模板与默认模板 id。"""
+        from spider_gd.core.directory_templates import save_directory_templates
+
+        templates = payload.get("templates", [])
+        default_id = payload.get("defaultId")
+        try:
+            saved = save_directory_templates(
+                service._ctx.state_store,
+                templates,
+                default_id=str(default_id) if default_id is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"status": "ok", **saved}
+
+    @app.get("/api/preflight/personal-env")
+    async def personal_env_preflight() -> dict[str, Any]:
+        """个人单机模式执行前极速环境自检：目标站点网络连通、当前 WiFi 与本机 U-Key。"""
+        import socket as _socket
+        from urllib.parse import urlsplit as _urlsplit
+
+        from spider_gd.infrastructure.network.usb_devices import probe_ukeys
+        from spider_gd.infrastructure.network.wifi_connector import WifiConnector
+
+        def _run_probe() -> dict[str, Any]:
+            from spider_gd.infrastructure.hardware_provider import should_skip_physical_ukey_check
+
+            store = service._ctx.state_store
+            site_url = str(store.get_setting("siteUrl") or "").strip() or "https://pm.gd.csg.cn"
+            login_mode = (
+                str(store.get_setting("loginMode") or store.get_setting("authMode") or "cert")
+                .strip()
+                .lower()
+            )
+            wifi_iface = str(store.get_setting("wifiInterfaceName") or "").strip()
+            expected_ssid = str(store.get_setting("wifiSsid") or "").strip()
+
+            parsed = _urlsplit(site_url if "://" in site_url else f"https://{site_url}")
+            host = (parsed.hostname or "").strip()
+            port = parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
+
+            connector = WifiConnector()
+            current_ssid = ""
+            macos_wifi_note = ""
+            try:
+                current_ssid = (connector.current_ssid(wifi_iface) or "").strip()
+                if not current_ssid:
+                    mac_st = connector.macos_wifi_status(wifi_iface)
+                    if mac_st.get("connected"):
+                        dev_label = str(mac_st.get("interface") or wifi_iface or "en0")
+                        ip_label = str(mac_st.get("ip") or "")
+                        macos_wifi_note = (
+                            f"WiFi 已连接（{dev_label}"
+                            + (f" · {ip_label}" if ip_label else "")
+                            + "，macOS 隐藏 SSID）"
+                        )
+            except Exception:
+                current_ssid = ""
+
+            site_ok = False
+            site_err = ""
+            if host:
+                try:
+                    with _socket.create_connection((host, port), timeout=3.0):
+                        site_ok = True
+                except OSError as exc:
+                    site_err = str(exc)
+
+            checks: list[dict[str, Any]] = []
+            # 1. 网络 / 随身 WiFi 与站点连通
+            ssid_note = (
+                f"当前 WiFi：{current_ssid}"
+                if current_ssid
+                else (macos_wifi_note or "当前未检测到无线 WiFi（可能为网线或未连接）")
+            )
+            if site_ok:
+                net_status = "ok"
+                net_hint = ""
+                if expected_ssid and current_ssid and current_ssid != expected_ssid:
+                    net_status = "warn"
+                    net_hint = f"目标站点可达，但当前 WiFi「{current_ssid}」与站点设置的「{expected_ssid}」不一致，请确认是否目标场站网络"
+                checks.append({
+                    "key": "network",
+                    "label": "网络与目标站点连通",
+                    "status": net_status,
+                    "detail": f"{host}:{port} 可达 · {ssid_note}",
+                    "hint": net_hint,
+                })
+            else:
+                checks.append({
+                    "key": "network",
+                    "label": "网络与目标站点连通",
+                    "status": "error",
+                    "detail": f"无法连接 {host}:{port} · {ssid_note}",
+                    "hint": (
+                        f"请先唤醒并连接随身 WiFi{f'（{expected_ssid}）' if expected_ssid else ''}，确认可访问目标交易网站后点击「重检」"
+                        + (f"（{site_err}）" if site_err else "")
+                    ),
+                })
+
+            # 2. U-Key 检测（账号密码模式或模拟测试站点跳过物理 U-Key 强校验）
+            ukey_count = 0
+            cert_count = 0
+            ukey_summary_text = ""
+            if login_mode in {"account", "password"} or should_skip_physical_ukey_check(service._ctx):
+                detail_msg = (
+                    "当前为账号密码登录模式，无需插入 U-Key"
+                    if login_mode in {"account", "password"}
+                    else "当前为模拟/免硬件测试站点，无需插入物理 U-Key"
+                )
+                checks.append({
+                    "key": "ukey",
+                    "label": "登录凭据 / U-Key",
+                    "status": "ok",
+                    "detail": detail_msg,
+                    "hint": "",
+                })
+            else:
+                probe = probe_ukeys()
+                ukeys = probe.get("ukeys") or []
+                certs = probe.get("certificates") or []
+                ukey_count = len(ukeys) if isinstance(ukeys, list) else 0
+                cert_count = len(certs) if isinstance(certs, list) else 0
+                ukey_summary_text = str(probe.get("summary") or "").strip()
+                if ukey_count > 0 or cert_count > 0:
+                    checks.append({
+                        "key": "ukey",
+                        "label": "U-Key 与数字证书",
+                        "status": "ok",
+                        "detail": ukey_summary_text or f"检测到 {ukey_count} 把 U-Key / {cert_count} 项证书",
+                        "hint": "",
+                    })
+                else:
+                    checks.append({
+                        "key": "ukey",
+                        "label": "U-Key 与数字证书",
+                        "status": "warn",
+                        "detail": ukey_summary_text or "未检测到已插入的 U-Key 或数字证书",
+                        "hint": "请确认 U-Key 已插紧且驱动正常运行；若浏览器内已有登录态或驱动型号特殊，也可选择「忽略并继续执行」",
+                    })
+
+            has_error = any(c["status"] == "error" for c in checks)
+            has_warn = any(c["status"] == "warn" for c in checks)
+            return {
+                "ok": not has_error and not has_warn,
+                "canAutoRun": not has_error and not has_warn,
+                "hasError": has_error,
+                "hasWarn": has_warn,
+                "siteUrl": site_url,
+                "siteHost": host,
+                "loginMode": login_mode,
+                "currentSsid": current_ssid,
+                "ukeyCount": ukey_count,
+                "certCount": cert_count,
+                "checks": checks,
+            }
+
+        return await asyncio.to_thread(_run_probe)
+
     # ---- 数据上传配置与执行 ----
 
     @app.get("/api/upload-profiles")
@@ -5990,13 +6174,24 @@ def create_app(
 
     @app.post("/api/upload-profiles/test-upload")
     async def test_upload_profile(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """向接口上传一个小测试文件，默认沿用双网卡配置的外网（网线或办公 WiFi）。"""
+        """向接口上传一个小测试文件；若配置指定了 WiFi 或网卡则按该链路实测。"""
         from spider_gd.app import prepare_public_wifi_connection
         from spider_gd.gateway.data_upload_flow import run_test_upload
+        from spider_gd.gateway.upload_profiles import resolve_submitted_profile
+        from spider_gd.infrastructure.hardware_lease import HardwareBusyError
 
+        interface_name = _upload_wifi_interface_name()
         try:
-            await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
-            return await run_test_upload(service._ctx.state_store, payload)
+            resolved = resolve_submitted_profile(service._ctx.state_store, payload)
+            if resolved.effective_network_mode() == "default":
+                await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
+            return await run_test_upload(
+                service._ctx.state_store,
+                payload,
+                interface_name=interface_name,
+            )
+        except HardwareBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -6045,7 +6240,11 @@ def create_app(
         interface_name = _upload_wifi_interface_name()
 
         async def _generate():
-            await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
+            from spider_gd.gateway.upload_profiles import get_profile
+
+            prof = get_profile(service._ctx.state_store, profile_id)
+            if prof is None or prof.effective_network_mode() == "default":
+                await asyncio.to_thread(prepare_public_wifi_connection, service._ctx)
             async for event in iter_upload_events(
                 service._ctx.state_store,
                 profile_id=profile_id,

@@ -1,16 +1,19 @@
-import { forwardRef, useEffect, useImperativeHandle, useState, type ReactNode } from 'react'
-import { Button, Card, Checkbox, Empty, Form, Input, Modal, Popconfirm, Select, Space, Tooltip, App as AntApp } from 'antd'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useState, type ReactNode } from 'react'
+import { AutoComplete, Button, Card, Checkbox, Empty, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Tooltip, App as AntApp } from 'antd'
 import {
   ApiOutlined,
   DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
+  GlobalOutlined,
   InfoCircleOutlined,
   LinkOutlined,
   PlusOutlined,
-  SaveOutlined
+  ReloadOutlined,
+  SaveOutlined,
+  WifiOutlined
 } from '@ant-design/icons'
-import { api, type UploadHeader, type UploadParam, type UploadProfile } from '../services/api'
+import { api, type UploadHeader, type UploadNetworkMode, type UploadParam, type UploadProfile } from '../services/api'
 
 export interface UploadProfilesHandle {
   save: () => Promise<void>
@@ -42,10 +45,12 @@ function emptyDraft(): Draft {
     fileFieldName: 'file',
     headers: [],
     params: [],
+    networkMode: 'default',
     wifiSsid: '',
     wifiPassword: '',
     wifiPasswordSaved: false,
-    wifiInterface: ''
+    wifiInterface: '',
+    bindInterface: ''
   }
 }
 
@@ -72,12 +77,23 @@ function normalizeParam(raw: Partial<UploadParam> | null | undefined): UploadPar
   }
 }
 
+function resolveNetworkMode(raw: Partial<UploadProfile>): UploadNetworkMode {
+  if (raw.networkMode === 'wifi' || raw.networkMode === 'interface' || raw.networkMode === 'default') {
+    return raw.networkMode
+  }
+  if ((raw.wifiSsid || '').trim()) return 'wifi'
+  if ((raw.bindInterface || '').trim()) return 'interface'
+  return 'default'
+}
+
 function normalize(raw: UploadProfile): Draft {
   return {
     ...emptyDraft(),
     ...raw,
     remark: typeof raw.remark === 'string' ? raw.remark : '',
+    networkMode: resolveNetworkMode(raw),
     wifiPassword: '',
+    bindInterface: typeof raw.bindInterface === 'string' ? raw.bindInterface : '',
     fileFieldName: (raw.fileFieldName || 'file').trim() || 'file',
     headers: Array.isArray(raw.headers) ? raw.headers.map((item) => normalizeHeader(item)) : [],
     params: Array.isArray(raw.params) ? raw.params.map((item) => normalizeParam(item)) : []
@@ -85,16 +101,19 @@ function normalize(raw: UploadProfile): Draft {
 }
 
 function compact(row: Draft): Draft {
+  const mode = resolveNetworkMode(row)
   return {
     ...row,
     name: row.name.trim(),
     url: row.url.trim(),
     remark: (row.remark || '').trim(),
     fileFieldName: row.fileFieldName.trim(),
-    wifiSsid: '',
-    wifiPassword: '',
-    wifiPasswordSaved: false,
-    wifiInterface: '',
+    networkMode: mode,
+    wifiSsid: mode === 'wifi' ? (row.wifiSsid || '').trim() : '',
+    wifiPassword: mode === 'wifi' ? (row.wifiPassword || '') : '',
+    wifiPasswordSaved: mode === 'wifi' ? Boolean(row.wifiPasswordSaved) : false,
+    wifiInterface: mode === 'wifi' ? (row.wifiInterface || '').trim() : '',
+    bindInterface: mode === 'interface' ? (row.bindInterface || '').trim() : '',
     headers: row.headers
       .map((item) => ({ ...item, name: item.name.trim() }))
       .filter((item) => item.name || item.value.trim()),
@@ -134,7 +153,27 @@ function validateDraft(row: Draft): string | null {
     paramKeys.add(key)
     if (param.in === 'form' && param.name === field) return `表单参数「${param.name}」与文件字段名冲突`
   }
+  const mode = resolveNetworkMode(row)
+  if (mode === 'wifi' && !(row.wifiSsid || '').trim()) {
+    return `上传配置「${name}」已选择切换 WiFi，请填写或选择 WiFi 名称`
+  }
+  if (mode === 'interface' && !(row.bindInterface || '').trim()) {
+    return `上传配置「${name}」已选择指定网卡，请选择一张本机网卡`
+  }
   return null
+}
+
+function networkSummary(row: Draft): string {
+  const mode = resolveNetworkMode(row)
+  if (mode === 'wifi') {
+    const ssid = (row.wifiSsid || '').trim()
+    const iface = (row.wifiInterface || '').trim()
+    return `切 WiFi：${ssid || '未填'}${iface ? `（${iface}）` : ''}`
+  }
+  if (mode === 'interface') {
+    return `指定网卡：${(row.bindInterface || '').trim() || '未选'}`
+  }
+  return '默认网络（沿用系统/双网卡外网）'
 }
 
 function requestSummary(row: Draft): string {
@@ -248,10 +287,55 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
   const [rows, setRows] = useState<Draft[]>([])
   const [editor, setEditor] = useState<Draft | null>(null)
   const [testingUploadId, setTestingUploadId] = useState('')
+  const [testingWifi, setTestingWifi] = useState(false)
+  const [interfaces, setInterfaces] = useState<Array<{ name: string; desc: string; status: string; index: number }>>([])
+  const [interfacesLoading, setInterfacesLoading] = useState(false)
+  const [wifiOptions, setWifiOptions] = useState<Array<{ value: string; label: string }>>([])
+  const [wifiScanning, setWifiScanning] = useState(false)
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState(false)
+
+  const refreshInterfaces = useCallback(async (toast = false): Promise<void> => {
+    setInterfacesLoading(true)
+    try {
+      const res = await api.listInterfaces()
+      setInterfaces(res.interfaces || [])
+      if (toast) message.success(`已检测到 ${(res.interfaces || []).length} 张本机网卡`)
+    } catch (err: unknown) {
+      if (toast) message.warning(err instanceof Error ? err.message : '读取网卡列表失败')
+    } finally {
+      setInterfacesLoading(false)
+    }
+  }, [message])
+
+  const refreshWifiList = useCallback(async (ifaceName = '', forceScan = false): Promise<void> => {
+    setWifiScanning(true)
+    try {
+      const res = await api.listWifiNetworks(ifaceName, { realOnly: true, forceScan })
+      const opts = (res.networks || [])
+        .map((n) => ({
+          value: n.ssid,
+          label: `${n.ssid}${n.current ? '（当前已连）' : ''}${n.signal ? ` · ${n.signal}` : ''}`
+        }))
+        .filter((o) => o.value)
+      setWifiOptions(opts)
+      if (forceScan) message.success(opts.length ? `扫描到 ${opts.length} 个附近 WiFi` : '未扫描到附近 WiFi，可手动输入')
+    } catch (err: unknown) {
+      if (forceScan) message.warning(err instanceof Error ? err.message : '扫描 WiFi 失败')
+    } finally {
+      setWifiScanning(false)
+    }
+  }, [message])
+
+  useEffect(() => {
+    if (!editor) return
+    const mode = resolveNetworkMode(editor)
+    if ((mode === 'interface' || mode === 'wifi') && interfaces.length === 0 && !interfacesLoading) {
+      void refreshInterfaces(false)
+    }
+  }, [editor, interfaces.length, interfacesLoading, refreshInterfaces])
 
   useEffect(() => {
     if (!open) {
@@ -369,12 +453,31 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
     setTestingUploadId(profile.id)
     try {
       const res = await api.testUploadProfile({ profile: next })
-      if (res.ok) message.success(res.message || '测试上传成功')
+      const extra = [res.wifiMessage, res.restoreMessage].filter(Boolean).join('；')
+      if (res.ok) message.success(extra ? `${res.message || '测试上传成功'}（${extra}）` : (res.message || '测试上传成功'))
       else message.error(res.message || '测试上传失败')
     } catch (error: unknown) {
       message.error('测试上传失败: ' + (error instanceof Error ? error.message : String(error)))
     } finally {
       setTestingUploadId('')
+    }
+  }
+
+  const testWifi = async (profile: Draft): Promise<void> => {
+    const next = compact(profile)
+    if (!(next.wifiSsid || '').trim()) {
+      message.warning('请先填写或选择目标 WiFi 名称')
+      return
+    }
+    setTestingWifi(true)
+    try {
+      const res = await api.testUploadWifi({ profile: next })
+      if (res.ok) message.success(res.message || 'WiFi 切换测试成功')
+      else message.error(res.message || 'WiFi 切换测试失败')
+    } catch (error: unknown) {
+      message.error('WiFi 切换测试失败: ' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setTestingWifi(false)
     }
   }
 
@@ -541,6 +644,12 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
                   />
                   <InfoLine icon={<ApiOutlined />} label="请求" title={summary} value={summary} />
                   <InfoLine
+                    icon={resolveNetworkMode(row) === 'wifi' ? <WifiOutlined /> : <GlobalOutlined />}
+                    label="网络"
+                    title={networkSummary(row)}
+                    value={networkSummary(row)}
+                  />
+                  <InfoLine
                     icon={<FileTextOutlined />}
                     label="备注"
                     title={remark || undefined}
@@ -589,6 +698,15 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
               >
                 测试上传
               </Button>
+              {editor && resolveNetworkMode(editor) === 'wifi' && (
+                <Button
+                  icon={<WifiOutlined />}
+                  loading={testingWifi}
+                  onClick={() => { void testWifi(editor) }}
+                >
+                  测试切换 WiFi
+                </Button>
+              )}
             </Space>
             <Space>
               <Button onClick={closeEditor}>取消</Button>
@@ -776,6 +894,129 @@ const UploadProfilesPanel = forwardRef<UploadProfilesHandle, { open: boolean; pa
                     </div>
                   ))}
                 </div>
+              )}
+            </div>
+
+            <div style={{ background: 'var(--app-surface-subtle, #f8fafc)', border: '1px solid var(--app-border-subtle, #eceee9)', borderRadius: 10, padding: '12px 16px 6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+                <SectionLabel tip="默认沿用系统/双网卡外网链路；如需上传至专属 WiFi 或内网网线接口，可在此按目标单独配置">网络链路（可选）</SectionLabel>
+                <Segmented<UploadNetworkMode>
+                  size="small"
+                  value={resolveNetworkMode(editor)}
+                  onChange={(val) => patchEditor({ networkMode: val })}
+                  options={[
+                    { value: 'default', label: '默认网络' },
+                    { value: 'wifi', label: '切换 WiFi' },
+                    { value: 'interface', label: '指定网卡（网线/内网）' }
+                  ]}
+                />
+              </div>
+
+              {resolveNetworkMode(editor) === 'default' && (
+                <div style={{ fontSize: 12, color: '#64748b', paddingBottom: 8 }}>
+                  不干预网络切换，直接沿用当前系统默认路由或「双网卡分流」配置的外网链路上传。
+                </div>
+              )}
+
+              {resolveNetworkMode(editor) === 'wifi' && (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                    <Form.Item label="目标 WiFi 名（SSID）" required style={{ marginBottom: 10 }}>
+                      <Space.Compact style={{ width: '100%' }}>
+                        <AutoComplete
+                          allowClear
+                          style={{ flex: 1, minWidth: 0 }}
+                          value={editor.wifiSsid}
+                          options={wifiOptions}
+                          placeholder={wifiScanning ? '扫描中…' : '选择或输入 WiFi 名称'}
+                          onFocus={() => {
+                            if (!wifiScanning && wifiOptions.length === 0) {
+                              void refreshWifiList(editor.wifiInterface || '', false)
+                            }
+                          }}
+                          onChange={(val) => patchEditor({ wifiSsid: val })}
+                        />
+                        <Tooltip title="扫描附近 WiFi">
+                          <Button
+                            icon={<ReloadOutlined spin={wifiScanning} />}
+                            onClick={() => { void refreshWifiList(editor.wifiInterface || '', true) }}
+                          />
+                        </Tooltip>
+                      </Space.Compact>
+                    </Form.Item>
+                    <Form.Item
+                      label="WiFi 密码（可选）"
+                      style={{ marginBottom: 10 }}
+                      extra={editor.wifiPasswordSaved ? '已加密保存，留空保持原密码' : undefined}
+                    >
+                      <Input.Password
+                        value={editor.wifiPassword}
+                        placeholder={editor.wifiPasswordSaved ? '已保存，留空保持' : '开放网络或系统已记住可留空'}
+                        visibilityToggle={false}
+                        autoComplete="new-password"
+                        onChange={(event) => patchEditor({ wifiPassword: event.target.value })}
+                      />
+                    </Form.Item>
+                  </div>
+                  <Form.Item
+                    label="无线网卡（可选）"
+                    style={{ marginBottom: 8 }}
+                    extra="留空自动使用系统配置的无线网卡；上传前自动切过去，传完自动切回原 WiFi"
+                  >
+                    <Space.Compact style={{ width: '100%' }}>
+                      <Select
+                        allowClear
+                        showSearch
+                        loading={interfacesLoading}
+                        value={editor.wifiInterface || undefined}
+                        placeholder="自动选择无线网卡（可选）"
+                        style={{ flex: 1, minWidth: 0 }}
+                        options={interfaces.map((it) => ({
+                          value: it.name,
+                          label: `${it.name}${it.status ? ` [${it.status}]` : ''}${it.desc && it.desc !== it.name ? ` · ${it.desc}` : ''}`
+                        }))}
+                        onChange={(val) => patchEditor({ wifiInterface: val || '' })}
+                      />
+                      <Tooltip title="刷新本机网卡">
+                        <Button
+                          icon={<ReloadOutlined spin={interfacesLoading} />}
+                          onClick={() => { void refreshInterfaces(true) }}
+                        />
+                      </Tooltip>
+                    </Space.Compact>
+                  </Form.Item>
+                </>
+              )}
+
+              {resolveNetworkMode(editor) === 'interface' && (
+                <Form.Item
+                  label="指定上传网卡（网线 / 内网接口）"
+                  required
+                  style={{ marginBottom: 8 }}
+                  extra="同网段直连绑定该网卡源 IP 发送；跨网段内网目标将优先走该网卡 DNS 并仅补目标 /32 精准路由（不动默认路由）"
+                >
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Select
+                      allowClear
+                      showSearch
+                      loading={interfacesLoading}
+                      value={editor.bindInterface || undefined}
+                      placeholder="选择有线/内网网卡（例如：以太网）"
+                      style={{ flex: 1, minWidth: 0 }}
+                      options={interfaces.map((it) => ({
+                        value: it.name,
+                        label: `${it.name}${it.status ? ` [${it.status}]` : ''}${it.desc && it.desc !== it.name ? ` · ${it.desc}` : ''}`
+                      }))}
+                      onChange={(val) => patchEditor({ bindInterface: val || '' })}
+                    />
+                    <Tooltip title="刷新本机网卡">
+                      <Button
+                        icon={<ReloadOutlined spin={interfacesLoading} />}
+                        onClick={() => { void refreshInterfaces(true) }}
+                      />
+                    </Tooltip>
+                  </Space.Compact>
+                </Form.Item>
               )}
             </div>
           </Form>
