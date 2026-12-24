@@ -55,6 +55,39 @@
   font-weight: 600;
 }
 
+.overview-scope-pct {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  margin-left: -1px;
+}
+
+.overview-scope-btn.active .overview-scope-pct {
+  color: var(--app-primary, #1f5fff);
+}
+
+/* Codex / Apple 风格环形额度仪表盘 */
+.overview-quota-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.overview-quota-ring svg {
+  display: block;
+}
+
+.overview-quota-track {
+  stroke: rgba(15, 23, 42, 0.13);
+}
+
+.overview-quota-arc {
+  transition: stroke-dashoffset 0.4s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.2s;
+}
+
 .overview-scope-sep {
   width: 1px;
   height: 16px;
@@ -332,6 +365,7 @@
   font-weight: 500;
   color: #64748b;
   line-height: 1.25;
+  font-variant-numeric: tabular-nums;
 }
 
 .overview-ind-wrap {
@@ -372,7 +406,7 @@
   color: #9ca3af;
   font-size: 12px;
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.72;
   transition: opacity 0.14s, background 0.14s, color 0.14s;
 }
 
@@ -382,6 +416,7 @@
 }
 
 .overview-ind-rule-btn:hover {
+  opacity: 1;
   background: rgba(37, 99, 235, 0.1);
   color: #2563eb;
 }
@@ -390,6 +425,15 @@
   opacity: 1;
   color: #2563eb;
   background: rgba(37, 99, 235, 0.08);
+}
+
+:root[data-theme='dark'] .overview-ind-rule-btn {
+  color: #64748b;
+}
+
+:root[data-theme='dark'] .overview-ind-rule-btn:hover {
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.14);
 }
 
 :root[data-theme='dark'] .overview-ind-rule-btn.active {
@@ -402,6 +446,8 @@
   color: #8c929a;
   background: #f3f4f1;
   padding: 0 5px;
+  min-width: 28px;
+  text-align: center;
   border-radius: 4px;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -991,136 +1037,18 @@
   cursor: pointer;
 }
 
-/* 维护范围与本机到位进度总览条 */
-.overview-retention-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 10px;
-  flex-shrink: 0;
+/* 暗色主题：顶部 Codex 额度环 & 打包树 */
+:root[data-theme='dark'] .overview-quota-track {
+  stroke: rgba(226, 232, 240, 0.16);
 }
 
-.overview-ret-card {
-  background: var(--app-surface, #ffffff);
-  border: 1px solid var(--app-border, #e7e8e3);
-  border-radius: 10px;
-  padding: 8px 14px 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition: border-color 0.14s, box-shadow 0.14s;
+:root[data-theme='dark'] .overview-scope-pct {
+  color: #94a3b8;
 }
 
-.overview-ret-card.is-public {
-  background: var(--app-primary-soft, #f8faff);
-  border-color: var(--app-primary-border, #e4ecfb);
-}
-
-.overview-ret-card.is-private {
-  background: var(--app-success-soft, #f6fbf8);
-  border-color: var(--app-success-border, #e0efe6);
-}
-
-.overview-ret-card.is-clickable {
-  cursor: pointer;
-}
-
-.overview-ret-card.is-clickable:hover {
-  border-color: var(--app-primary, #1f5fff);
-  box-shadow: 0 2px 10px rgba(31, 95, 255, 0.08);
-}
-
-.overview-ret-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.overview-ret-title-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.overview-ret-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.overview-ret-dot.is-public { background: var(--app-primary, #1f5fff); }
-.overview-ret-dot.is-private { background: #10b981; }
-
-.overview-ret-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--app-text, #1a1d21);
-  white-space: nowrap;
-}
-
-.overview-ret-range {
-  font-size: 12px;
-  color: var(--app-text-muted, #6b7280);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.overview-ret-stats {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-ret-subnote {
-  font-size: 11.5px;
-  color: var(--app-text-muted, #6b7280);
-}
-
-.overview-ret-pct {
-  font-size: 13px;
-  color: var(--app-text, #1a1d21);
-}
-
-.overview-ret-ratio {
-  font-size: 12px;
-  color: var(--app-text-muted, #6b7280);
-}
-
-.overview-ret-pill {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  line-height: 1.5;
-}
-.overview-ret-pill.ok {
-  background: rgba(16, 185, 129, 0.14);
-  color: #047857;
-}
-.overview-ret-pill.warn {
-  background: rgba(245, 158, 11, 0.15);
-  color: #b45309;
-}
-.overview-ret-pill.err {
-  background: rgba(239, 68, 68, 0.13);
-  color: #b91c1c;
-}
-
-.overview-ret-track {
-  width: 100%;
-  height: 5px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.08);
-  overflow: hidden;
-}
-
-.overview-ret-fill {
-  height: 100%;
-  border-radius: 999px;
-  transition: width 0.25s ease-out;
+:root[data-theme='dark'] .overview-pack-tree-badge {
+  color: #94a3b8;
+  background: rgba(226, 232, 240, 0.1);
 }
 
 /* 打包下载目录结构弹窗与实时树形预览 */

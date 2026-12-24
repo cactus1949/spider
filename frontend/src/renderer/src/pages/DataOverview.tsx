@@ -78,6 +78,75 @@ interface FlatVisibleRow {
   row: OverviewRow
 }
 
+interface ScopeRetentionStat {
+  retentionDays: number
+  startDate: string
+  endDate: string
+  ok: number
+  total: number
+  miss: number
+  incomplete: number
+  gaps: number
+  pct: number
+  isPublic: boolean
+}
+
+function quotaColor(stat: Pick<ScopeRetentionStat, 'pct' | 'gaps' | 'miss' | 'total'>): string {
+  if (stat.total <= 0) return '#94a3b8'
+  if (stat.gaps === 0) return '#10B981'
+  if (stat.miss > 0 && stat.pct < 75) return '#ef4444'
+  if (stat.miss > 0) return '#f59e0b'
+  return stat.pct >= 90 ? '#2563eb' : '#f59e0b'
+}
+
+function QuotaRing({
+  pct,
+  size = 16,
+  stroke = 2.4,
+  color = '#10B981'
+}: {
+  pct: number
+  size?: number
+  stroke?: number
+  color?: string
+}): JSX.Element {
+  const clamped = Math.max(0, Math.min(100, pct))
+  const r = (size - stroke) / 2
+  const c = 2 * Math.PI * r
+  const offset = c * (1 - clamped / 100)
+  return (
+    <span
+      className="overview-quota-ring"
+      style={{ width: size, height: size }}
+      aria-hidden="true"
+    >
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <circle
+          className="overview-quota-track"
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          fill="none"
+          strokeWidth={stroke}
+        />
+        <circle
+          className="overview-quota-arc"
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          fill="none"
+          stroke={color}
+          strokeWidth={stroke}
+          strokeDasharray={c}
+          strokeDashoffset={offset}
+          strokeLinecap="round"
+          transform={`rotate(-90 ${size / 2} ${size / 2})`}
+        />
+      </svg>
+    </span>
+  )
+}
+
 const CELL_STEP: Record<Density, number> = {
   compact: 21.5,
   normal: 27,
@@ -1170,6 +1239,99 @@ export default function DataOverview(): JSX.Element {
 
   const totalColumns = (matrix?.dates.length || 0) + Math.max(0, monthGroups.length - 1) + 1
 
+  const retentionByScope = useMemo<Record<string, ScopeRetentionStat>>(() => {
+    const map: Record<string, ScopeRetentionStat> = {}
+    const items = builtinStatusResp?.items || {}
+    const pub = items.builtin_public
+    const pri = items.builtin_private
+    if (pub) {
+      map.public = {
+        retentionDays: pub.retention_days || 30,
+        startDate: pub.start_date || '',
+        endDate: pub.end_date || '',
+        ok: pub.ok_cells,
+        total: pub.total_cells,
+        miss: pub.missing_cells,
+        incomplete: pub.incomplete_cells,
+        gaps: pub.total_gaps,
+        pct: pub.total_cells > 0 ? pub.fill_rate_pct : 100,
+        isPublic: true
+      }
+    }
+    if (pri) {
+      for (const s of pri.scopes || []) {
+        const pct = s.total > 0 ? Math.round((s.ok * 1000) / s.total) / 10 : 100
+        map[s.scope_id] = {
+          retentionDays: pri.retention_days || 60,
+          startDate: pri.start_date || '',
+          endDate: pri.end_date || '',
+          ok: s.ok,
+          total: s.total,
+          miss: s.miss,
+          incomplete: s.incomplete,
+          gaps: s.gaps,
+          pct,
+          isPublic: false
+        }
+      }
+      map.__private_all = {
+        retentionDays: pri.retention_days || 60,
+        startDate: pri.start_date || '',
+        endDate: pri.end_date || '',
+        ok: pri.ok_cells,
+        total: pri.total_cells,
+        miss: pri.missing_cells,
+        incomplete: pri.incomplete_cells,
+        gaps: pri.total_gaps,
+        pct: pri.total_cells > 0 ? pri.fill_rate_pct : 100,
+        isPublic: false
+      }
+    }
+    if (pub || pri) {
+      const ok = (pub?.ok_cells || 0) + (pri?.ok_cells || 0)
+      const total = (pub?.total_cells || 0) + (pri?.total_cells || 0)
+      const miss = (pub?.missing_cells || 0) + (pri?.missing_cells || 0)
+      const incomplete = (pub?.incomplete_cells || 0) + (pri?.incomplete_cells || 0)
+      const gaps = (pub?.total_gaps || 0) + (pri?.total_gaps || 0)
+      const starts = [pub?.start_date, pri?.start_date].filter((x): x is string => Boolean(x)).sort()
+      const ends = [pub?.end_date, pri?.end_date].filter((x): x is string => Boolean(x)).sort()
+      map.all_all = {
+        retentionDays: Math.max(pub?.retention_days || 0, pri?.retention_days || 0) || 30,
+        startDate: starts[0] || '',
+        endDate: ends[ends.length - 1] || '',
+        ok,
+        total,
+        miss,
+        incomplete,
+        gaps,
+        pct: total > 0 ? Math.round((ok * 1000) / total) / 10 : 100,
+        isPublic: false
+      }
+    }
+    return map
+  }, [builtinStatusResp])
+
+  const renderRetentionTooltip = (label: string, stat?: ScopeRetentionStat): JSX.Element => {
+    if (!stat) return <span>{label}</span>
+    const isFull = stat.gaps === 0 && stat.total > 0
+    return (
+      <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+        <div style={{ fontWeight: 600 }}>
+          {label} · 维护范围 {stat.startDate.slice(5)} ～ {stat.endDate.slice(5)}（近 {stat.retentionDays} 天）
+        </div>
+        <div>
+          本机到位 <strong>{stat.ok}/{stat.total}</strong>（{stat.pct}%）
+          {isFull ? ' · 已全满' : ` · 待补 ${stat.gaps}`}
+        </div>
+        {!isFull && (
+          <div style={{ opacity: 0.85 }}>
+            缺失 {stat.miss} · 空表/残缺 {stat.incomplete}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const statusLabel = (s: OverviewCell['status']): string => {
     if (s === 'ok') return '完整到位'
     if (s === 'partial') return '部分有数（缺 Sheet 或缺列）'
@@ -1185,24 +1347,33 @@ export default function DataOverview(): JSX.Element {
       <div className="overview-toolbar">
         <div className="overview-scopes">
           {(matrix?.scopes.length || 0) > 1 && (() => {
+            const allRet = retentionByScope.all_all
             const allStats = Object.values(todayOverview.scopeStats)
             const hasMiss = allStats.some((s) => s.miss > 0)
             const hasPart = allStats.some((s) => s.part > 0)
             const allLvl: 'err' | 'warn' | 'ok' = hasMiss ? 'err' : hasPart ? 'warn' : 'ok'
+            const ringCol = allRet ? quotaColor(allRet) : '#10B981'
+            const pctStr = allRet && allRet.total > 0 ? `${Math.round(allRet.pct)}%` : ''
             return (
               <>
-                <button
-                  type="button"
-                  title={`全部总览 · 今日到位 ${todayOverview.ok}/${todayOverview.total}`}
-                  className={`overview-scope-btn${!onlyTodayIssues && currentScope === 'all_all' ? ' active' : ''}`}
-                  onClick={() => {
-                    setOnlyTodayIssues(false)
-                    setCurrentScope('all_all')
-                  }}
-                >
-                  <i className={`overview-dot ${allLvl}`} />
-                  全部总览
-                </button>
+                <Tooltip title={allRet ? renderRetentionTooltip('全部总览', allRet) : `全部总览 · 今日到位 ${todayOverview.ok}/${todayOverview.total}`} placement="bottom">
+                  <button
+                    type="button"
+                    className={`overview-scope-btn${!onlyTodayIssues && currentScope === 'all_all' ? ' active' : ''}`}
+                    onClick={() => {
+                      setOnlyTodayIssues(false)
+                      setCurrentScope('all_all')
+                    }}
+                  >
+                    {allRet ? (
+                      <QuotaRing pct={allRet.pct} size={16} stroke={2.4} color={ringCol} />
+                    ) : (
+                      <i className={`overview-dot ${allLvl}`} />
+                    )}
+                    <span>全部总览</span>
+                    {pctStr && <span className="overview-scope-pct" style={{ color: allRet?.gaps === 0 ? '#059669' : undefined }}>{pctStr}</span>}
+                  </button>
+                </Tooltip>
                 <span className="overview-scope-sep" />
               </>
             )
@@ -1212,24 +1383,33 @@ export default function DataOverview(): JSX.Element {
             const needSep = prev && prev.kind !== sc.kind
             const st = todayOverview.scopeStats[sc.id]
             const lvl: 'err' | 'warn' | 'ok' = st?.miss ? 'err' : st?.part ? 'warn' : 'ok'
-            const tipText = st
+            const scRet = retentionByScope[sc.id]
+            const ringCol = scRet ? quotaColor(scRet) : '#10B981'
+            const pctStr = scRet && scRet.total > 0 ? `${Math.round(scRet.pct)}%` : ''
+            const fallbackTip = st
               ? `今日到位 ${st.ok}/${st.total}${st.miss ? ` · 缺 ${st.miss}` : ''}${st.part ? ` · 空/残 ${st.part}` : ''}`
               : sc.name
             return (
               <span key={sc.id} style={{ display: 'inline-flex', alignItems: 'center' }}>
                 {needSep && <span className="overview-scope-sep" />}
-                <button
-                  type="button"
-                  title={tipText}
-                  className={`overview-scope-btn${!onlyTodayIssues && currentScope === sc.id ? ' active' : ''}`}
-                  onClick={() => {
-                    setOnlyTodayIssues(false)
-                    setCurrentScope(sc.id)
-                  }}
-                >
-                  <i className={`overview-dot ${lvl}`} />
-                  {sc.name}
-                </button>
+                <Tooltip title={scRet ? renderRetentionTooltip(sc.name, scRet) : fallbackTip} placement="bottom">
+                  <button
+                    type="button"
+                    className={`overview-scope-btn${!onlyTodayIssues && currentScope === sc.id ? ' active' : ''}`}
+                    onClick={() => {
+                      setOnlyTodayIssues(false)
+                      setCurrentScope(sc.id)
+                    }}
+                  >
+                    {scRet ? (
+                      <QuotaRing pct={scRet.pct} size={16} stroke={2.4} color={ringCol} />
+                    ) : (
+                      <i className={`overview-dot ${lvl}`} />
+                    )}
+                    <span>{sc.name}</span>
+                    {pctStr && <span className="overview-scope-pct" style={{ color: scRet?.gaps === 0 ? '#059669' : undefined }}>{pctStr}</span>}
+                  </button>
+                </Tooltip>
               </span>
             )
           })}
@@ -1269,219 +1449,6 @@ export default function DataOverview(): JSX.Element {
           }
         />
       )}
-
-      {/* 维护范围与本机到位进度总览条（一眼看清保留期边界与到位率） */}
-      {(() => {
-        const items = builtinStatusResp?.items || {}
-        const pubPlan = items.builtin_public
-        const privPlan = items.builtin_private
-        if (!pubPlan && !privPlan) return null
-
-        type RetCardData = {
-          key: string
-          title: string
-          tone: 'public' | 'private'
-          retentionDays: number
-          startDate: string
-          endDate: string
-          ok: number
-          total: number
-          miss: number
-          incomplete: number
-          gaps: number
-          pct: number
-          subNote?: string
-          tooltip: JSX.Element
-          onClick?: () => void
-        }
-
-        const cards: RetCardData[] = []
-        const makeRangeStr = (s: string, e: string): string =>
-          s && e ? `${s.slice(5)} ～ ${e.slice(5)}` : ''
-
-        if (pubPlan && (currentScope === 'all_all' || currentScope === 'public')) {
-          const pct = pubPlan.total_cells > 0 ? pubPlan.fill_rate_pct : 100
-          cards.push({
-            key: 'pub',
-            title: '公有维护',
-            tone: 'public',
-            retentionDays: pubPlan.retention_days || 30,
-            startDate: pubPlan.start_date,
-            endDate: pubPlan.end_date,
-            ok: pubPlan.ok_cells,
-            total: pubPlan.total_cells,
-            miss: pubPlan.missing_cells,
-            incomplete: pubPlan.incomplete_cells,
-            gaps: pubPlan.total_gaps,
-            pct,
-            tooltip: (
-              <div style={{ fontSize: 12, lineHeight: 1.65 }}>
-                <div style={{ fontWeight: 600 }}>
-                  公有数据维护范围：{pubPlan.start_date} ～ {pubPlan.end_date}（近 {pubPlan.retention_days || 30} 天）
-                </div>
-                <div>
-                  本机完整 <strong>{pubPlan.ok_cells}/{pubPlan.total_cells}</strong>（{pct}%）
-                  {pubPlan.total_gaps === 0 ? ' · 已全满' : ` · 待补 ${pubPlan.total_gaps}`}
-                </div>
-                <div style={{ opacity: 0.85 }}>
-                  缺失 {pubPlan.missing_cells} · 空表/残缺 {pubPlan.incomplete_cells}
-                </div>
-              </div>
-            ),
-            onClick: currentScope === 'all_all'
-              ? () => {
-                  setOnlyTodayIssues(false)
-                  setCurrentScope('public')
-                }
-              : undefined
-          })
-        }
-
-        if (privPlan && (currentScope === 'all_all' || currentScope !== 'public')) {
-          const scopeList = privPlan.scopes || []
-          if (currentScope !== 'all_all' && currentScope !== 'public') {
-            const st = scopeList.find((s) => s.scope_id === currentScope)
-            if (st) {
-              const pct = st.total > 0 ? Math.round((st.ok * 1000) / st.total) / 10 : 100
-              cards.push({
-                key: `st:${st.scope_id}`,
-                title: `${st.scope_name} 维护`,
-                tone: 'private',
-                retentionDays: privPlan.retention_days || 60,
-                startDate: privPlan.start_date,
-                endDate: privPlan.end_date,
-                ok: st.ok,
-                total: st.total,
-                miss: st.miss,
-                incomplete: st.incomplete,
-                gaps: st.gaps,
-                pct,
-                subNote: scopeList.length > 1
-                  ? `全 ${scopeList.length} 站合计 ${privPlan.ok_cells}/${privPlan.total_cells}（${privPlan.fill_rate_pct}%）`
-                  : undefined,
-                tooltip: (
-                  <div style={{ fontSize: 12, lineHeight: 1.65 }}>
-                    <div style={{ fontWeight: 600 }}>
-                      {st.scope_name} 维护范围：{privPlan.start_date} ～ {privPlan.end_date}（近 {privPlan.retention_days || 60} 天）
-                    </div>
-                    <div>
-                      本机完整 <strong>{st.ok}/{st.total}</strong>（{pct}%）
-                      {st.gaps === 0 ? ' · 已全满' : ` · 待补 ${st.gaps}`}
-                    </div>
-                    <div style={{ opacity: 0.85 }}>
-                      缺失 {st.miss} · 空表/残缺 {st.incomplete}
-                    </div>
-                  </div>
-                )
-              })
-            }
-          } else {
-            const pct = privPlan.total_cells > 0 ? privPlan.fill_rate_pct : 100
-            cards.push({
-              key: 'pri',
-              title: scopeList.length > 1 ? `私有维护（${scopeList.length} 站）` : '私有维护',
-              tone: 'private',
-              retentionDays: privPlan.retention_days || 60,
-              startDate: privPlan.start_date,
-              endDate: privPlan.end_date,
-              ok: privPlan.ok_cells,
-              total: privPlan.total_cells,
-              miss: privPlan.missing_cells,
-              incomplete: privPlan.incomplete_cells,
-              gaps: privPlan.total_gaps,
-              pct,
-              tooltip: (
-                <div style={{ fontSize: 12, lineHeight: 1.65 }}>
-                  <div style={{ fontWeight: 600 }}>
-                    私有场站维护范围：{privPlan.start_date} ～ {privPlan.end_date}（近 {privPlan.retention_days || 60} 天）
-                  </div>
-                  <div>
-                    本机完整 <strong>{privPlan.ok_cells}/{privPlan.total_cells}</strong>（{pct}%）
-                    {privPlan.total_gaps === 0 ? ' · 已全满' : ` · 待补 ${privPlan.total_gaps}`}
-                  </div>
-                  <div style={{ opacity: 0.85 }}>
-                    缺失 {privPlan.missing_cells} · 空表/残缺 {privPlan.incomplete_cells}
-                  </div>
-                  {scopeList.length > 1 && (
-                    <div style={{ marginTop: 4, borderTop: '1px solid rgba(255,255,255,0.16)', paddingTop: 4 }}>
-                      {scopeList.map((s) => (
-                        <div key={s.scope_id}>
-                          {s.scope_name}：{s.ok}/{s.total}{s.gaps === 0 ? '（已满）' : `（缺 ${s.gaps}）`}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )
-            })
-          }
-        }
-
-        if (cards.length === 0) return null
-        return (
-          <div className="overview-retention-strip">
-            {cards.map((c) => {
-              const isFull = c.gaps === 0 && c.total > 0
-              const fillColor = isFull
-                ? '#10B981'
-                : c.tone === 'private'
-                  ? '#0ea5e9'
-                  : 'var(--app-primary, #1F5FFF)'
-              return (
-                <Tooltip key={c.key} title={c.tooltip} placement="bottom">
-                  <div
-                    className={`overview-ret-card is-${c.tone}${c.onClick ? ' is-clickable' : ''}`}
-                    onClick={c.onClick}
-                  >
-                    <div className="overview-ret-top">
-                      <div className="overview-ret-title-group">
-                        <span className={`overview-ret-dot is-${c.tone}`} />
-                        <span className="overview-ret-title">{c.title}</span>
-                        <span className="overview-ret-range">
-                          近 {c.retentionDays} 天（{makeRangeStr(c.startDate, c.endDate)}）
-                        </span>
-                      </div>
-                      <div className="overview-ret-stats">
-                        {c.subNote && <span className="overview-ret-subnote">{c.subNote}</span>}
-                        <strong className="overview-ret-pct" style={{ color: isFull ? '#059669' : undefined }}>
-                          {c.total > 0 ? `${c.pct}%` : '—'}
-                        </strong>
-                        <span className="overview-ret-ratio">
-                          {c.ok}/{c.total}
-                        </span>
-                        {c.total > 0 && (
-                          isFull ? (
-                            <span className="overview-ret-pill ok">已全满</span>
-                          ) : (
-                            <span className={`overview-ret-pill ${c.miss > 0 ? 'err' : 'warn'}`}>
-                              {c.miss > 0 ? `缺 ${c.miss}` : ''}{c.miss > 0 && c.incomplete > 0 ? ' · ' : ''}{c.incomplete > 0 ? `残 ${c.incomplete}` : ''}
-                            </span>
-                          )
-                        )}
-                      </div>
-                    </div>
-                    <div
-                      className="overview-ret-track"
-                      role="progressbar"
-                      aria-valuenow={Math.round(c.pct)}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
-                      <div
-                        className="overview-ret-fill"
-                        style={{
-                          width: `${c.total > 0 ? Math.max(c.pct, 2) : 0}%`,
-                          background: fillColor
-                        }}
-                      />
-                    </div>
-                  </div>
-                </Tooltip>
-              )
-            })}
-          </div>
-        )
-      })()}
 
       {/* 主热力矩阵卡片 */}
       <div className="overview-card">
@@ -1759,28 +1726,37 @@ export default function DataOverview(): JSX.Element {
                       )
                     }
                     if (currentScope === 'all_all') {
+                      const pubDays = retentionByScope.public?.retentionDays
+                      const priDays = retentionByScope.__private_all?.retentionDays
+                      const metaText = pubDays && priDays
+                        ? (pubDays === priDays ? `维护近 ${pubDays} 天 · 公有+${privateScopes.length}站` : `公有近${pubDays}天 · 私有近${priDays}天`)
+                        : `公有 + ${privateScopes.length} 场站`
                       return (
                         <div className="overview-corner-head">
                           <span className="overview-corner-title">全部总览</span>
-                          <span className="overview-corner-meta">公有 + {privateScopes.length} 场站</span>
+                          <span className="overview-corner-meta">{metaText}</span>
                         </div>
                       )
                     }
                     const sc = matrix?.scopes.find((s) => s.id === currentScope)
-                    const ret = sc?.retention_days
-                    const retText = ret ? `留 ${ret} 天` : '本地留存'
+                    const cornerStat = retentionByScope[currentScope]
+                    const ret = cornerStat?.retentionDays || sc?.retention_days
+                    const rangeSub = cornerStat?.startDate && cornerStat?.endDate
+                      ? ` · ${cornerStat.startDate.slice(5)}~${cornerStat.endDate.slice(5)}`
+                      : ''
+                    const retText = ret ? `近${ret}天${rangeSub}` : '本地留存'
                     if (currentScope === 'public') {
                       return (
                         <div className="overview-corner-head">
                           <span className="overview-corner-title is-public">公有指标</span>
-                          <span className="overview-corner-meta">外网上传 · {retText}</span>
+                          <span className="overview-corner-meta">{retText}</span>
                         </div>
                       )
                     }
                     return (
                       <div className="overview-corner-head">
                         <span className="overview-corner-title is-public">{sc?.name || '私有'}</span>
-                        <span className="overview-corner-meta">私有指标 · {retText}</span>
+                        <span className="overview-corner-meta">{retText}</span>
                       </div>
                     )
                   })()}
@@ -1805,7 +1781,7 @@ export default function DataOverview(): JSX.Element {
               {visibleGroups.length === 0 ? (
                 <tr>
                   <td colSpan={Math.max(2, totalColumns)} style={{ padding: 36, textAlign: 'center', color: '#8c929a' }}>
-                    当前还没有已配置的采集任务或本地数据文件，请先到「任务配置」新建任务或点击右上角刷新。
+                    当前还没有已配置的采集任务或本地数据文件，请先到「更多功能 → 任务配置」检查或点击右上角刷新。
                   </td>
                 </tr>
               ) : (
@@ -2398,13 +2374,14 @@ function FragmentScopeRows({
   ) => void
   onOpenRule: (row: OverviewRow) => void
 }): JSX.Element {
+  const isPub = scope.kind === 'public' || scope.id === 'public'
   return (
     <>
       {showGroupHeader && (
-        <tr className={`overview-group-row${scope.kind === 'public' || scope.id === 'public' ? ' is-public' : ' is-private'}`}>
+        <tr className={`overview-group-row${isPub ? ' is-public' : ''}`}>
           <td className="col-ind">
             <div className="overview-group-label">
-              {scope.kind === 'public' || scope.id === 'public' ? (
+              {isPub ? (
                 <span className="overview-group-badge is-public">公有</span>
               ) : (
                 <span className="overview-group-badge is-private">
@@ -2426,6 +2403,9 @@ function FragmentScopeRows({
               <div className="overview-ind-wrap">
                 <span className="overview-ind-name" title={row.name}>{row.name}</span>
                 <div className="overview-ind-right">
+                  <span className={`overview-ind-lag${isMonth ? ' month' : row.lag > 0 ? ' pos' : ''}`}>
+                    {formatOffsetLabel(row.lag, row.date_kind)}
+                  </span>
                   <Tooltip title={row.has_completeness_rule ? '已配置 Excel 体检规则（点击编辑）' : '配置 Excel 体检规则'}>
                     <button
                       type="button"
@@ -2439,9 +2419,6 @@ function FragmentScopeRows({
                       <FileSearchOutlined />
                     </button>
                   </Tooltip>
-                  <span className={`overview-ind-lag${isMonth ? ' month' : row.lag > 0 ? ' pos' : ''}`}>
-                    {formatOffsetLabel(row.lag, row.date_kind)}
-                  </span>
                 </div>
               </div>
             </td>
