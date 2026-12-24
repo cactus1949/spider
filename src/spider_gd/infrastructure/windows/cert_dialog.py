@@ -374,6 +374,8 @@ def _find_cert_dialog_hwnd() -> int:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
         user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -384,9 +386,13 @@ def _find_cert_dialog_hwnd() -> int:
         primary = 0
         fallback = 0
         enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
 
         def _cb(hwnd: int, _lparam: int) -> bool:
             nonlocal primary, fallback
+            if not user32.IsWindowVisible(hwnd):
+                return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
@@ -448,6 +454,9 @@ def _confirm_via_subprocess(keyword: str, *, timeout: float = 15.0) -> CertDialo
     隔离 ``uiautomationcore.dll`` COM 生命周期：即使底层驱动或 UIA 发生原生异常，
     也绝不会拖垮主采集后端（:8801）进程。
     """
+    import os
+    from pathlib import Path
+
     cmd = [
         sys.executable,
         "-m",
@@ -455,6 +464,11 @@ def _confirm_via_subprocess(keyword: str, *, timeout: float = 15.0) -> CertDialo
         "--keyword",
         keyword,
     ]
+    env = os.environ.copy()
+    src_root = str(Path(__file__).resolve().parents[3])
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_root not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
@@ -465,6 +479,7 @@ def _confirm_via_subprocess(keyword: str, *, timeout: float = 15.0) -> CertDialo
             errors="replace",
             timeout=timeout,
             creationflags=creationflags,
+            env=env,
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -656,6 +671,8 @@ def _read_win32_listview_rows(dialog_hwnd: int) -> list[CertDialogRow]:
 
         lv_hwnd = 0
         enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, enum_proc_type, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
 
         def _find_lv(ch: int, _lp: int) -> bool:
             nonlocal lv_hwnd

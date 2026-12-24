@@ -242,7 +242,14 @@ def _append_poi_row(ws, row: list[Any], *, trailing_blank: bool = True) -> None:
         ws.append(row)
 
 
-def _realistic_load_curve(rng: random.Random, count: int, base: float, amp: float) -> list[float]:
+def _realistic_load_curve(
+    rng: random.Random,
+    count: int,
+    base: float,
+    amp: float,
+    *,
+    allow_negative: bool = False,
+) -> list[float]:
     import math
 
     vals: list[float] = []
@@ -250,7 +257,8 @@ def _realistic_load_curve(rng: random.Random, count: int, base: float, amp: floa
         hour = i * (24.0 / count)
         # 典型日负荷双峰曲线（早高峰 10 点、晚高峰 19 点）
         wave = 0.65 * math.sin((hour - 6.0) / 24.0 * 2 * math.pi) + 0.35 * math.sin((hour - 15.0) / 12.0 * math.pi)
-        vals.append(round(max(0.0, base + amp * wave + rng.uniform(-amp * 0.08, amp * 0.08)), 2))
+        raw = base + amp * wave + rng.uniform(-amp * 0.08, amp * 0.08)
+        vals.append(round(raw if allow_negative else max(0.0, raw), 2))
     return vals
 
 
@@ -401,15 +409,18 @@ def _build_workflow_xlsx(kind: str, target_date: str, end_date: str, mode: str, 
         tag = m or "实际"
         ws.title = f"负荷{tag}信息({d})"[:31]
         ws.append(["类型", "通道名称", *slots_96])
-        for ch_name, base, amp in (
-            ("统调负荷(MW)", 112000, 18000),
-            ("省内A类电源(MW)", 21500, 2600),
-            ("省内B类电源(MW)", 62000, 9500),
-            ("地方电源出力(MW)", 8900, 1400),
-            ("西电东送电力(MW)", 23000, 3800),
-            ("粤港联络线(MW)", -1200, 250),
+        for ch_name, base, amp, allow_neg in (
+            ("统调负荷(MW)", 112000, 18000, False),
+            ("省内A类电源(MW)", 21500, 2600, False),
+            ("省内B类电源(MW)", 62000, 9500, False),
+            ("地方电源出力(MW)", 8900, 1400, False),
+            ("西电东送电力(MW)", 23000, 3800, False),
+            ("粤港联络线(MW)", -1200, 250, True),
         ):
-            _append_poi_row(ws, [tag, ch_name, *_realistic_load_curve(rng, 96, base, amp)])
+            _append_poi_row(
+                ws,
+                [tag, ch_name, *_realistic_load_curve(rng, 96, base, amp, allow_negative=allow_neg)],
+            )
 
         ws_local = wb.create_sheet(title=f"地方电{tag}信息({d})"[:31])
         ws_local.append(["类型", "通道名称", *slots_96])
@@ -628,6 +639,45 @@ async def portal_api_notices(keyword: str = "", page: int = 1, page_size: int = 
         "page": p,
         "page_size": ps,
         "items": filtered[start : start + ps],
+    }
+
+
+@app.post("/portal/xhr/sso-portal/portal/notice/list")
+async def portal_api_notice_list_compat(request: Request) -> dict[str, Any]:
+    """兼容生产运行日报 API 列表接口（供 action: download_notice_reports 演练）。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    page_num = max(1, int(payload.get("pageNum") or 1))
+    page_size = max(1, min(100, int(payload.get("pageSize") or 50)))
+    notice_type = int(payload.get("noticeTypeId") or 57)
+    all_items = _portal_notice_catalog(days=60)
+    total = len(all_items)
+    pages = max(1, (total + page_size - 1) // page_size)
+    start = (page_num - 1) * page_size
+    chunk = all_items[start : start + page_size]
+    out_list = [
+        {
+            "noticeId": item["date"],
+            "noticeTypeId": notice_type,
+            "noticeTitle": item["title"],
+            "publishTime": f"{item['publish_date']} 09:00:00",
+            "isTop": 0,
+        }
+        for item in chunk
+    ]
+    return {
+        "code": 200,
+        "data": {
+            "list": out_list,
+            "total": total,
+            "pages": pages,
+            "pageNum": page_num,
+            "pageSize": page_size,
+        },
     }
 
 

@@ -17,6 +17,7 @@ import contextlib
 import json
 import re
 import sys
+import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -991,6 +992,7 @@ def create_app(
                 errors.append(f"{name}: {exc}")
 
         if imported:
+            _invalidate_next_run_cache()
             try:
                 from spider_gd.app import reload_task_jobs_if_changed
                 from spider_gd.core.builtin_tasks import ensure_builtin_tasks
@@ -1052,6 +1054,7 @@ def create_app(
             except Exception as exc:
                 errors.append(f"{item.get('id', '?')}: {exc}")
         if imported:
+            _invalidate_next_run_cache()
             try:
                 from spider_gd.app import reload_task_jobs_if_changed
                 from spider_gd.core.builtin_tasks import ensure_builtin_tasks
@@ -1885,6 +1888,7 @@ def create_app(
             pass
 
         if imported:
+            _invalidate_next_run_cache()
             try:
                 from spider_gd.app import reload_task_jobs_if_changed
                 from spider_gd.core.builtin_tasks import ensure_builtin_tasks
@@ -2026,6 +2030,7 @@ def create_app(
         except Exception:
             pass  # 不阻塞保存
 
+        _invalidate_next_run_cache()
         return {"status": "ok", "id": config_id}
 
     @app.delete("/api/task-configs/{config_id}")
@@ -2049,6 +2054,7 @@ def create_app(
         except Exception:
             pass
 
+        _invalidate_next_run_cache()
         return {"status": "ok"}
     # ---- 任务 YAML 执行（保留兼容） ----
     from spider_gd.config.user_home import tasks_dir as _tasks_dir
@@ -2579,6 +2585,9 @@ def create_app(
             )
             # 结构配置优先；不让我旧的 path_folders 再叠加一层。
             cfg["path_folders"] = []
+            cfg["_structure_root"] = str(base_dir)
+            cfg["_structure_ssid"] = wifi_name
+            cfg["_structure_known_indicators"] = list(known_indicators)
         else:
             template = str(cfg.get("path_template") or "").strip()
             if template:
@@ -5386,6 +5395,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         clear_inspect_memory_cache()
+        _invalidate_next_run_cache()
         if hasattr(store, "clear_file_inspect_cache"):
             with contextlib.suppress(Exception):
                 store.clear_file_inspect_cache()
@@ -6244,7 +6254,7 @@ def create_app(
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
-    def _next_scheduled_run_info() -> dict[str, Any] | None:
+    def _compute_next_scheduled_run_info() -> dict[str, Any] | None:
         from spider_gd.core.builtin_tasks import (
             BUILTIN_PRIVATE_ID,
             BUILTIN_PUBLIC_ID,
@@ -6332,6 +6342,37 @@ def create_app(
                 }
         return None
 
+    # /api/browser/status 被顶栏（2s）和桌面悬浮控制条（1s）持续轮询。缺口计划要递归扫描
+    # 下载目录并重建整张热力矩阵，Windows 大目录可达数秒、且是纯同步 CPU/磁盘操作；直接
+    # 在 async 路由里调用会占住 uvicorn 的唯一事件循环，让 Electron 主进程的
+    # /openapi.json + /api/runtime 归属核实连续超时，进而弹「后端服务不可用」并把采集
+    # 服务标成离线。因此放到线程池里算，并做单飞 + 短 TTL 缓存，轮询不再反复触发全量扫描。
+    _next_run_cache: tuple[float, dict[str, Any] | None] | None = None
+    _next_run_refresh_lock = asyncio.Lock()
+    next_run_cache_ttl = 5.0
+
+    def _invalidate_next_run_cache() -> None:
+        nonlocal _next_run_cache
+        _next_run_cache = None
+
+    def _next_run_cache_fresh() -> bool:
+        return (
+            _next_run_cache is not None
+            and time.monotonic() - _next_run_cache[0] < next_run_cache_ttl
+        )
+
+    async def _next_scheduled_run_info() -> dict[str, Any] | None:
+        nonlocal _next_run_cache
+        if _next_run_cache_fresh():
+            return _next_run_cache[1]
+        async with _next_run_refresh_lock:
+            # 等锁期间可能已有别的请求算完并写入缓存。
+            if _next_run_cache_fresh():
+                return _next_run_cache[1]
+            value = await asyncio.to_thread(_compute_next_scheduled_run_info)
+            _next_run_cache = (time.monotonic(), value)
+            return value
+
     @app.get("/api/browser/status")
     async def shared_browser_status() -> dict[str, Any]:
         """查询共享浏览器状态（含瑞数熔断、PIN 防锁卡状态与下次计划时间）。"""
@@ -6342,7 +6383,7 @@ def create_app(
         data = get_shared_browser().status()
         data["ruishu_fuse"] = get_ruishu_fuse(service._ctx.state_store)
         data["pin_guards"] = list_tripped_pins(service._ctx.state_store)
-        data["next_run"] = _next_scheduled_run_info()
+        data["next_run"] = await _next_scheduled_run_info()
         return data
 
     @app.post("/api/browser/connect")

@@ -814,6 +814,8 @@ class WorkflowRunner:
         custom_filenames: dict[str, str] | None = None,
         date_order: str = "asc",
         budget_guard=None,
+        output_dir_resolver=None,
+        completeness_rule: dict | None = None,
     ):
         self.config = config
         self.name = config.get("name", "unnamed")
@@ -825,6 +827,8 @@ class WorkflowRunner:
             for key, path in (output_dirs or {}).items()
             if str(path).strip()
         }
+        self._output_dir_resolver = output_dir_resolver
+        self._completeness_rule = completeness_rule
         self._active_output_dir = ""
         self.custom_filenames = {
             str(key): str(value)
@@ -1082,7 +1086,7 @@ class WorkflowRunner:
 
     def _keep_download(self, source: Path, dest: Path):
         """保存下载结果：统一走哈希去重 + 防降级保护 + 直接原地覆盖（不再留 _versions 副本）。"""
-        return save_versioned_file(source, dest)
+        return save_versioned_file(source, dest, completeness_rule=self._completeness_rule)
 
     def _resolve_save_path(self, save_as: str, default_name: str = "output.xlsx") -> Path:
         """save_as → 当前输出目录下的文件路径。"""
@@ -1214,7 +1218,12 @@ class WorkflowRunner:
             i = 0
             while i < len(self.steps):
                 step = self.steps[i]
-                self._active_output_dir = self.output_dirs.get(f"s{i}", "")
+                slot_key = f"s{i}"
+                resolved_dir = ""
+                if callable(self._output_dir_resolver) and isinstance(self.target_date, date):
+                    with contextlib.suppress(Exception):
+                        resolved_dir = str(self._output_dir_resolver(slot_key, self.target_date) or "")
+                self._active_output_dir = resolved_dir or self.output_dirs.get(slot_key, "")
                 if self._shared_session and hasattr(self._shared_session, "wait_if_pause_requested"):
                     keep_going = await self._shared_session.wait_if_pause_requested()
                     if not keep_going:
@@ -3331,7 +3340,11 @@ class WorkflowRunner:
                     for nested_index in indexes:
                         nested_step = nested[nested_index]
                         key = f"{prefix}.{nested_index}"
-                        self._active_output_dir = self.output_dirs.get(key, "")
+                        resolved_dir = ""
+                        if callable(self._output_dir_resolver):
+                            with contextlib.suppress(Exception):
+                                resolved_dir = str(self._output_dir_resolver(key, current) or "")
+                        self._active_output_dir = resolved_dir or self.output_dirs.get(key, "")
                         self._repeat_output_key = key
                         pinned = pin_step_dates(nested_step, current)
                         pinned = self._resolve_repeat_placeholders(pinned, current)
@@ -3511,13 +3524,12 @@ class WorkflowRunner:
                     "button:has-text('进入企业业务主页')",
                 ):
                     try:
-                        loc = self.page.locator(wb_sel).first
-                        if await loc.is_visible(timeout=400):
-                            await loc.click(timeout=5000)
-                            await asyncio.sleep(1.0)
-                            if not is_public_portal_url(self._page_url(self.page)):
-                                entered = True
-                                break
+                        if await self._dom_visible(wb_sel, timeout=400):
+                            if await self._low_profile_click(wb_sel, timeout=5000):
+                                await asyncio.sleep(1.0)
+                                if not is_public_portal_url(self._page_url(self.page)):
+                                    entered = True
+                                    break
                     except Exception:
                         continue
                 if not entered:
@@ -5870,7 +5882,7 @@ class WorkflowRunner:
                     raise WorkflowExecutionError("API 工作簿没有符合当前配置的数据表")
             finally:
                 wb.close()
-            save_versioned_bytes(save_path, raw)
+            save_versioned_bytes(save_path, raw, completeness_rule=self._completeness_rule)
             return
         try:
             data = json.loads(raw.decode("utf-8-sig"))
@@ -5879,7 +5891,9 @@ class WorkflowRunner:
         data = self._validated_business_data(
             data, self._bind_query_templates(self.config.get("api_fallback") or {}),
         )
-        self._save_data_as_xlsx(data, save_path, overwrite=self._overwrite_current)
+        self._save_data_as_xlsx(
+            data, save_path, overwrite=self._overwrite_current, completeness_rule=self._completeness_rule,
+        )
 
     @staticmethod
     def _save_versioned_text(
@@ -5922,7 +5936,9 @@ class WorkflowRunner:
         return out.getvalue()
 
     @staticmethod
-    def _save_workbook_versioned(save_path: Path, wb, *, overwrite: bool = False) -> None:
+    def _save_workbook_versioned(
+        save_path: Path, wb, *, overwrite: bool = False, completeness_rule: dict | None = None,
+    ) -> None:
         _ = overwrite  # 统一走哈希跳过 + 防降级保护 + 原地直接覆盖
         save_path = validate_write_path(save_path, "工作流工作簿输出文件")
         tmp_path = validate_write_path(
@@ -5931,12 +5947,14 @@ class WorkflowRunner:
         )
         save_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path.write_bytes(WorkflowRunner._deterministic_workbook_bytes(wb))
-        res = save_versioned_file(tmp_path, save_path)
+        res = save_versioned_file(tmp_path, save_path, completeness_rule=completeness_rule)
         if res.downgrade_blocked:
             logger.warning("  {} → {}", res.downgrade_reason, save_path)
 
     @staticmethod
-    def _save_data_as_xlsx(data: Any, save_path: Path, *, overwrite: bool = False) -> None:
+    def _save_data_as_xlsx(
+        data: Any, save_path: Path, *, overwrite: bool = False, completeness_rule: dict | None = None,
+    ) -> None:
         from openpyxl import Workbook
 
         wb = Workbook()
@@ -5972,7 +5990,9 @@ class WorkflowRunner:
         else:
             ws.cell(row=1, column=1, value=str(data))
 
-        WorkflowRunner._save_workbook_versioned(save_path, wb, overwrite=overwrite)
+        WorkflowRunner._save_workbook_versioned(
+            save_path, wb, overwrite=overwrite, completeness_rule=completeness_rule,
+        )
 
     async def _do_switch_tab(self, step: dict) -> None:
         """切换到指定标签页。index: 0=第一个, -1=最后一个。"""
@@ -7330,7 +7350,9 @@ class WorkflowRunner:
             for ci, val in enumerate(row, start=1):
                 if val:
                     ws.cell(row=ri, column=ci, value=val)
-        self._save_workbook_versioned(Path(save_path), wb, overwrite=self._overwrite_current)
+        self._save_workbook_versioned(
+            Path(save_path), wb, overwrite=self._overwrite_current, completeness_rule=self._completeness_rule,
+        )
 
     async def _do_extract_echarts(self, step: dict) -> None:
         """提取页面中 ECharts 图表的 option 数据。
@@ -7542,7 +7564,9 @@ class WorkflowRunner:
         else:
             ws.cell(row=1, column=1, value=str(extracted))
 
-        self._save_workbook_versioned(save_path, wb, overwrite=self._overwrite_current)
+        self._save_workbook_versioned(
+            save_path, wb, overwrite=self._overwrite_current, completeness_rule=self._completeness_rule,
+        )
         if isinstance(extracted, dict) and "_error" in extracted:
             self._note_file("failed", save_path, reason=str(extracted["_error"]))
             logger.error("  拦截数据失败: {}", extracted["_error"])
@@ -7659,7 +7683,9 @@ class WorkflowRunner:
         else:
             ws.cell(row=1, column=1, value=str(data))
 
-        self._save_workbook_versioned(save_path, wb, overwrite=self._overwrite_current)
+        self._save_workbook_versioned(
+            save_path, wb, overwrite=self._overwrite_current, completeness_rule=self._completeness_rule,
+        )
         if isinstance(data, dict) and "_error" in data:
             self._note_file("failed", save_path, reason=str(data["_error"]))
             logger.error("  API 数据失败: {}", data["_error"])
@@ -7734,7 +7760,9 @@ class WorkflowRunner:
                 if isinstance(chart, dict) and "_error" in chart:
                     ws.cell(row=i + 1, column=1, value=f"Chart {i}: {chart['_error']}")
 
-        self._save_workbook_versioned(Path(save_path), wb, overwrite=self._overwrite_current)
+        self._save_workbook_versioned(
+            Path(save_path), wb, overwrite=self._overwrite_current, completeness_rule=self._completeness_rule,
+        )
 
     @staticmethod
     def _step_summary(step: dict) -> str:

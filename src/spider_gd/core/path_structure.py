@@ -39,8 +39,20 @@ __all__ = [
     "resolve_structure",
     "save_as_conflicts",
     "structure_indicator_scope",
+    "structure_uses_date_tokens",
     "structure_warnings",
 ]
+
+
+_DATE_STRUCTURE_TOKENS = (
+    "{YYYY}", "{YY}", "{MM}", "{DD}", "{YYYYMM}", "{YYYY-MM}", "{MM-DD}", "{YYYY-MM-DD}",
+)
+
+
+def structure_uses_date_tokens(text: str) -> bool:
+    """判断存储结构文本是否包含按业务日期展开的日期变量（如 ``{YYYYMM}``）。"""
+    raw = str(text or "")
+    return any(tok in raw for tok in _DATE_STRUCTURE_TOKENS)
 
 
 @dataclass

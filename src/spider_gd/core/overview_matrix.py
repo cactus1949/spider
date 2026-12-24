@@ -32,9 +32,15 @@ from spider_gd.core.excel_completeness import (
 from spider_gd.core.output_paths import sanitize_segment
 from spider_gd.core.station_profile import parse_station_profiles
 from spider_gd.core.ukey_plan import configured_station_mode, configured_ukey_ids
+from spider_gd.core.workflow_outputs import OutputSpec, workflow_outputs
 
 _DATE_RE = re.compile(r"(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})")
+_CN_FULL_DATE_RE = re.compile(r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_CN_YEAR_MONTH_RE = re.compile(r"(20\d{2})\s*年\s*(\d{1,2})\s*月")
+_CN_TAIL_MD_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:[.．]\s*(\d{1,2})|月\s*(\d{1,2})\s*日)(?!\d)")
 _MONTH_RE = re.compile(r"(20\d{2})[-_.]?(\d{2})(?!\d)")
+_PRIVATE_TOP_DIRS = frozenset({"私有", "私有数据"})
+_PUBLIC_TOP_DIRS = frozenset({"公有", "公有数据"})
 _ZERO_TOKENS = {"", "0", "0.0", "0.00", "0.000", "0.0000", "-", "--", "—", "none", "null", "nan"}
 _IGNORED_DIRS = {"_versions", "_failures", "_stable_delivery", ".git", "__pycache__"}
 _ALLOWED_EXTS = {".xlsx", ".xls", ".csv", ".pdf", ".zip"}
@@ -360,15 +366,46 @@ def inspect_file_completeness(
     }
 
 
+def _safe_iso_date(year: int, month: int, day: int) -> tuple[str, str]:
+    try:
+        d = date(year, month, day)
+        return d.isoformat(), f"{d.year:04d}-{d.month:02d}"
+    except ValueError:
+        return "", ""
+
+
 def _extract_date_from_text(text: str) -> tuple[str, str]:
-    """从文件名或路径提取 YYYY-MM-DD 与 YYYY-MM。"""
-    m = _DATE_RE.search(text)
+    """从文件名或路径提取 YYYY-MM-DD 与 YYYY-MM（兼容 ISO、紧凑 8 位及中文运行日报命名）。"""
+    raw = str(text or "")
+    m = _DATE_RE.search(raw)
     if m:
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            iso = f"{y:04d}-{mo:02d}-{d:02d}"
-            return iso, f"{y:04d}-{mo:02d}"
-    mm = _MONTH_RE.search(text)
+        iso, ym = _safe_iso_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if iso:
+            return iso, ym
+
+    # 中文完整年月日：如 2026年12月22日运行日报.pdf
+    cn_full = _CN_FULL_DATE_RE.search(raw)
+    if cn_full:
+        iso, ym = _safe_iso_date(int(cn_full.group(1)), int(cn_full.group(2)), int(cn_full.group(3)))
+        if iso:
+            return iso, ym
+
+    # 中文年月 + 尾随括号月.日：如 2026年12月运行日报（12.22）.pdf / 广东电力现货市场2026年11月运行日报（11.05）.pdf
+    cn_ym = _CN_YEAR_MONTH_RE.search(raw)
+    if cn_ym:
+        y, mo = int(cn_ym.group(1)), int(cn_ym.group(2))
+        tail = raw[cn_ym.end() : cn_ym.end() + 32]
+        md = _CN_TAIL_MD_RE.search(tail)
+        if md:
+            m_val = int(md.group(1))
+            d_val = int(md.group(2) if md.group(2) is not None else md.group(3))
+            iso, ym = _safe_iso_date(y, m_val, d_val)
+            if iso:
+                return iso, ym
+        if 1 <= mo <= 12:
+            return "", f"{y:04d}-{mo:02d}"
+
+    mm = _MONTH_RE.search(raw)
     if mm:
         y, mo = int(mm.group(1)), int(mm.group(2))
         if 1 <= mo <= 12:
@@ -454,6 +491,96 @@ def _indicator_keywords(indicator_name: str, extra_aliases: list[str] | None = N
     return [t.lower() for t in tokens]
 
 
+def _file_scope_allowed(f: IndexedFile, scope_kind: str) -> bool:
+    """避免公有指标误匹配私有场站目录下同名文件，也避免私有场站误匹配公有目录。"""
+    if not scope_kind:
+        return True
+    parts = [p for p in re.split(r"[\\/]+", f.rel_norm) if p]
+    if not parts:
+        return True
+    top = parts[0]
+    if scope_kind == "public" and top in _PRIVATE_TOP_DIRS:
+        return False
+    if scope_kind == "private" and top in _PUBLIC_TOP_DIRS:
+        return False
+    return True
+
+
+def _sanitize_output_folder_norm(name: str) -> str:
+    """与 builtin_tasks._sanitize_structure_folder 保持一致，用于精确匹配拆分子目录名。"""
+    text = str(name or "").strip()
+    text = text.replace("/", "-").replace("\\", "-").replace("[", "（").replace("]", "）")
+    text = re.sub(r'[<>:"|?*]', "_", text).strip(" .")
+    return (text or "未命名").lower()
+
+
+def _output_spec_tokens(spec: OutputSpec) -> tuple[str, list[str]]:
+    """提取多输出子项的精确目录名与必需关键词组（区分日前/实时、预测/实际等）。"""
+    raw = str(spec.label or spec.key or "").strip()
+    folder_norm = _sanitize_output_folder_norm(raw)
+    # 去掉占位符与扩展名（如 现货价格地区分布_{date}.xlsx -> 现货价格地区分布）
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", raw)
+    stem = re.sub(r"\{[^}]*\}", " ", stem).strip(" _-/.")
+    raw_parts = [p.strip() for p in re.split(r"[-/_\s（）()·]+|查询", stem) if p.strip()]
+    tokens: list[str] = []
+    for part in raw_parts:
+        cleaned = re.sub(r"(数据导出|发电侧导出|导出|下载|信息|数据)$", "", part).strip()
+        cand = cleaned if len(cleaned) >= 2 else part
+        low = cand.lower()
+        if len(low) >= 2 and low not in _GENERIC_INDICATOR_TOKENS and low not in tokens:
+            tokens.append(low)
+    if not tokens and stem:
+        tokens.append(stem.lower())
+    return folder_norm, tokens
+
+
+def _match_output_file(
+    indexed: list[IndexedFile],
+    *,
+    spec: OutputSpec,
+    target_date: str,
+    date_kind: str,
+    station_tokens: list[str],
+    scope_kind: str = "",
+) -> IndexedFile | None:
+    """在本地索引中精准匹配多输出工作流的单个子输出文件。"""
+    folder_norm, req_tokens = _output_spec_tokens(spec)
+    target_month = target_date[:7]
+    best: tuple[int, IndexedFile] | None = None
+
+    for f in indexed:
+        if date_kind == "month":
+            if f.month_str != target_month:
+                continue
+        else:
+            if f.date_str != target_date:
+                continue
+
+        if not _file_scope_allowed(f, scope_kind):
+            continue
+
+        if station_tokens and not any(tok in f.rel_norm for tok in station_tokens):
+            continue
+
+        rel_parts = [p for p in re.split(r"[\\/]+", f.rel_norm) if p]
+        dir_parts = rel_parts[:-1]
+        score = 0
+        # 1. 精确命中拆分后的专属子目录名（如 公有/信息披露查询实际信息/202612/...）
+        if folder_norm and folder_norm in dir_parts:
+            score += 100 + len(folder_norm)
+        # 2. 文件名或相对路径同时命中该子输出的所有区分关键词（如 同时含「日前」和「现货分时分类型出清电量」）
+        if req_tokens:
+            if all(tok in f.name_norm for tok in req_tokens):
+                score += 20 + sum(len(t) for t in req_tokens)
+            elif all(tok in f.rel_norm for tok in req_tokens):
+                score += 8 + sum(len(t) for t in req_tokens)
+        if score <= 0:
+            continue
+        if best is None or score > best[0]:
+            best = (score, f)
+    return best[1] if best else None
+
+
 def _match_file(
     indexed: list[IndexedFile],
     *,
@@ -462,6 +589,7 @@ def _match_file(
     date_kind: str,
     station_tokens: list[str],
     extra_aliases: list[str] | None = None,
+    scope_kind: str = "",
 ) -> IndexedFile | None:
     kws = _indicator_keywords(indicator, extra_aliases=extra_aliases)
     target_month = target_date[:7]
@@ -474,6 +602,9 @@ def _match_file(
         else:
             if f.date_str != target_date:
                 continue
+
+        if not _file_scope_allowed(f, scope_kind):
+            continue
 
         if station_tokens and not any(tok in f.rel_norm for tok in station_tokens):
             continue
@@ -489,6 +620,145 @@ def _match_file(
         if best is None or score > best[0]:
             best = (score, f)
     return best[1] if best else None
+
+
+def _evaluate_multi_output_cell(
+    indexed: list[IndexedFile],
+    *,
+    ind: dict[str, Any],
+    specs: list[OutputSpec],
+    target_date: str,
+    date_kind: str,
+    station_tokens: list[str],
+    scope_kind: str,
+    today: date,
+    state_store: Any,
+    completeness_rules: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """对多输出工作流逐子输出匹配并汇总完整度；全部未命中时返回 None 交由旧单文件逻辑兜底。"""
+    matched_entries: list[tuple[OutputSpec, IndexedFile | None]] = []
+    any_found = False
+    for spec in specs:
+        hit = _match_output_file(
+            indexed,
+            spec=spec,
+            target_date=target_date,
+            date_kind=date_kind,
+            station_tokens=station_tokens,
+            scope_kind=scope_kind,
+        )
+        if hit is not None:
+            any_found = True
+        matched_entries.append((spec, hit))
+
+    if not any_found:
+        return None
+
+    missing_labels: list[str] = []
+    bad_outputs: list[str] = []
+    ok_count = 0
+    empty_count = 0
+    matched_files: list[str] = []
+    bad_inspect: list[dict[str, str]] = []
+    ok_inspect: list[dict[str, str]] = []
+    primary_meta: dict[str, Any] | None = None
+    first_bad_meta: dict[str, Any] | None = None
+    total_size = 0
+    any_updated_today = False
+    max_versions = 0
+    latest_mtime = ""
+
+    for spec, hit in matched_entries:
+        label = str(spec.label or spec.key or ind["name"]).strip()
+        if hit is None:
+            missing_labels.append(label)
+            bad_inspect.append({
+                "sheet": label,
+                "status": "miss",
+                "detail": "本地未找到该子输出文件",
+            })
+            continue
+        matched_files.append(str(hit.path))
+        spec_rule = resolve_indicator_rule(
+            completeness_rules,
+            f"{ind['id']}::{spec.key}",
+            f"{ind['name']}::{spec.key}",
+            label,
+            ind["id"],
+            ind["name"],
+        )
+        meta = inspect_file_completeness(
+            hit.path,
+            today=today,
+            state_store=state_store,
+            rule=spec_rule,
+        )
+        if primary_meta is None:
+            primary_meta = meta
+        total_size += int(meta.get("size") or 0)
+        if meta.get("updated_today"):
+            any_updated_today = True
+        max_versions = max(max_versions, int(meta.get("versions_count") or 0))
+        m_str = str(meta.get("mtime") or "")
+        if m_str > latest_mtime:
+            latest_mtime = m_str
+
+        st = str(meta.get("status") or "ok")
+        if st == "ok":
+            ok_count += 1
+            ok_inspect.append({
+                "sheet": label,
+                "status": "ok",
+                "detail": f"完整 · {hit.path.name}",
+            })
+        else:
+            if st == "empty":
+                empty_count += 1
+            if first_bad_meta is None:
+                first_bad_meta = meta
+            detail = str(meta.get("summary") or "内容不完整")
+            bad_outputs.append(f"{label}（{detail}）")
+            bad_inspect.append({
+                "sheet": label,
+                "status": "empty",
+                "detail": detail,
+            })
+
+    total_specs = len(specs)
+    chosen_meta = first_bad_meta or primary_meta or {}
+    if not missing_labels and not bad_outputs:
+        overall_status = "ok"
+        overall_summary = ""
+    elif ok_count == 0 and empty_count == total_specs and not missing_labels:
+        overall_status = "empty"
+        overall_summary = f"全部 {total_specs} 项子输出为空或损坏"
+    else:
+        overall_status = "partial"
+        parts: list[str] = []
+        if missing_labels:
+            shown_miss = "、".join(missing_labels[:3]) + (" 等" if len(missing_labels) > 3 else "")
+            parts.append(f"缺 {len(missing_labels)}/{total_specs} 项：{shown_miss}")
+        if bad_outputs:
+            shown_bad = "；".join(bad_outputs[:2]) + (" 等" if len(bad_outputs) > 2 else "")
+            parts.append(f"异常 {len(bad_outputs)} 项：{shown_bad}")
+        overall_summary = "；".join(parts)
+
+    return {
+        "status": overall_status,
+        "summary": overall_summary,
+        "inspect": (bad_inspect + ok_inspect)[:16],
+        "size": total_size,
+        "mtime": latest_mtime or chosen_meta.get("mtime", ""),
+        "hash": chosen_meta.get("hash", ""),
+        "prev_hash": chosen_meta.get("prev_hash", ""),
+        "updated_today": any_updated_today,
+        "versions_count": max_versions,
+        "file_path": chosen_meta.get("file_path", ""),
+        "file_name": chosen_meta.get("file_name", ""),
+        "files": matched_files,
+        "output_count": total_specs,
+        "matched_output_count": len(matched_files),
+    }
 
 
 def _shift_month(d: date, delta_months: int) -> tuple[int, int]:
@@ -750,6 +1020,7 @@ def build_overview_matrix(
     import yaml
 
     wf_labels: dict[str, str] = {}
+    wf_outputs: dict[str, list[OutputSpec]] = {}
     for row in wf_rows:
         wid = str(row.get("id") or "").strip()
         name = str(row.get("name") or "").strip()
@@ -760,12 +1031,17 @@ def build_overview_matrix(
         except Exception:
             cfg = {}
         prof = read_date_profile(cfg)
+        specs = workflow_outputs(cfg, wid or name) if isinstance(cfg, dict) and cfg else []
         if wid:
             wf_map[wid] = prof
             wf_labels[wid] = name or wid
+            if specs:
+                wf_outputs[wid] = specs
         if name:
             wf_map[name] = prof
             wf_labels.setdefault(name, name)
+            if specs:
+                wf_outputs.setdefault(name, specs)
 
     # 汇总公有指标与私有指标（分别记录各指标的水位偏移 window_end）
     pub_indicators: dict[str, dict[str, Any]] = {}
@@ -907,6 +1183,9 @@ def build_overview_matrix(
             date_kind = str(ind["date_kind"])
             ind_aliases = _aliases_for(ind)
             ind_rule = resolve_indicator_rule(completeness_rules, ind["id"], ind["name"])
+            ind_specs = wf_outputs.get(ind["id"]) or wf_outputs.get(ind["name"]) or []
+            is_multi_output = len(ind_specs) > 1
+            scope_kind = str(sc.get("kind") or "")
             cells: dict[str, dict[str, Any]] = {}
             if date_kind == "month":
                 cutoff_ym = _shift_month(today, lag)
@@ -915,36 +1194,53 @@ def build_overview_matrix(
                     if ym > cutoff_ym:
                         cells[mk] = {"status": "future"}
                         continue
-                    matched = _match_file(
-                        indexed,
-                        indicator=ind["name"],
-                        target_date=f"{mk}-01",
-                        date_kind="month",
-                        station_tokens=st_tokens,
-                        extra_aliases=ind_aliases,
-                    )
-                    if matched is None and ind["id"] != ind["name"]:
+                    cell_val: dict[str, Any] | None = None
+                    if is_multi_output:
+                        cell_val = _evaluate_multi_output_cell(
+                            indexed,
+                            ind=ind,
+                            specs=ind_specs,
+                            target_date=f"{mk}-01",
+                            date_kind="month",
+                            station_tokens=st_tokens,
+                            scope_kind=scope_kind,
+                            today=today,
+                            state_store=state_store,
+                            completeness_rules=completeness_rules,
+                        )
+                    if cell_val is None:
                         matched = _match_file(
                             indexed,
-                            indicator=ind["id"],
+                            indicator=ind["name"],
                             target_date=f"{mk}-01",
                             date_kind="month",
                             station_tokens=st_tokens,
                             extra_aliases=ind_aliases,
+                            scope_kind=scope_kind,
                         )
-                    if matched is None:
-                        cell_val: dict[str, Any] = {
-                            "status": "miss",
-                            "summary": "已过月度水位截止，本地无该月文件",
-                            "inspect": [{"sheet": ind["name"], "status": "miss", "detail": f"本地未找到 {mk} 月度文件"}],
-                        }
-                    else:
-                        cell_val = inspect_file_completeness(
-                            matched.path,
-                            today=today,
-                            state_store=state_store,
-                            rule=ind_rule,
-                        )
+                        if matched is None and ind["id"] != ind["name"]:
+                            matched = _match_file(
+                                indexed,
+                                indicator=ind["id"],
+                                target_date=f"{mk}-01",
+                                date_kind="month",
+                                station_tokens=st_tokens,
+                                extra_aliases=ind_aliases,
+                                scope_kind=scope_kind,
+                            )
+                        if matched is None:
+                            cell_val = {
+                                "status": "miss",
+                                "summary": "已过月度水位截止，本地无该月文件",
+                                "inspect": [{"sheet": ind["name"], "status": "miss", "detail": f"本地未找到 {mk} 月度文件"}],
+                            }
+                        else:
+                            cell_val = inspect_file_completeness(
+                                matched.path,
+                                today=today,
+                                state_store=state_store,
+                                rule=ind_rule,
+                            )
                     cells[mk] = _apply_cooldown(sid, ind, mk, cell_val)
             else:
                 cutoff_date = today + timedelta(days=lag)
@@ -953,36 +1249,53 @@ def build_overview_matrix(
                     if cur_d > cutoff_date:
                         cells[d_str] = {"status": "future"}
                         continue
-                    matched = _match_file(
-                        indexed,
-                        indicator=ind["name"],
-                        target_date=d_str,
-                        date_kind=date_kind,
-                        station_tokens=st_tokens,
-                        extra_aliases=ind_aliases,
-                    )
-                    if matched is None and ind["id"] != ind["name"]:
+                    cell_val = None
+                    if is_multi_output:
+                        cell_val = _evaluate_multi_output_cell(
+                            indexed,
+                            ind=ind,
+                            specs=ind_specs,
+                            target_date=d_str,
+                            date_kind=date_kind,
+                            station_tokens=st_tokens,
+                            scope_kind=scope_kind,
+                            today=today,
+                            state_store=state_store,
+                            completeness_rules=completeness_rules,
+                        )
+                    if cell_val is None:
                         matched = _match_file(
                             indexed,
-                            indicator=ind["id"],
+                            indicator=ind["name"],
                             target_date=d_str,
                             date_kind=date_kind,
                             station_tokens=st_tokens,
                             extra_aliases=ind_aliases,
+                            scope_kind=scope_kind,
                         )
-                    if matched is None:
-                        cell_val = {
-                            "status": "miss",
-                            "summary": "已过水位截止，本地无该日文件",
-                            "inspect": [{"sheet": ind["name"], "status": "miss", "detail": "本地未找到对应日期文件"}],
-                        }
-                    else:
-                        cell_val = inspect_file_completeness(
-                            matched.path,
-                            today=today,
-                            state_store=state_store,
-                            rule=ind_rule,
-                        )
+                        if matched is None and ind["id"] != ind["name"]:
+                            matched = _match_file(
+                                indexed,
+                                indicator=ind["id"],
+                                target_date=d_str,
+                                date_kind=date_kind,
+                                station_tokens=st_tokens,
+                                extra_aliases=ind_aliases,
+                                scope_kind=scope_kind,
+                            )
+                        if matched is None:
+                            cell_val = {
+                                "status": "miss",
+                                "summary": "已过水位截止，本地无该日文件",
+                                "inspect": [{"sheet": ind["name"], "status": "miss", "detail": "本地未找到对应日期文件"}],
+                            }
+                        else:
+                            cell_val = inspect_file_completeness(
+                                matched.path,
+                                today=today,
+                                state_store=state_store,
+                                rule=ind_rule,
+                            )
                     cells[d_str] = _apply_cooldown(sid, ind, d_str, cell_val)
             rows_out.append({
                 "id": ind["id"],
@@ -1040,16 +1353,21 @@ def preview_stock_scan(
         sname = sc["name"]
         for row in (matrix.get("data") or {}).get(sid, {}).get("rows") or []:
             for period, cell in (row.get("cells") or {}).items():
+                raw_paths: list[str] = []
+                if isinstance(cell.get("files"), list):
+                    raw_paths.extend(str(p or "").strip() for p in cell["files"] if str(p or "").strip())
                 fp = str(cell.get("file_path") or "").strip()
-                if fp:
-                    matched_paths[str(Path(fp).resolve())] = {
+                if fp and fp not in raw_paths:
+                    raw_paths.append(fp)
+                for p_str in raw_paths:
+                    matched_paths[str(Path(p_str).resolve())] = {
                         "scope": sname,
                         "indicator": row["name"],
                         "period": period,
                         "status": cell.get("status", ""),
                         "summary": cell.get("summary", ""),
-                        "file_name": cell.get("file_name", Path(fp).name),
-                        "file_path": fp,
+                        "file_name": Path(p_str).name,
+                        "file_path": p_str,
                     }
 
     matched_ok: list[dict[str, Any]] = []
@@ -1230,17 +1548,41 @@ def find_latest_indicator_excel(
             extra_aliases.extend(alias_map[k])
 
     kws: list[str] = []
+    output_folders: set[str] = set()
     for cand in (indicator_name, indicator_id):
         if cand:
             for kw in _indicator_keywords(cand, extra_aliases=extra_aliases):
                 if kw not in kws:
                     kws.append(kw)
-    if not kws:
+    # 兼容多输出拆分后的独立子目录（如 现货交易-完整采集 -> 市场用电信息 / 信息披露查询实际信息）
+    if state_store is not None and hasattr(state_store, "get_workflow_config"):
+        import yaml
+
+        wf_row = state_store.get_workflow_config(indicator_id) or (
+            state_store.get_workflow_config(indicator_name) if indicator_name else None
+        )
+        if wf_row and wf_row.get("yaml_text"):
+            try:
+                wf_cfg = yaml.safe_load(wf_row["yaml_text"]) or {}
+            except Exception:
+                wf_cfg = {}
+            for spec in workflow_outputs(wf_cfg, indicator_id or indicator_name):
+                folder_norm, tokens = _output_spec_tokens(spec)
+                if folder_norm:
+                    output_folders.add(folder_norm)
+                for tok in tokens:
+                    if tok not in kws:
+                        kws.append(tok)
+    if not kws and not output_folders:
         return None
 
     best: tuple[int, float, Path] | None = None
     for f in indexed:
         score = 0
+        rel_parts = [p for p in re.split(r"[\\/]+", f.rel_norm) if p]
+        for folder in output_folders:
+            if folder in rel_parts[:-1]:
+                score += 50 + len(folder)
         for kw in kws:
             if kw in f.name_norm:
                 score += 10 + len(kw)

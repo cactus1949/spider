@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 RULE_SETTING_KEY = "excelCompletenessRules"
+RULE_SEEDED_SETTING_KEY = "excelCompletenessRulesSeededIds"
 
 LAYOUT_LABELS: dict[str, str] = {
     "auto": "自动识别",
@@ -295,6 +296,133 @@ def resolve_indicator_rule(
         if k and k in rules_map:
             return rules_map[k]
     return None
+
+
+def builtin_preset_rule_for_indicator(indicator_name: str) -> dict[str, Any] | None:
+    """为已知广东电力交易中心标准报表提供开箱即用的内置完整度体检规则。
+
+    仅在首次初始化时按指标名幂等写入 SQLite（不覆盖用户手动修改或主动重置的规则）：
+    - 信息披露包（含「披露中心」「信息披露实际/预测」）：放过 4 张无事件时合法 0 行的事件型 Sheet，
+      忽略恒空的「其他(MW)」，允许「一次调频备用(MW)」与「机组检修容量实际信息」为 0；
+    - 场站日前交易结果（发电侧）：忽略平时恒空的「标签」列。
+    """
+    name = str(indicator_name or "").strip()
+    if not name:
+        return None
+    # 排除公开频道的「发电企业」信息披露单表（标准竖表无需特殊规则）
+    if "发电企业" not in name and (
+        "披露中心" in name
+        or "信息披露查询" in name
+        or "信息披露实际" in name
+        or "信息披露预测" in name
+    ):
+        return normalize_completeness_rule({
+            "version": 1,
+            "default_sheet_mode": "required",
+            "sheets": [
+                {"pattern": "人工主动安全调控情况信息", "mode": "optional"},
+                {"pattern": "输变电设备投产退役计划执行情况", "mode": "optional"},
+                {"pattern": "发电设备检修计划执行情况", "mode": "optional"},
+                {"pattern": "实时出清情况-机组详情", "mode": "optional"},
+                {
+                    "pattern": "地方电*信息",
+                    "mode": "required",
+                    "metric_mode": "exclude",
+                    "ignore_metrics": ["其他(MW)"],
+                },
+                {
+                    "pattern": "备用*信息",
+                    "mode": "required",
+                    "metric_mode": "exclude",
+                    "allow_zero_metrics": ["一次调频备用(MW)"],
+                },
+                {
+                    "pattern": "机组检修容量实际信息",
+                    "mode": "required",
+                    "allow_zero_default": True,
+                },
+            ],
+        })
+    if "日前交易结果" in name and ("场站" in name or "发电侧" in name):
+        return normalize_completeness_rule({
+            "version": 1,
+            "default_sheet_mode": "required",
+            "sheets": [
+                {
+                    "pattern": "*",
+                    "mode": "required",
+                    "metric_mode": "exclude",
+                    "ignore_metrics": ["标签"],
+                },
+            ],
+        })
+    return None
+
+
+def seed_builtin_completeness_rules(
+    state_store: Any,
+    workflows: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """为尚未配置或重置过的标准广东电力指标一次性预置内置 Excel 体检规则。
+
+    通过 ``excelCompletenessRulesSeededIds`` 记录已预置过的指标，确保用户后续在弹窗里
+    修改或点击「恢复默认」后绝不会被再次覆盖。
+    """
+    if state_store is None or not hasattr(state_store, "save_settings"):
+        return []
+    getter = getattr(state_store, "get_setting", None)
+    if not callable(getter):
+        return []
+
+    raw_seeded = getter(RULE_SEEDED_SETTING_KEY)
+    seeded_ids: set[str] = set()
+    if raw_seeded:
+        try:
+            parsed = json.loads(raw_seeded) if isinstance(raw_seeded, str) else raw_seeded
+            if isinstance(parsed, list):
+                seeded_ids = {str(x).strip() for x in parsed if str(x).strip()}
+        except Exception:
+            seeded_ids = set()
+
+    if workflows is None:
+        workflows = (
+            state_store.list_workflow_configs()
+            if hasattr(state_store, "list_workflow_configs")
+            else []
+        )
+
+    current_rules = load_completeness_rules(state_store)
+    added: list[str] = []
+    seeded_changed = False
+
+    for wf in workflows or []:
+        wf_id = str(wf.get("id") or "").strip()
+        wf_name = str(wf.get("name") or "").strip()
+        key = wf_id or wf_name
+        if not key:
+            continue
+        preset = builtin_preset_rule_for_indicator(wf_name or wf_id) or (
+            builtin_preset_rule_for_indicator(wf_id) if wf_id and wf_id != wf_name else None
+        )
+        if preset is None:
+            continue
+        if key in seeded_ids or (wf_name and wf_name in seeded_ids):
+            continue
+        seeded_ids.add(key)
+        seeded_changed = True
+        if key in current_rules or (wf_name and wf_name in current_rules):
+            continue
+        current_rules[key] = preset
+        added.append(key)
+
+    if added or seeded_changed:
+        updates: dict[str, str] = {
+            RULE_SEEDED_SETTING_KEY: json.dumps(sorted(seeded_ids), ensure_ascii=False),
+        }
+        if added:
+            updates[RULE_SETTING_KEY] = json.dumps(current_rules, ensure_ascii=False, indent=2)
+        state_store.save_settings(updates)
+    return added
 
 
 def _match_sheet_rule(

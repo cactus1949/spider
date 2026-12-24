@@ -261,7 +261,17 @@ function ensureCapsuleWindow(): BrowserWindow | null {
   })
   win.webContents.on('render-process-gone', (_event, details) => {
     console.error('[capsule:renderer-gone]', details)
-    if (capsuleWindow === win) capsuleLoaded = false
+    if (capsuleWindow === win) {
+      capsuleWindow = null
+      capsuleLoaded = false
+      pendingShow = false
+      try {
+        if (!win.isDestroyed()) win.destroy()
+      } catch {
+        // 忽略销毁已崩溃窗口时的异常
+      }
+      if (enabled && !quitting) updateVisibility()
+    }
   })
 
   // 关闭按钮（或系统关闭）拦截为隐藏；退出流程放行。

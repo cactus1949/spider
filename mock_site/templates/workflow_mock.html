@@ -975,6 +975,7 @@
 
     let noticePage = 1;
     let noticeTotal = 0;
+    let noticeQuerySeq = 0;
     let currentNotice = null;
     let homeNoticesLoaded = false;
 
@@ -1017,7 +1018,7 @@
         const items = data.items || [];
         window.__noticeCache = Object.assign(window.__noticeCache || {}, Object.fromEntries(items.map((x) => [x.date, x])));
         tbody.innerHTML = items.map((item) => `
-          <tr class="ant-table-row">
+          <tr class="home-notice-row">
             <td class="ant-table-cell"><span class="notice-title-link" data-home-notice="${item.date}">${item.title}</span></td>
             <td class="ant-table-cell">${item.publish_date}</td>
           </tr>
@@ -1088,6 +1089,26 @@
       } else if (h.includes('homeinfodisclosure') || h.includes('informationdisclosureservice')) {
         closeLoginModal();
         showPortalView('disclosure_ent');
+      } else if (h.includes('informationnotice/detail')) {
+        closeLoginModal();
+        showPortalView('notice');
+        const qIdx = (location.hash || '').indexOf('?');
+        const qs = qIdx >= 0 ? new URLSearchParams((location.hash || '').slice(qIdx + 1)) : new URLSearchParams();
+        const nid = (qs.get('id') || '').replace(/^notice_/, '');
+        if (nid) {
+          fetch(`/portal/api/notices?keyword=${encodeURIComponent(nid)}&page=1&page_size=5`)
+            .then((r) => r.json())
+            .then((data) => {
+              const items = data.items || [];
+              window.__noticeCache = Object.assign(window.__noticeCache || {}, Object.fromEntries(items.map((x) => [x.date, x])));
+              const hit = items.find((x) => x.date === nid) || items[0];
+              if (hit) openNoticeDetail(hit.date);
+              else loadNotices(1);
+            })
+            .catch(() => loadNotices(1));
+        } else {
+          loadNotices(1);
+        }
       } else if (h.includes('notice')) {
         closeLoginModal();
         showPortalView('notice');
@@ -1114,14 +1135,18 @@
 
     async function loadNotices(page) {
       noticePage = page || 1;
+      const reqSeq = ++noticeQuerySeq;
       const kw = (document.getElementById('noticeTitle')?.value || '').trim();
       const tbody = document.getElementById('noticeTableBody');
       if (!tbody) return;
       if (noticeListView) noticeListView.style.display = 'block';
       if (noticeDetailView) noticeDetailView.style.display = 'none';
+      // 发起新查询前立即清空旧 tr.ant-table-row，避免工作流 wait tr.ant-table-row 命中上一轮残留行引发竞态
+      tbody.innerHTML = '<tr class="notice-loading-row"><td colspan="2" style="text-align:center;color:#94a3b8;">正在查询运行报告...</td></tr>';
       try {
         const res = await fetch(`/portal/api/notices?keyword=${encodeURIComponent(kw)}&page=${noticePage}&page_size=10`);
         const data = await res.json();
+        if (reqSeq !== noticeQuerySeq) return;
         noticeTotal = data.total || 0;
         const items = data.items || [];
         tbody.innerHTML = items.map((item) => `

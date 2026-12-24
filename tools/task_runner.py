@@ -2930,6 +2930,82 @@ class TaskRunner:
         if query_month and len(query_month) >= 7:
             with contextlib.suppress(Exception):
                 dir_date = date(int(query_month[:4]), int(query_month[5:7]), 1)
+
+        output_dir_resolver = None
+        struct_txt = str(self.config.get("path_structure") or "").strip()
+        struct_root = str(self.config.get("_structure_root") or "").strip()
+        if struct_txt and struct_root:
+            from spider_gd.core.path_structure import (
+                build_structure_dirs,
+                resolve_structure,
+                structure_uses_date_tokens,
+            )
+            from spider_gd.core.workflow_outputs import output_specs_or_fallback
+
+            if structure_uses_date_tokens(struct_txt):
+                known_inds = list(self.config.get("_structure_known_indicators") or [indicator_name])
+                if indicator_name not in known_inds:
+                    known_inds.insert(0, indicator_name)
+                struct_ssid = str(self.config.get("_structure_ssid") or "")
+                station_name = str(getattr(self, "_current_station_name", "") or "")
+                outputs_for_struct: dict[str, list] = {}
+                for ind_k in known_inds:
+                    ind_cfg = source_cfg if ind_k == indicator_name else (self._load_wf_cfg(ind_k) or {})
+                    outputs_for_struct[ind_k] = output_specs_or_fallback(ind_cfg, ind_k)
+                _date_slot_cache: dict[tuple[str, date], dict[str, str]] = {}
+
+                def _resolve_slot_dir(slot_key: str, when: date) -> str:
+                    cur_st = str(getattr(self, "_current_station_name", "") or station_name)
+                    ck = (cur_st, when)
+                    slot_map = _date_slot_cache.get(ck)
+                    if slot_map is None:
+                        res = resolve_structure(
+                            struct_txt,
+                            known_inds,
+                            outputs=outputs_for_struct,
+                            ssid=struct_ssid,
+                            when=when,
+                            station=cur_st,
+                        )
+                        _, flat = build_structure_dirs(struct_root, res)
+                        per_ind: dict[str, str] = {}
+                        prefix_key = f"{indicator_name}::"
+                        for canonical, d_path in flat.items():
+                            if canonical.startswith(prefix_key):
+                                per_ind[canonical[len(prefix_key):]] = d_path
+                        slot_map = output_slot_dirs(source_cfg, cfg, per_ind, indicator_name)
+                        _date_slot_cache[ck] = slot_map
+                    return slot_map.get(slot_key, "")
+
+                output_dir_resolver = _resolve_slot_dir
+                if isinstance(dir_date, date):
+                    with contextlib.suppress(Exception):
+                        res0 = resolve_structure(
+                            struct_txt,
+                            known_inds,
+                            outputs=outputs_for_struct,
+                            ssid=struct_ssid,
+                            when=dir_date,
+                            station=station_name,
+                        )
+                        _, flat0 = build_structure_dirs(struct_root, res0)
+                        per_ind0 = {
+                            canonical[len(f"{indicator_name}::"):]: d_path
+                            for canonical, d_path in flat0.items()
+                            if canonical.startswith(f"{indicator_name}::")
+                        }
+                        if per_ind0:
+                            output_dir_map = output_slot_dirs(source_cfg, cfg, per_ind0, indicator_name)
+
+        completeness_rule = None
+        if self._slot_store is not None:
+            with contextlib.suppress(Exception):
+                from spider_gd.core.excel_completeness import load_completeness_rules, resolve_indicator_rule
+
+                rules_map = load_completeness_rules(self._slot_store)
+                wf_display = str(source_cfg.get("name") or "").strip()
+                completeness_rule = resolve_indicator_rule(rules_map, indicator_name, wf_display)
+
         download_dir = self._indicator_output_dir(indicator_name, target_date=dir_date)
         runner_repeat = list(repeat_dates or []) if output_repeat_dates else looping
         cfg = {**cfg, "_control_name": indicator_name, "steps": list(cfg.get("steps", []))}
@@ -2951,6 +3027,8 @@ class TaskRunner:
             "repeat_dates": runner_repeat,
             "query_month": query_month,
             "output_dirs": output_dir_map,
+            "output_dir_resolver": output_dir_resolver,
+            "completeness_rule": completeness_rule,
             "output_repeat_dates": output_repeat_dates,
             "custom_filenames": custom_names,
             "target_text": target_text,
@@ -3442,11 +3520,13 @@ class TaskRunner:
             # 指标未配置登录流程时，未登录只暂停，不转去自动登录。
             self._login_done = await self._shared_session.require_auth(allow_auto=False)
             if self._login_done:
-                from spider_gd.core.crawler.shared_browser import is_public_portal_url
+                from workbench_tabs import is_workbench_url
 
                 with contextlib.suppress(Exception):
                     wb_url = str(getattr(self._shared_session.page, "url", "") or "")
-                    if wb_url.startswith("http") and not is_public_portal_url(wb_url):
+                    if wb_url.startswith("http") and is_workbench_url(
+                        wb_url, allowed_origin=self._effective_target_origin()
+                    ):
                         self._last_workbench_url = wb_url
 
         runner = WorkflowRunner(
@@ -3462,6 +3542,8 @@ class TaskRunner:
             custom_filenames=prepared["custom_filenames"],
             date_order=self.date_order,
             budget_guard=self._budget_guard,
+            output_dir_resolver=prepared.get("output_dir_resolver"),
+            completeness_rule=prepared.get("completeness_rule"),
         )
         # 注入共享浏览器状态
         runner.browser = self._browser

@@ -62,7 +62,8 @@ def _check_downgrade(
             rule=completeness_rule,
             use_cache=False,
         )
-        if existing_res.get("status") not in ("ok", "partial"):
+        existing_status = existing_res.get("status")
+        if existing_status not in ("ok", "partial"):
             return ""
         incoming_res = inspect_file_completeness(
             incoming_path,
@@ -70,9 +71,10 @@ def _check_downgrade(
             ext_override=ext,
             use_cache=False,
         )
-        if incoming_res.get("status") == "empty":
-            reason = str(incoming_res.get("summary") or "空表头、全 0 或文件损坏").strip()
-            return f"防降级拦截：本地已有有效数据文件，新下载文件异常（{reason}），已保留原文件"
+        incoming_status = incoming_res.get("status")
+        if incoming_status == "empty" or (existing_status == "ok" and incoming_status == "partial"):
+            reason = str(incoming_res.get("summary") or "空表头、全 0 或文件不完整").strip()
+            return f"防降级拦截：本地已有更完整的数据文件，新下载文件异常（{reason}），已保留原文件"
     except Exception:
         return ""
     return ""

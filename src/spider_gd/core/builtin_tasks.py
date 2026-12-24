@@ -19,6 +19,7 @@ from typing import Any
 import yaml
 
 from spider_gd.core.dates import normalize_indicator_windows, read_date_profile
+from spider_gd.core.excel_completeness import seed_builtin_completeness_rules
 from spider_gd.core.overview_matrix import _shift_month, build_overview_matrix
 from spider_gd.core.runtime_ops import RuntimeOpsConfig, check_maintenance_window, load_runtime_ops_config
 from spider_gd.core.station_profile import parse_station_profiles
@@ -341,21 +342,23 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
         if not updated.get("login") and default_login:
             updated["login"] = default_login
             dirty = True
+        prev_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
+        inds_changed = False
         if bool(updated.get("sync_all_indicators")):
-            cur_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
             role_inds = spec["indicators"]
             # 过滤已删除的工作流并补入新增工作流
             valid_role_set = set(role_inds)
-            merged_inds = [ind for ind in cur_inds if ind in valid_role_set]
+            merged_inds = [ind for ind in prev_inds if ind in valid_role_set]
             for ind in role_inds:
                 if ind not in merged_inds:
                     merged_inds.append(ind)
-            if merged_inds != cur_inds:
+            if merged_inds != prev_inds:
                 updated["indicators"] = merged_inds
+                inds_changed = True
                 dirty = True
         cur_struct = str(updated.get("path_structure") or "").strip()
+        final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
         if not cur_struct:
-            final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
             generated = build_builtin_path_structure(
                 spec["builtin_role"], final_inds, date_kinds, outputs_by_indicator,
             )
@@ -363,20 +366,34 @@ def ensure_builtin_tasks(state_store: Any) -> list[dict[str, Any]]:
                 updated["path_structure"] = generated
                 dirty = True
         elif bool(updated.get("sync_all_indicators")):
-            # 若内置结构仍遵循标准根（- 公有 / - 私有）且有新增或删除指标，同步更新结构树
-            expected_root = "- 私有" if spec["builtin_role"] == "private" else "- 公有"
-            if cur_struct.startswith(expected_root):
-                final_inds = [str(x).strip() for x in (updated.get("indicators") or []) if str(x).strip()]
-                generated = build_builtin_path_structure(
-                    spec["builtin_role"], final_inds, date_kinds, outputs_by_indicator,
-                )
-                if generated and generated != cur_struct:
-                    updated["path_structure"] = generated
-                    dirty = True
+            # 仅当：
+            # 1) 指标集合确实发生增删，且原结构仍是系统自动生成形态；或
+            # 2) 原结构是旧版（未拆多输出）自动生成形态需要升级
+            # 才同步刷新，避免用户解锁手工自定义 path_structure 后被下次轮询静默覆写。
+            generated = build_builtin_path_structure(
+                spec["builtin_role"], final_inds, date_kinds, outputs_by_indicator,
+            )
+            prev_auto_multi = build_builtin_path_structure(
+                spec["builtin_role"], prev_inds, date_kinds, outputs_by_indicator,
+            )
+            prev_auto_legacy = build_builtin_path_structure(
+                spec["builtin_role"], prev_inds, date_kinds, None,
+            )
+            cur_auto_legacy = build_builtin_path_structure(
+                spec["builtin_role"], final_inds, date_kinds, None,
+            )
+            is_auto_managed = cur_struct in {prev_auto_multi, prev_auto_legacy, cur_auto_legacy}
+            if generated and generated != cur_struct and (
+                is_auto_managed or (inds_changed and cur_struct.startswith(("- 私有" if spec["builtin_role"] == "private" else "- 公有")))
+            ):
+                updated["path_structure"] = generated
+                dirty = True
         if dirty:
             state_store.save_task_config(updated)
             updated = state_store.get_task_config(spec["id"]) or updated
         ensured.append(updated)
+    # 一次性为已知广东标准多 Sheet/恒空列指标预置内置体检规则（不覆盖用户修改或重置）
+    seed_builtin_completeness_rules(state_store)
     return ensured
 
 

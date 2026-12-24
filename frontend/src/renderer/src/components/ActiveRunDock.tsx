@@ -74,7 +74,9 @@ export function ActiveRunDock({
 
   const detailParts = [run.station, run.indicator, run.step_label].filter(Boolean)
   const baseSubText = isFuse
-    ? '已触发瑞数 400 保护，请先查看上方诊断包'
+    ? floating
+      ? '已触发瑞数 400 保护，请切回主窗口查看诊断包'
+      : '已触发瑞数 400 保护，请先查看上方诊断包'
     : isPaused
       ? run.reason || '已在安全点暂停，处理完专用浏览器后可继续'
       : detailParts.length > 0

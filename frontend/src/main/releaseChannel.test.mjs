@@ -55,9 +55,11 @@ test('build 只接受 stable 或带正整数编号的 beta，不更改源元数�
     assert.throws(() => buildRelease('0.2.8', channel, number), /channel|BetaNumber/)
   }
   assert.throws(() => buildRelease('0.2.8-beta.1', 'stable'), /VERSION/)
+  const pkgBefore = JSON.parse(readFileSync(`${frontend}package.json`, 'utf8'))
   await config('beta', '12')
-  assert.equal(JSON.parse(readFileSync(`${frontend}package.json`, 'utf8')).version, '0.2.8')
-  assert.equal(JSON.parse(readFileSync(`${frontend}package.json`, 'utf8')).name, 'spider-gd-desktop')
+  const pkgAfter = JSON.parse(readFileSync(`${frontend}package.json`, 'utf8'))
+  assert.equal(pkgAfter.version, pkgBefore.version)
+  assert.equal(pkgAfter.name, pkgBefore.name)
 })
 
 test('packaged stable/beta 忽略相反运行环境，dev 可显式切 beta', async () => {
@@ -212,7 +214,7 @@ test('双渠道数据目录 IPC 按 Python HOME 规则及实际后端 cwd 展示
           whenReady: () => ({ then: (callback) => callback() })
         }
         class Window {
-          webContents = { setWindowOpenHandler() {} }
+          webContents = { setWindowOpenHandler() {}, on() {} }
           on() {}
           loadFile() {}
           loadURL() {}

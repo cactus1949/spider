@@ -3438,6 +3438,9 @@ def _task_runner_job(ctx: AppContext, task_id: str):
                 )
                 return
             task_cfg["path_folders"] = []
+            task_cfg["_structure_root"] = str(dl_base)
+            task_cfg["_structure_ssid"] = wifi_name
+            task_cfg["_structure_known_indicators"] = list(task_indicators)
             structure_issues = structure_warnings(
                 result, outputs_map, indicators=task_indicators,
             )

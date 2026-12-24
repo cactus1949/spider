@@ -266,13 +266,18 @@ def is_browser_error_page(url: str) -> bool:
 
 
 def is_public_portal_url(url: str) -> bool:
-    """广东门户首页和登录页也有导航菜单，不能据此认定已登录（含本地/演练 mock 站 /portal/#/home）。"""
+    """广东门户首页、登录页及公开频道（运行日报/交易行情/信息披露）也有导航菜单，不能据此认定已进入企业工作台。"""
     from urllib.parse import urlsplit
 
     parts = urlsplit(url)
-    route = parts.fragment.split("?", 1)[0].rstrip("/")
-    return (parts.path.rstrip("/") == "/portal"
-            and route in ("", "/home", "/login", "/user/login"))
+    if parts.path.rstrip("/") != "/portal":
+        return False
+    route = parts.fragment.split("?", 1)[0].rstrip("/").lower()
+    if route in ("", "/home", "/login", "/user/login", "/notice"):
+        return True
+    if route.startswith(("/home/", "/notice/", "/homeinfodisclosure")):
+        return True
+    return False
 
 
 def classify_page_kind(url: str, target_origin: str = "") -> str:

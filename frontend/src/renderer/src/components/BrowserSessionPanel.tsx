@@ -372,14 +372,15 @@ export default function BrowserSessionPanel(): JSX.Element {
             >
               {state?.running ? '专用浏览器已连接' : '专用浏览器未启动'}
             </Tag>
+            {/* 统一「界面密度」通过 data-ui-size + browser-status-tag 缩放（AntD Tag 不跟 componentSize） */}
             {state?.running && state.active_session?.station_name && (
-              <Tag color="blue" style={{ margin: 0 }}>
+              <Tag className="browser-status-tag" color="blue" style={{ margin: 0 }}>
                 当前会话：{state.active_session.station_name}
                 {state.active_session.wifi_ssid ? ` · ${state.active_session.wifi_ssid}` : ''}
               </Tag>
             )}
             {state?.running && state.session_invalidated_reason && (
-              <Tag color="warning" style={{ margin: 0 }}>
+              <Tag className="browser-status-tag" color="warning" style={{ margin: 0 }}>
                 登录待复核：{state.session_invalidated_reason}
               </Tag>
             )}
