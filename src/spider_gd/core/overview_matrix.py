@@ -491,7 +491,11 @@ def _indicator_keywords(indicator_name: str, extra_aliases: list[str] | None = N
     return [t.lower() for t in tokens]
 
 
-def _file_scope_allowed(f: IndexedFile, scope_kind: str) -> bool:
+def _file_scope_allowed(
+    f: IndexedFile,
+    scope_kind: str,
+    private_station_dirs: frozenset[str] = frozenset(),
+) -> bool:
     """避免公有指标误匹配私有场站目录下同名文件，也避免私有场站误匹配公有目录。"""
     if not scope_kind:
         return True
@@ -499,8 +503,12 @@ def _file_scope_allowed(f: IndexedFile, scope_kind: str) -> bool:
     if not parts:
         return True
     top = parts[0]
-    if scope_kind == "public" and top in _PRIVATE_TOP_DIRS:
-        return False
+    if scope_kind == "public":
+        if top in _PRIVATE_TOP_DIRS:
+            return False
+        # 兼容历史私有场站直挂根目录（如 场站二/信息披露实际数据导出/...），只看目录段不看文件名
+        if private_station_dirs and any(part in private_station_dirs for part in parts[:-1]):
+            return False
     if scope_kind == "private" and top in _PUBLIC_TOP_DIRS:
         return False
     return True
@@ -542,6 +550,7 @@ def _match_output_file(
     date_kind: str,
     station_tokens: list[str],
     scope_kind: str = "",
+    private_station_dirs: frozenset[str] = frozenset(),
 ) -> IndexedFile | None:
     """在本地索引中精准匹配多输出工作流的单个子输出文件。"""
     folder_norm, req_tokens = _output_spec_tokens(spec)
@@ -556,7 +565,7 @@ def _match_output_file(
             if f.date_str != target_date:
                 continue
 
-        if not _file_scope_allowed(f, scope_kind):
+        if not _file_scope_allowed(f, scope_kind, private_station_dirs):
             continue
 
         if station_tokens and not any(tok in f.rel_norm for tok in station_tokens):
@@ -590,6 +599,7 @@ def _match_file(
     station_tokens: list[str],
     extra_aliases: list[str] | None = None,
     scope_kind: str = "",
+    private_station_dirs: frozenset[str] = frozenset(),
 ) -> IndexedFile | None:
     kws = _indicator_keywords(indicator, extra_aliases=extra_aliases)
     target_month = target_date[:7]
@@ -603,7 +613,7 @@ def _match_file(
             if f.date_str != target_date:
                 continue
 
-        if not _file_scope_allowed(f, scope_kind):
+        if not _file_scope_allowed(f, scope_kind, private_station_dirs):
             continue
 
         if station_tokens and not any(tok in f.rel_norm for tok in station_tokens):
@@ -631,6 +641,7 @@ def _evaluate_multi_output_cell(
     date_kind: str,
     station_tokens: list[str],
     scope_kind: str,
+    private_station_dirs: frozenset[str],
     today: date,
     state_store: Any,
     completeness_rules: dict[str, dict[str, Any]],
@@ -646,6 +657,7 @@ def _evaluate_multi_output_cell(
             date_kind=date_kind,
             station_tokens=station_tokens,
             scope_kind=scope_kind,
+            private_station_dirs=private_station_dirs,
         )
         if hit is not None:
             any_found = True
@@ -1168,6 +1180,16 @@ def build_overview_matrix(
         else:
             scopes.append({"id": "private_default", "name": "私有数据", "kind": "private", "retention_days": pri_retention_days})
 
+    private_station_dirs: frozenset[str] = frozenset(
+        tok
+        for st in stations
+        for tok in (
+            str(getattr(st, "name", "") or "").strip().lower(),
+            str(getattr(st, "wifi_ssid", "") or "").strip().lower(),
+        )
+        if tok
+    )
+
     matrix_scopes: dict[str, dict[str, Any]] = {}
     for sc in scopes:
         sid = sc["id"]
@@ -1204,6 +1226,7 @@ def build_overview_matrix(
                             date_kind="month",
                             station_tokens=st_tokens,
                             scope_kind=scope_kind,
+                            private_station_dirs=private_station_dirs,
                             today=today,
                             state_store=state_store,
                             completeness_rules=completeness_rules,
@@ -1217,6 +1240,7 @@ def build_overview_matrix(
                             station_tokens=st_tokens,
                             extra_aliases=ind_aliases,
                             scope_kind=scope_kind,
+                            private_station_dirs=private_station_dirs,
                         )
                         if matched is None and ind["id"] != ind["name"]:
                             matched = _match_file(
@@ -1227,6 +1251,7 @@ def build_overview_matrix(
                                 station_tokens=st_tokens,
                                 extra_aliases=ind_aliases,
                                 scope_kind=scope_kind,
+                                private_station_dirs=private_station_dirs,
                             )
                         if matched is None:
                             cell_val = {
@@ -1259,6 +1284,7 @@ def build_overview_matrix(
                             date_kind=date_kind,
                             station_tokens=st_tokens,
                             scope_kind=scope_kind,
+                            private_station_dirs=private_station_dirs,
                             today=today,
                             state_store=state_store,
                             completeness_rules=completeness_rules,
@@ -1272,6 +1298,7 @@ def build_overview_matrix(
                             station_tokens=st_tokens,
                             extra_aliases=ind_aliases,
                             scope_kind=scope_kind,
+                            private_station_dirs=private_station_dirs,
                         )
                         if matched is None and ind["id"] != ind["name"]:
                             matched = _match_file(
@@ -1282,6 +1309,7 @@ def build_overview_matrix(
                                 station_tokens=st_tokens,
                                 extra_aliases=ind_aliases,
                                 scope_kind=scope_kind,
+                                private_station_dirs=private_station_dirs,
                             )
                         if matched is None:
                             cell_val = {

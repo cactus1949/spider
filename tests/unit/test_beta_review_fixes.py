@@ -192,6 +192,25 @@ def test_run_report_and_spot_multi_output_complete_end_to_end(tmp_path: Path) ->
         sample = find_latest_indicator_excel(store, "现货交易-完整采集（含披露中心）", default_download_dir=str(dl))
         assert sample is not None and sample.exists()
 
+        # 历史私有场站直挂根目录的文件（如 场站一/信息披露实际数据导出/...）绝不能被公有指标误匹配
+        legacy_pri_leak = dl / "场站一" / "信息披露实际数据导出" / "场站一_信息披露实际数据导出_2026-12-20.xlsx"
+        legacy_pri_leak.parent.mkdir(parents=True, exist_ok=True)
+        legacy_pri_leak.write_bytes(b"corrupt")
+        legacy_pub_seed = dl / "公有数据" / "现货交易-完整采集（含披露中心）" / "现货交易-完整采集（含披露中心）_2026-12-20.xlsx"
+        raw_legacy, _ = mock_main._build_workflow_xlsx("load_info", "2026-12-20", "2026-12-20", "", "场站一")
+        legacy_pub_seed.parent.mkdir(parents=True, exist_ok=True)
+        legacy_pub_seed.write_bytes(raw_legacy)
+        m_legacy = build_overview_matrix(
+            store,
+            default_download_dir=str(dl),
+            start_date=date(2026, 12, 20),
+            end_date=date(2026, 12, 20),
+            today=today,
+        )
+        spot_20 = {r["id"]: r for r in m_legacy["data"]["public"]["rows"]}["现货交易-完整采集（含披露中心）"]["cells"]["2026-12-20"]
+        assert spot_20["status"] == "ok"
+        assert "公有数据" in spot_20["file_path"]
+
         # 删掉 23 日 5 个子输出中的 1 个 -> 必须检出 partial，不会假绿
         next((dl / "公有" / "信息披露查询实际信息" / "202612").glob("*2026-12-23*.xlsx")).unlink()
         m_missing_one = build_overview_matrix(
